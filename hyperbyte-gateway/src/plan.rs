@@ -1,0 +1,1410 @@
+//! Compiled routing plan shared by the proxy and the controller.
+//!
+//! Host and path tables are built when a plan is published. A request only looks them up.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use ipnet::IpNet;
+use once_cell::sync::OnceCell;
+use pingora::lb::Backend;
+use pingora::tls::pkey::{PKey, Private};
+use pingora::tls::x509::X509;
+use regex::Regex;
+
+/// Process-wide clock origin so health windows stay comparable across threads.
+pub fn mono_ms() -> u64 {
+    static START: OnceCell<Instant> = OnceCell::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[derive(Clone)]
+pub struct CertifiedKey {
+    pub leaf: X509,
+    pub chain: Vec<X509>,
+    pub key: PKey<Private>,
+}
+
+impl CertifiedKey {
+    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
+        let mut chain = X509::stack_from_pem(cert_pem).map_err(|e| e.to_string())?;
+        if chain.is_empty() {
+            return Err("tls certificate PEM is empty".into());
+        }
+        let leaf = chain.remove(0);
+        let key = PKey::private_key_from_pem(key_pem).map_err(|e| e.to_string())?;
+        Ok(Self { leaf, chain, key })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Http,
+    Https,
+    Grpc,
+    Grpcs,
+}
+
+impl Protocol {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "HTTP" | "HTTP1" => Some(Self::Http),
+            "HTTPS" => Some(Self::Https),
+            "GRPC" => Some(Self::Grpc),
+            "GRPCS" => Some(Self::Grpcs),
+            _ => None,
+        }
+    }
+
+    pub fn tls(self) -> bool {
+        matches!(self, Self::Https | Self::Grpcs)
+    }
+
+    pub fn h2(self) -> bool {
+        matches!(self, Self::Grpc | Self::Grpcs)
+    }
+}
+
+/// Request header changes from a Gateway `RequestHeaderModifier` filter.
+#[derive(Debug, Clone, Default)]
+pub struct HeaderMod {
+    pub set: Vec<(String, String)>,
+    pub add: Vec<(String, String)>,
+    pub remove: Vec<String>,
+}
+
+impl HeaderMod {
+    pub fn apply(&self, headers: &mut Vec<(String, String)>) {
+        if !self.remove.is_empty() {
+            headers.retain(|(name, _)| !self.remove.iter().any(|gone| gone.eq_ignore_ascii_case(name)));
+        }
+        for (name, value) in &self.set {
+            if let Some(slot) = headers.iter_mut().find(|(have, _)| have.eq_ignore_ascii_case(name)) {
+                *slot = (name.clone(), value.clone());
+            } else {
+                headers.push((name.clone(), value.clone()));
+            }
+        }
+        for (name, value) in &self.add {
+            headers.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectPath {
+    /// `ReplaceFullPath`.
+    Full(String),
+    /// `ReplacePrefixMatch`. The matched prefix is supplied by the caller.
+    Prefix(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestRedirect {
+    pub scheme: Option<String>,
+    pub hostname: Option<String>,
+    pub path: Option<RedirectPath>,
+    pub port: Option<u16>,
+    pub status: u16,
+}
+
+pub fn redirect_location(
+    redir: &RequestRedirect,
+    host: &str,
+    path: &str,
+    query: &str,
+    matched_prefix: &str,
+) -> (u16, String) {
+    let scheme = redir.scheme.as_deref().unwrap_or("http");
+    let name = redir
+        .hostname
+        .as_deref()
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    let new_path = match &redir.path {
+        Some(RedirectPath::Full(full)) => ensure_slash(full),
+        Some(RedirectPath::Prefix(repl)) => replace_prefix(path, matched_prefix, repl),
+        None => path.to_string(),
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    let port = redir.port.unwrap_or(default_port);
+    let authority = if port == default_port {
+        name.to_string()
+    } else {
+        format!("{name}:{port}")
+    };
+    let loc = if query.is_empty() {
+        format!("{scheme}://{authority}{new_path}")
+    } else {
+        format!("{scheme}://{authority}{new_path}?{query}")
+    };
+    (redir.status, loc)
+}
+
+fn ensure_slash(path: &str) -> String {
+    if path.is_empty() {
+        "/".into()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
+    let prefix = if prefix.is_empty() || prefix == "/" {
+        ""
+    } else {
+        prefix.trim_end_matches('/')
+    };
+    let rest = if prefix.is_empty() {
+        path
+    } else {
+        path.strip_prefix(prefix).unwrap_or(path)
+    };
+    let repl = ensure_slash(repl);
+    if rest.is_empty() || rest == "/" {
+        if repl != "/" && repl.ends_with('/') {
+            repl.trim_end_matches('/').to_string()
+        } else {
+            repl
+        }
+    } else if repl == "/" {
+        if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        }
+    } else {
+        let rest = if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        };
+        format!("{}{rest}", repl.trim_end_matches('/'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LbPolicy {
+    RoundRobin,
+    LeastConn,
+    Hash(HashKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKey {
+    RequestUri,
+    Host,
+    RemoteAddr,
+}
+
+impl HashKey {
+    pub fn parse(expr: &str) -> Option<Self> {
+        match expr.trim() {
+            "$request_uri" | "$uri" => Some(Self::RequestUri),
+            "$host" | "$http_host" => Some(Self::Host),
+            "$remote_addr" => Some(Self::RemoteAddr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NextUpstream {
+    pub error: bool,
+    pub timeout: bool,
+    pub non_idempotent: bool,
+    /// `proxy-next-upstream-tries`: attempts in total, first one included. 0 means one per endpoint.
+    pub tries: u32,
+}
+
+/// ingress-nginx default for `proxy-next-upstream-tries`.
+pub const DEFAULT_NEXT_UPSTREAM_TRIES: u32 = 3;
+
+impl NextUpstream {
+    /// Whether attempt number `attempts + 1` is still allowed with `endpoints` endpoints.
+    pub fn allows(&self, attempts: usize, endpoints: usize) -> bool {
+        let cap = if self.tries == 0 { endpoints } else { self.tries as usize };
+        attempts < cap.min(endpoints.max(1))
+    }
+}
+
+impl Default for NextUpstream {
+    fn default() -> Self {
+        Self {
+            error: true,
+            timeout: true,
+            non_idempotent: false,
+            tries: DEFAULT_NEXT_UPSTREAM_TRIES,
+        }
+    }
+}
+
+impl NextUpstream {
+    pub fn parse(value: &str) -> Self {
+        let mut out = Self {
+            error: false,
+            timeout: false,
+            non_idempotent: false,
+            tries: DEFAULT_NEXT_UPSTREAM_TRIES,
+        };
+        for part in value.split(|c: char| c.is_whitespace() || c == ',') {
+            match part.trim() {
+                "error" => out.error = true,
+                "timeout" => out.timeout = true,
+                "non_idempotent" => out.non_idempotent = true,
+                "" => {}
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Canary {
+    pub backend: String,
+    pub weight: u32,
+    pub header: Option<String>,
+    pub header_value: Option<String>,
+}
+
+impl Canary {
+    /// ingress-nginx precedence: `canary-by-header` (with `canary-by-header-value`), then
+    /// `canary-weight`. `header` is the request's value of the canary header, if any.
+    /// `roll` returns a number in 0..100 and is only called when the weight decides.
+    pub fn pick(&self, header: Option<&str>, roll: impl FnOnce() -> u32) -> bool {
+        if self.header.is_some() {
+            match (header, self.header_value.as_deref()) {
+                (Some(got), Some(want)) if got == want => return true,
+                (Some(_), Some(_)) => {}
+                (Some("always"), None) => return true,
+                (Some("never"), None) => return false,
+                _ => {}
+            }
+        }
+        match self.weight {
+            0 => false,
+            w if w >= 100 => true,
+            w => roll() < w,
+        }
+    }
+
+    /// A round-robin roll shared by both engines, so weights hold across requests.
+    pub fn roll() -> u32 {
+        static CURSOR: AtomicUsize = AtomicUsize::new(0);
+        (CURSOR.fetch_add(1, Ordering::Relaxed) % 100) as u32
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Affinity {
+    pub cookie: String,
+    /// `session-cookie-max-age`; without it the cookie is a session cookie, as in ingress-nginx.
+    pub max_age: Option<u64>,
+}
+
+impl Affinity {
+    /// The Set-Cookie value that pins a client to `value` (the chosen endpoint).
+    pub fn set_cookie(&self, value: &str) -> String {
+        match self.max_age {
+            Some(age) => format!("{}={value}; Path=/; HttpOnly; Max-Age={age}", self.cookie),
+            None => format!("{}={value}; Path=/; HttpOnly", self.cookie),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Cors {
+    pub allow_origin: String,
+    pub allow_methods: String,
+    pub allow_headers: String,
+    pub expose_headers: String,
+    pub max_age: String,
+    pub allow_credentials: bool,
+}
+
+impl Default for Cors {
+    fn default() -> Self {
+        Self {
+            allow_origin: "*".into(),
+            allow_methods: "GET, PUT, POST, DELETE, PATCH, OPTIONS".into(),
+            allow_headers: "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization".into(),
+            expose_headers: String::new(),
+            max_age: "1728000".into(),
+            allow_credentials: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Password {
+    Plain(String),
+    Bcrypt(String),
+    /// `$apr1$` MD5-crypt, the default of Apache `htpasswd`.
+    Apr1 { salt: String, digest: String },
+    /// `{SHA}` base64 SHA-1.
+    Sha1(String),
+}
+
+/// The digest part of an `$apr1$` hash (MD5-crypt with the `$apr1$` magic).
+fn apr1_digest(pw: &[u8], salt: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    const MAGIC: &[u8] = b"$apr1$";
+    const ITOA64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let salt = &salt[..salt.len().min(8)];
+    let alt = {
+        let mut h = Md5::new();
+        h.update(pw);
+        h.update(salt);
+        h.update(pw);
+        h.finalize()
+    };
+    let mut ctx = Md5::new();
+    ctx.update(pw);
+    ctx.update(MAGIC);
+    ctx.update(salt);
+    let mut left = pw.len();
+    while left > 0 {
+        ctx.update(&alt[..left.min(16)]);
+        left = left.saturating_sub(16);
+    }
+    let mut i = pw.len();
+    while i > 0 {
+        if i & 1 == 1 {
+            ctx.update([0u8]);
+        } else {
+            ctx.update(&pw[..1]);
+        }
+        i >>= 1;
+    }
+    let mut fin: [u8; 16] = ctx.finalize().into();
+    for round in 0..1000 {
+        let mut h = Md5::new();
+        if round & 1 == 1 {
+            h.update(pw);
+        } else {
+            h.update(fin);
+        }
+        if round % 3 != 0 {
+            h.update(salt);
+        }
+        if round % 7 != 0 {
+            h.update(pw);
+        }
+        if round & 1 == 1 {
+            h.update(fin);
+        } else {
+            h.update(pw);
+        }
+        fin = h.finalize().into();
+    }
+    let mut out = String::with_capacity(22);
+    let mut push = |mut v: u32, n: usize| {
+        for _ in 0..n {
+            out.push(ITOA64[(v & 0x3f) as usize] as char);
+            v >>= 6;
+        }
+    };
+    for (a, b, c) in [(0, 6, 12), (1, 7, 13), (2, 8, 14), (3, 9, 15), (4, 10, 5)] {
+        push((u32::from(fin[a]) << 16) | (u32::from(fin[b]) << 8) | u32::from(fin[c]), 4);
+    }
+    push(u32::from(fin[11]), 2);
+    out
+}
+
+#[derive(Clone)]
+pub struct BasicAuth {
+    pub realm: String,
+    pub users: Vec<(String, Password)>,
+}
+
+impl BasicAuth {
+    pub fn from_htpasswd(body: &str) -> Self {
+        let mut users = Vec::new();
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((user, hash)) = line.split_once(':') else {
+                continue;
+            };
+            let password = if hash.starts_with("$2") {
+                Password::Bcrypt(hash.to_string())
+            } else if let Some(rest) = hash.strip_prefix("$apr1$") {
+                // `htpasswd`'s default: MD5-crypt, `$apr1$<salt>$<digest>`.
+                match rest.split_once('$') {
+                    Some((salt, digest)) => Password::Apr1 { salt: salt.to_string(), digest: digest.to_string() },
+                    None => continue,
+                }
+            } else if let Some(b64) = hash.strip_prefix("{SHA}") {
+                Password::Sha1(b64.to_string())
+            } else {
+                Password::Plain(hash.to_string())
+            };
+            users.push((user.to_string(), password));
+        }
+        Self {
+            realm: "ingress".into(),
+            users,
+        }
+    }
+
+    pub fn check(&self, header: Option<&str>) -> bool {
+        let Some(header) = header else {
+            return false;
+        };
+        let Some(encoded) = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic ")) else {
+            return false;
+        };
+        let Ok(decoded) = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            encoded.trim(),
+        ) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&decoded) else {
+            return false;
+        };
+        let Some((user, pass)) = text.split_once(':') else {
+            return false;
+        };
+        self.users.iter().any(|(name, secret)| {
+            if name != user {
+                return false;
+            }
+            match secret {
+                Password::Plain(expected) => ct_eq(expected.as_bytes(), pass.as_bytes()),
+                Password::Bcrypt(hash) => bcrypt::verify(pass, hash).unwrap_or(false),
+                Password::Apr1 { salt, digest } => ct_eq(apr1_digest(pass.as_bytes(), salt.as_bytes()).as_bytes(), digest.as_bytes()),
+                Password::Sha1(expected) => {
+                    use sha1::Digest;
+                    let got = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sha1::Sha1::digest(pass.as_bytes()));
+                    ct_eq(got.as_bytes(), expected.as_bytes())
+                }
+            }
+        })
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Limits {
+    pub rps: Option<u32>,
+    pub rpm: Option<u32>,
+    pub connections: Option<u32>,
+    /// ingress-nginx `limit-burst-multiplier`: burst = rate × this. Default 5.
+    pub burst_multiplier: Option<u32>,
+}
+
+/// ingress-nginx's default `limit-burst-multiplier`.
+pub const DEFAULT_BURST_MULTIPLIER: u32 = 5;
+
+const RATE_SHARDS: usize = 16;
+/// Expired clients are purged from a shard once it holds this many.
+const RATE_PURGE_AT: usize = 4_096;
+/// Above this many live clients in a shard, new clients are let through untracked
+/// rather than growing memory without bound.
+const RATE_SHARD_CAP: usize = 65_536;
+
+/// A request rate per client IP, as ingress-nginx's `limit_req_zone $binary_remote_addr`
+/// with `burst` and `nodelay`: `rate` per `period`, plus `burst` requests at once, then
+/// one every `period / rate`. Implemented as GCRA: per client only the time the bucket
+/// is next empty ("theoretical arrival time") is kept.
+pub struct RateLimit {
+    interval_us: u64,
+    tolerance_us: u64,
+    shards: Vec<std::sync::Mutex<HashMap<IpAddr, u64>>>,
+}
+
+impl RateLimit {
+    pub fn new(period_ms: u64, rate: u32, burst_multiplier: u32) -> Self {
+        let rate = u64::from(rate.max(1));
+        let interval_us = (period_ms * 1_000 / rate).max(1);
+        let burst = rate * u64::from(burst_multiplier);
+        Self {
+            interval_us,
+            tolerance_us: burst * interval_us,
+            shards: (0..RATE_SHARDS).map(|_| std::sync::Mutex::new(HashMap::new())).collect(),
+        }
+    }
+
+    fn shard(&self, client: IpAddr) -> std::sync::MutexGuard<'_, HashMap<IpAddr, u64>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        client.hash(&mut h);
+        self.shards[h.finish() as usize % RATE_SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn allow(&self, client: IpAddr) -> bool {
+        self.allow_at(client, mono_ms())
+    }
+
+    pub fn allow_at(&self, client: IpAddr, now_ms: u64) -> bool {
+        let now = now_ms * 1_000;
+        let mut shard = self.shard(client);
+        let tat = shard.get(&client).copied().unwrap_or(0).max(now);
+        if tat - now > self.tolerance_us {
+            return false;
+        }
+        if !shard.contains_key(&client) && shard.len() >= RATE_PURGE_AT {
+            shard.retain(|_, t| *t > now);
+            if shard.len() >= RATE_SHARD_CAP {
+                return true;
+            }
+        }
+        shard.insert(client, tat + self.interval_us);
+        true
+    }
+
+    /// Forget clients whose bucket has refilled: they behave exactly like new ones.
+    pub fn purge_at(&self, now_ms: u64) {
+        let now = now_ms * 1_000;
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, t| *t > now);
+        }
+    }
+
+    pub fn tracked(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
+    }
+}
+
+pub struct LimitState {
+    pub rps: Option<RateLimit>,
+    pub rpm: Option<RateLimit>,
+    /// `limit-connections`: in flight across all clients. ingress-nginx counts per client
+    /// IP; not yet here.
+    pub connections: AtomicUsize,
+    pub connection_max: Option<u32>,
+}
+
+impl LimitState {
+    pub fn from_limits(limits: Limits) -> Self {
+        let multiplier = limits.burst_multiplier.unwrap_or(DEFAULT_BURST_MULTIPLIER);
+        Self {
+            rps: limits.rps.map(|n| RateLimit::new(1_000, n, multiplier)),
+            rpm: limits.rpm.map(|n| RateLimit::new(60_000, n, multiplier)),
+            connections: AtomicUsize::new(0),
+            connection_max: limits.connections,
+        }
+    }
+
+    /// Returns true when `client`'s request may proceed. Connection slots are released in
+    /// [`LimitState::release`].
+    pub fn try_acquire(&self, client: IpAddr) -> bool {
+        if let Some(max) = self.connection_max {
+            let now = self.connections.fetch_add(1, Ordering::Relaxed);
+            if now as u32 >= max {
+                self.connections.fetch_sub(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        if self.rps.as_ref().is_some_and(|l| !l.allow(client)) || self.rpm.as_ref().is_some_and(|l| !l.allow(client)) {
+            if self.connection_max.is_some() {
+                self.connections.fetch_sub(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn release(&self) {
+        if self.connection_max.is_some() {
+            self.connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Endpoint {
+    pub addr: SocketAddr,
+    pub weight: u32,
+    pub fails: AtomicU32,
+    pub down_until: AtomicU64,
+    pub inflight: AtomicUsize,
+}
+
+pub struct BackendSet {
+    pub id: String,
+    pub endpoints: Vec<Endpoint>,
+    /// Weighted round-robin ring of indexes into `endpoints`.
+    pub ring: Vec<u16>,
+    pub policy: LbPolicy,
+    pub max_fails: u32,
+    pub fail_timeout: Duration,
+    pub cursor: AtomicUsize,
+    pub protocol: Protocol,
+    pub limits: LimitState,
+}
+
+impl BackendSet {
+    pub fn new(
+        id: impl Into<String>,
+        addrs: Vec<SocketAddr>,
+        policy: LbPolicy,
+        protocol: Protocol,
+        limits: Limits,
+    ) -> Self {
+        let endpoints: Vec<Endpoint> = addrs
+            .into_iter()
+            .map(|addr| Endpoint {
+                addr,
+                weight: 1,
+                fails: AtomicU32::new(0),
+                down_until: AtomicU64::new(0),
+                inflight: AtomicUsize::new(0),
+            })
+            .collect();
+        let ring: Vec<u16> = (0..endpoints.len() as u16).collect();
+        Self {
+            id: id.into(),
+            endpoints,
+            ring,
+            policy,
+            max_fails: 1,
+            fail_timeout: Duration::from_secs(10),
+            cursor: AtomicUsize::new(0),
+            protocol,
+            limits: LimitState::from_limits(limits),
+        }
+    }
+
+    /// Weighted groups. Each `(weight, addrs)` is one backend. Weight 0 sends no traffic.
+    /// Slots are split across that backend's addresses so the group keeps its weight.
+    pub fn from_groups(
+        id: impl Into<String>,
+        groups: Vec<(u32, Vec<SocketAddr>)>,
+        policy: LbPolicy,
+        protocol: Protocol,
+        limits: Limits,
+    ) -> Self {
+        let scaled = scale_weights(&groups);
+        let mut endpoints = Vec::new();
+        let mut ring = Vec::new();
+        for ((raw, addrs), weight) in groups.into_iter().zip(scaled) {
+            let weight = if weight == 0 && raw > 0 { 1 } else { weight };
+            if weight == 0 || addrs.is_empty() {
+                continue;
+            }
+            let start = endpoints.len();
+            let n = addrs.len();
+            for addr in addrs {
+                endpoints.push(Endpoint {
+                    addr,
+                    weight,
+                    fails: AtomicU32::new(0),
+                    down_until: AtomicU64::new(0),
+                    inflight: AtomicUsize::new(0),
+                });
+            }
+            let base = weight / n as u32;
+            let rem = weight % n as u32;
+            for i in 0..n {
+                let slots = base + u32::from((i as u32) < rem);
+                for _ in 0..slots {
+                    ring.push((start + i) as u16);
+                }
+            }
+        }
+        Self {
+            id: id.into(),
+            endpoints,
+            ring,
+            policy,
+            max_fails: 1,
+            fail_timeout: Duration::from_secs(10),
+            cursor: AtomicUsize::new(0),
+            protocol,
+            limits: LimitState::from_limits(limits),
+        }
+    }
+
+    pub fn healthy(&self, index: usize) -> bool {
+        let until = self.endpoints[index].down_until.load(Ordering::Relaxed);
+        until == 0 || mono_ms() >= until
+    }
+
+    pub fn note_failure(&self, index: usize) {
+        let ep = &self.endpoints[index];
+        let fails = ep.fails.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= self.max_fails {
+            let until = mono_ms().saturating_add(self.fail_timeout.as_millis().min(u128::from(u64::MAX)) as u64);
+            ep.down_until.store(until, Ordering::Relaxed);
+            ep.fails.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_success(&self, index: usize) {
+        let ep = &self.endpoints[index];
+        ep.fails.store(0, Ordering::Relaxed);
+        ep.down_until.store(0, Ordering::Relaxed);
+    }
+
+    pub fn select(&self, hash_key: Option<&[u8]>, tried: &[SocketAddr], sticky: Option<SocketAddr>) -> Option<usize> {
+        if self.endpoints.is_empty() {
+            return None;
+        }
+        if let Some(addr) = sticky {
+            if let Some(i) = self.endpoints.iter().position(|ep| ep.addr == addr) {
+                if self.healthy(i) && !tried.contains(&addr) {
+                    return Some(i);
+                }
+            }
+        }
+        if self.policy == LbPolicy::RoundRobin && sticky.is_none() && tried.is_empty() {
+            if self.ring.is_empty() {
+                return None;
+            }
+            for _ in 0..self.ring.len() {
+                let n = self.cursor.fetch_add(1, Ordering::Relaxed);
+                let idx = self.ring[n % self.ring.len()] as usize;
+                if self.healthy(idx) {
+                    return Some(idx);
+                }
+            }
+        }
+        let healthy: Vec<usize> = (0..self.endpoints.len())
+            .filter(|i| self.healthy(*i) && !tried.contains(&self.endpoints[*i].addr))
+            .collect();
+        let pool = if healthy.is_empty() {
+            (0..self.endpoints.len())
+                .filter(|i| !tried.contains(&self.endpoints[*i].addr))
+                .collect::<Vec<_>>()
+        } else {
+            healthy
+        };
+        if pool.is_empty() {
+            return None;
+        }
+        let index = match self.policy {
+            LbPolicy::LeastConn => pool
+                .into_iter()
+                .min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?,
+            LbPolicy::Hash(_) => {
+                let key = hash_key.unwrap_or(b"");
+                let h = fnv1a(key);
+                pool[h as usize % pool.len()]
+            }
+            LbPolicy::RoundRobin => pool[self.cursor.fetch_add(1, Ordering::Relaxed) % pool.len()],
+        };
+        Some(index)
+    }
+}
+
+fn scale_weights(groups: &[(u32, Vec<SocketAddr>)]) -> Vec<u32> {
+    let max = groups.iter().map(|(weight, _)| *weight).max().unwrap_or(0);
+    if max <= 10_000 {
+        return groups.iter().map(|(weight, _)| *weight).collect();
+    }
+    groups
+        .iter()
+        .map(|(weight, _)| {
+            if *weight == 0 {
+                0
+            } else {
+                ((*weight as u64 * 1000) / max as u64).max(1) as u32
+            }
+        })
+        .collect()
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Hot-swappable backend membership. Endpoint updates replace the inner set only.
+pub struct BackendHandle {
+    pub set: ArcSwap<BackendSet>,
+}
+
+impl BackendHandle {
+    pub fn new(set: BackendSet) -> Arc<Self> {
+        Arc::new(Self {
+            set: ArcSwap::from_pointee(set),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub enum PathKind {
+    Exact(String),
+    Prefix(String),
+    Regex(Regex),
+}
+
+#[derive(Clone)]
+pub struct PathRule {
+    pub kind: PathKind,
+    pub path_label: String,
+    pub backend: String,
+    pub rewrite: Option<String>,
+    pub app_root: Option<String>,
+    pub force_ssl_redirect: bool,
+    pub ssl_redirect: Option<bool>,
+    pub connect_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+    pub send_timeout: Option<Duration>,
+    pub body_limit: Option<usize>,
+    pub next_upstream: NextUpstream,
+    /// `proxy-buffer-size`: the largest upstream response head the port-80 engine accepts.
+    pub proxy_buffer_size: Option<usize>,
+    /// `proxy-ssl-verify: on`: check HTTPS/gRPCS upstream certificates. nginx's default is off.
+    pub proxy_ssl_verify: bool,
+    pub canary: Option<Canary>,
+    pub affinity: Option<Affinity>,
+    pub cors: Option<Cors>,
+    pub whitelist: Vec<IpNet>,
+    pub auth: Option<BasicAuth>,
+    /// Exact header matches. Every pair must be present. Names are case-insensitive.
+    pub headers: Vec<(String, String)>,
+    pub request_headers: HeaderMod,
+    pub redirect: Option<RequestRedirect>,
+    pub ingress: String,
+    pub namespace: String,
+    pub service: String,
+    pub limits: Arc<LimitState>,
+    /// Pre-resolved so the request path does not look up label strings.
+    pub requests_ok: prometheus::IntCounter,
+}
+
+pub struct HostRoute {
+    pub name: String,
+    /// `namespace/name` of the Gateway that owns this table. Empty for Ingress.
+    pub gateway: String,
+    pub tls: bool,
+    /// Gateway `*.example.com` matches every name under that suffix. Ingress wildcards stay one label.
+    pub multi_label: bool,
+    pub paths: Vec<PathRule>,
+    pub default_backend: Option<String>,
+}
+
+pub struct Plan {
+    pub ssl_redirect: bool,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub send_timeout: Duration,
+    pub body_limit: usize,
+    /// ConfigMap `proxy-buffer-size`; ingress-nginx defaults to 4k.
+    pub proxy_buffer_size: usize,
+    pub https_port: u16,
+    pub exact_hosts: HashMap<String, Vec<usize>>,
+    pub hosts: Vec<HostRoute>,
+    /// `(suffix without the star, host index, multi-label)`, longest suffix first.
+    pub wildcards: Vec<(String, usize, bool)>,
+    pub catch_alls: Vec<usize>,
+    /// Local address a Gateway answers on. A connection to that address only sees that Gateway.
+    pub gateway_ips: HashMap<IpAddr, String>,
+    pub certs: HashMap<String, Arc<CertifiedKey>>,
+    pub default_cert: Option<Arc<CertifiedKey>>,
+    pub backends: HashMap<String, Arc<BackendHandle>>,
+}
+
+impl Plan {
+    pub fn empty() -> Self {
+        Self {
+            ssl_redirect: true,
+            connect_timeout: Duration::from_secs(60),
+            read_timeout: Duration::from_secs(60),
+            send_timeout: Duration::from_secs(60),
+            body_limit: 1024 * 1024,
+            proxy_buffer_size: 4 * 1024,
+            https_port: 443,
+            exact_hosts: HashMap::new(),
+            hosts: Vec::new(),
+            wildcards: Vec::new(),
+            catch_alls: Vec::new(),
+            gateway_ips: HashMap::new(),
+            certs: HashMap::new(),
+            default_cert: None,
+            backends: HashMap::new(),
+        }
+    }
+
+    pub fn cert_for(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
+        let sni = sni.to_ascii_lowercase();
+        if let Some(cert) = self.certs.get(&sni) {
+            return Some(Arc::clone(cert));
+        }
+        for (suffix, _, multi_label) in &self.wildcards {
+            if host_matches_wildcard(&sni, suffix, *multi_label) {
+                if let Some(cert) = self.certs.get(&format!("*.{suffix}")) {
+                    return Some(Arc::clone(cert));
+                }
+            }
+        }
+        self.default_cert.clone()
+    }
+
+    pub fn gateway_for(&self, ip: IpAddr) -> Option<&str> {
+        self.gateway_ips.get(&ip).map(String::as_str)
+    }
+
+    pub fn find_host(&self, host: &str) -> Option<usize> {
+        self.find_host_on(None, host)
+    }
+
+    /// `gateway` is `namespace/name`. `None` searches every table. An empty owner is Ingress and stays visible.
+    pub fn find_host_on(&self, gateway: Option<&str>, host: &str) -> Option<usize> {
+        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        if let Some(indexes) = self.exact_hosts.get(&host) {
+            if let Some(idx) = self.pick(indexes, gateway) {
+                return Some(idx);
+            }
+        }
+        for (suffix, idx, multi_label) in &self.wildcards {
+            if self.gateway_visible(*idx, gateway) && host_matches_wildcard(&host, suffix, *multi_label) {
+                return Some(*idx);
+            }
+        }
+        for idx in &self.catch_alls {
+            if self.gateway_visible(*idx, gateway) {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    fn pick(&self, indexes: &[usize], gateway: Option<&str>) -> Option<usize> {
+        let mut ingress = None;
+        for idx in indexes {
+            let owner = self.hosts.get(*idx).map(|host| host.gateway.as_str()).unwrap_or("");
+            match gateway {
+                None => return Some(*idx),
+                Some(want) if owner == want => return Some(*idx),
+                Some(_) if owner.is_empty() => ingress = Some(*idx),
+                _ => {}
+            }
+        }
+        ingress
+    }
+
+    fn gateway_visible(&self, idx: usize, gateway: Option<&str>) -> bool {
+        let owner = self.hosts.get(idx).map(|host| host.gateway.as_str()).unwrap_or("");
+        match gateway {
+            None => true,
+            Some(want) => owner.is_empty() || owner == want,
+        }
+    }
+}
+
+fn host_matches_wildcard(host: &str, suffix: &str, multi_label: bool) -> bool {
+    let Some(label) = host.strip_suffix(suffix) else {
+        return false;
+    };
+    let Some(label) = label.strip_suffix('.') else {
+        return false;
+    };
+    !label.is_empty() && (multi_label || !label.contains('.'))
+}
+
+#[derive(Debug)]
+pub struct RouteMatch {
+    pub host_idx: usize,
+    pub path_idx: Option<usize>,
+    pub backend_id: String,
+    pub captures: Vec<String>,
+}
+
+pub fn match_request(plan: &Plan, host: &str, path: &str) -> Option<RouteMatch> {
+    match_http(plan, host, path, &[])
+}
+
+pub fn match_http(plan: &Plan, host: &str, path: &str, headers: &[(&str, &str)]) -> Option<RouteMatch> {
+    match_on(plan, None, host, path, headers)
+}
+
+pub fn match_on(
+    plan: &Plan,
+    gateway: Option<&str>,
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Option<RouteMatch> {
+    let host_idx = plan.find_host_on(gateway, host)?;
+    let route = &plan.hosts[host_idx];
+    if let Some((path_idx, captures)) = best_path(&route.paths, path, headers) {
+        let backend_id = route.paths[path_idx].backend.clone();
+        return Some(RouteMatch {
+            host_idx,
+            path_idx: Some(path_idx),
+            backend_id,
+            captures,
+        });
+    }
+    route.default_backend.clone().map(|backend_id| RouteMatch {
+        host_idx,
+        path_idx: None,
+        backend_id,
+        captures: Vec::new(),
+    })
+}
+
+fn headers_match(want: &[(String, String)], have: &[(&str, &str)]) -> bool {
+    want.iter().all(|(name, value)| {
+        have.iter()
+            .any(|(have_name, have_value)| have_name.eq_ignore_ascii_case(name) && *have_value == value.as_str())
+    })
+}
+
+fn best_path(paths: &[PathRule], path: &str, headers: &[(&str, &str)]) -> Option<(usize, Vec<String>)> {
+    let mut best: Option<(usize, i64, Vec<String>)> = None;
+    for (idx, rule) in paths.iter().enumerate() {
+        if !headers_match(&rule.headers, headers) {
+            continue;
+        }
+        let (score, captures) = match &rule.kind {
+            PathKind::Exact(exact) if exact == path => (3_000_000_000 + rule.headers.len() as i64, Vec::new()),
+            PathKind::Regex(re) => {
+                let Some(caps) = re.captures(path) else {
+                    continue;
+                };
+                let captures = (0..caps.len())
+                    .map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
+                    .collect();
+                (2_000_000_000 + rule.headers.len() as i64, captures)
+            }
+            PathKind::Prefix(prefix) if prefix_match(path, prefix) => {
+                let len = if prefix == "/" {
+                    0
+                } else {
+                    prefix.trim_end_matches('/').len()
+                };
+                (
+                    1_000_000_000 + (len as i64) * 1_000 + rule.headers.len() as i64,
+                    Vec::new(),
+                )
+            }
+            _ => continue,
+        };
+        let replace = best.as_ref().map(|(_, best_score, _)| score > *best_score).unwrap_or(true);
+        if replace {
+            best = Some((idx, score, captures));
+        }
+    }
+    best.map(|(idx, _, captures)| (idx, captures))
+}
+
+pub fn prefix_match(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        return true;
+    }
+    let prefix = prefix.trim_end_matches('/');
+    if path == prefix {
+        return true;
+    }
+    path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+pub fn apply_rewrite(target: &str, captures: &[String]) -> String {
+    let mut out = String::with_capacity(target.len());
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let n = (bytes[i + 1] - b'0') as usize;
+            if let Some(cap) = captures.get(n) {
+                out.push_str(cap);
+            }
+            i += 2;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        "/".into()
+    } else {
+        out
+    }
+}
+
+/// Keeps a `Backend` value live so the pingora load-balancing types stay part of the build.
+pub fn pingora_backend(addr: SocketAddr) -> Backend {
+    Backend::new(&addr.to_string()).unwrap_or_else(|_| {
+        Backend::new("0.0.0.0:0").expect("placeholder backend")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, last])
+    }
+
+    #[test]
+    fn rate_limits_are_per_client_ip() {
+        // limit-rpm 5, limit-burst-multiplier 1: like nginx, burst + 1 pass at once.
+        let limit = RateLimit::new(60_000, 5, 1);
+        let t = 1_000_000;
+        assert_eq!((0..10).filter(|_| limit.allow_at(ip(1), t)).count(), 6, "client 1: rate plus burst");
+        assert!(limit.allow_at(ip(2), t), "another client is not affected");
+        assert_eq!((0..10).filter(|_| limit.allow_at(ip(2), t)).count(), 5);
+    }
+
+    #[test]
+    fn a_limited_client_recovers_at_the_rate() {
+        let limit = RateLimit::new(60_000, 5, 1);
+        let t = 1_000_000;
+        while limit.allow_at(ip(1), t) {}
+        assert!(!limit.allow_at(ip(1), t + 11_000), "5 per minute: one request every 12 s");
+        assert!(limit.allow_at(ip(1), t + 12_000));
+        assert!(!limit.allow_at(ip(1), t + 12_000));
+        assert_eq!((0..10).filter(|_| limit.allow_at(ip(1), t + 600_000)).count(), 6, "idle long enough: full burst again");
+    }
+
+    #[test]
+    fn burst_defaults_to_five_times_the_rate() {
+        // ingress-nginx limit-burst-multiplier defaults to 5.
+        let limit = RateLimit::new(1_000, 2, DEFAULT_BURST_MULTIPLIER);
+        assert_eq!((0..50).filter(|_| limit.allow_at(ip(1), 5_000)).count(), 11);
+    }
+
+    #[test]
+    fn idle_clients_are_forgotten() {
+        let limit = RateLimit::new(1_000, 10, 1);
+        for last in 0..=255 {
+            assert!(limit.allow_at(ip(last), 0));
+        }
+        assert_eq!(limit.tracked(), 256);
+        limit.purge_at(10_000);
+        assert_eq!(limit.tracked(), 0, "every client is back to a full bucket, so none needs state");
+    }
+
+    #[test]
+    fn limit_state_applies_rps_and_rpm_per_client() {
+        let state = LimitState::from_limits(Limits { rps: None, rpm: Some(1), connections: None, burst_multiplier: Some(1) });
+        assert!(state.try_acquire(ip(1)));
+        assert!(state.try_acquire(ip(1)), "burst 1: the second request passes");
+        assert!(!state.try_acquire(ip(1)));
+        assert!(state.try_acquire(ip(2)));
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{user}:{pass}")))
+    }
+
+    #[test]
+    fn htpasswd_accepts_nginx_hash_formats() {
+        // Vectors from `openssl passwd -apr1 -salt parity secret` and base64(sha1("secret")).
+        let auth = BasicAuth::from_htpasswd("md5:$apr1$parity$yi5JV0VIab27W5cWwU5ky/\nsha:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=\n");
+        assert!(auth.check(Some(&basic("md5", "secret"))));
+        assert!(!auth.check(Some(&basic("md5", "Secret"))));
+        assert!(auth.check(Some(&basic("sha", "secret"))));
+        assert!(!auth.check(Some(&basic("sha", "nope"))));
+    }
+
+    #[test]
+    fn canary_follows_ingress_nginx_precedence() {
+        let c = |header: Option<&str>, value: Option<&str>, weight: u32| Canary {
+            backend: "c".into(),
+            weight,
+            header: header.map(Into::into),
+            header_value: value.map(Into::into),
+        };
+        let by_header = c(Some("X-Canary"), None, 0);
+        assert!(by_header.pick(Some("always"), || 99));
+        assert!(!by_header.pick(Some("never"), || 0));
+        assert!(!by_header.pick(Some("other"), || 0), "other values fall through to weight 0");
+        let header_and_weight = c(Some("X-Canary"), None, 100);
+        assert!(header_and_weight.pick(None, || 50), "absent header falls through to the weight");
+        assert!(!header_and_weight.pick(Some("never"), || 50));
+        let by_value = c(Some("X-Canary"), Some("blue"), 0);
+        assert!(by_value.pick(Some("blue"), || 99));
+        assert!(!by_value.pick(Some("always"), || 0), "with a header value only that value routes to canary");
+        let weighted = c(None, None, 30);
+        assert!(weighted.pick(None, || 29));
+        assert!(!weighted.pick(None, || 30));
+    }
+
+    #[test]
+    fn next_upstream_tries_count_the_first_attempt() {
+        let three = NextUpstream::default();
+        assert!(three.allows(0, 4) && three.allows(2, 4) && !three.allows(3, 4));
+        // Never more attempts than endpoints.
+        assert!(three.allows(1, 2) && !three.allows(2, 2));
+        let unlimited = NextUpstream { tries: 0, ..NextUpstream::default() };
+        assert!(unlimited.allows(3, 4) && !unlimited.allows(4, 4));
+        let once = NextUpstream { tries: 1, ..NextUpstream::default() };
+        assert!(once.allows(0, 4) && !once.allows(1, 4));
+    }
+
+    fn rule(kind: PathKind, backend: &str) -> PathRule {
+        PathRule {
+            kind,
+            path_label: "/".into(),
+            backend: backend.into(),
+            rewrite: None,
+            app_root: None,
+            force_ssl_redirect: false,
+            ssl_redirect: None,
+            connect_timeout: None,
+            read_timeout: None,
+            send_timeout: None,
+            body_limit: None,
+            next_upstream: NextUpstream::default(),
+            proxy_buffer_size: None,
+            proxy_ssl_verify: false,
+            canary: None,
+            affinity: None,
+            cors: None,
+            whitelist: Vec::new(),
+            auth: None,
+            headers: Vec::new(),
+            request_headers: HeaderMod::default(),
+            redirect: None,
+            ingress: "ing".into(),
+            namespace: "ns".into(),
+            service: "svc".into(),
+            limits: Arc::new(LimitState::from_limits(Limits::default())),
+            requests_ok: crate::metrics::counter("ing", "ns", "svc", 200, "/"),
+        }
+    }
+
+    #[test]
+    fn prefix_stops_at_segment_boundary() {
+        assert!(prefix_match("/foo", "/foo"));
+        assert!(prefix_match("/foo/bar", "/foo"));
+        assert!(prefix_match("/foo/", "/foo"));
+        assert!(!prefix_match("/foobar", "/foo"));
+        assert!(prefix_match("/anything", "/"));
+    }
+
+    #[test]
+    fn exact_beats_longer_prefix_and_regex_order() {
+        let mut plan = Plan::empty();
+        plan.hosts.push(HostRoute {
+            name: "ex.com".into(),
+            gateway: String::new(),
+            tls: false,
+            multi_label: false,
+            paths: vec![
+                rule(PathKind::Prefix("/".into()), "root"),
+                rule(PathKind::Prefix("/api".into()), "api"),
+                rule(PathKind::Exact("/api".into()), "exact"),
+                rule(
+                    PathKind::Regex(Regex::new(r"^/api/v(?<n>\d+)$").unwrap()),
+                    "re",
+                ),
+            ],
+            default_backend: None,
+        });
+        plan.exact_hosts.insert("ex.com".into(), vec![0]);
+        let exact = match_request(&plan, "ex.com", "/api").unwrap();
+        assert_eq!(exact.backend_id, "exact");
+        let nested = match_request(&plan, "ex.com", "/api/v2").unwrap();
+        assert_eq!(nested.backend_id, "re");
+        assert_eq!(nested.captures.get(1).map(String::as_str), Some("2"));
+        let other = match_request(&plan, "ex.com", "/zzz").unwrap();
+        assert_eq!(other.backend_id, "root");
+        assert!(match_request(&plan, "other.com", "/api").is_none());
+    }
+
+    #[test]
+    fn wildcard_host_is_one_label() {
+        let mut plan = Plan::empty();
+        plan.hosts.push(HostRoute {
+            name: "*.ex.com".into(),
+            gateway: String::new(),
+            tls: true,
+            multi_label: false,
+            paths: vec![rule(PathKind::Prefix("/".into()), "wild")],
+            default_backend: None,
+        });
+        plan.wildcards.push(("ex.com".into(), 0, false));
+        assert!(match_request(&plan, "a.ex.com", "/").is_some());
+        assert!(match_request(&plan, "a.b.ex.com", "/").is_none());
+        assert!(match_request(&plan, "ex.com", "/").is_none());
+    }
+
+    #[test]
+    fn header_match_beats_a_broader_exact_rule() {
+        let broad = rule(PathKind::Exact("/api".into()), "broad");
+        let mut narrow = rule(PathKind::Exact("/api".into()), "narrow");
+        narrow.headers.push(("version".into(), "one".into()));
+        let mut plan = Plan::empty();
+        plan.hosts.push(HostRoute {
+            name: "ex.com".into(),
+            gateway: String::new(),
+            tls: false,
+            multi_label: false,
+            paths: vec![broad, narrow],
+            default_backend: None,
+        });
+        plan.exact_hosts.insert("ex.com".into(), vec![0]);
+        let plain = match_http(&plan, "ex.com", "/api", &[]).unwrap();
+        assert_eq!(plain.backend_id, "broad");
+        let versioned = match_http(&plan, "ex.com", "/api", &[("Version", "one")]).unwrap();
+        assert_eq!(versioned.backend_id, "narrow");
+    }
+
+    #[test]
+    fn redirect_replaces_prefix_and_omits_the_default_port() {
+        let redir = RequestRedirect {
+            scheme: Some("https".into()),
+            hostname: Some("ex.com".into()),
+            path: Some(RedirectPath::Prefix("/svc".into())),
+            port: None,
+            status: 301,
+        };
+        let (status, loc) = redirect_location(&redir, "app.example:80", "/api/v1", "q=1", "/api");
+        assert_eq!(status, 301);
+        assert_eq!(loc, "https://ex.com/svc/v1?q=1");
+    }
+
+    #[test]
+    fn weighted_groups_keep_their_share() {
+        let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let set = BackendSet::from_groups(
+            "g",
+            vec![(1, vec![addr1]), (3, vec![addr2])],
+            LbPolicy::RoundRobin,
+            Protocol::Http,
+            Limits::default(),
+        );
+        assert_eq!(set.ring.iter().filter(|idx| **idx == 0).count(), 1);
+        assert_eq!(set.ring.iter().filter(|idx| **idx == 1).count(), 3);
+    }
+
+    #[test]
+    fn rewrite_substitutes_captures() {
+        assert_eq!(apply_rewrite("/$2", &["all".into(), "a".into(), "b".into()]), "/b");
+        assert_eq!(apply_rewrite("/app", &[]), "/app");
+    }
+
+    #[test]
+    fn round_robin_skips_a_down_endpoint() {
+        let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let set = BackendSet::new("b", vec![addr1, addr2], LbPolicy::RoundRobin, Protocol::Http, Limits::default());
+        set.note_failure(0);
+        let pick = set.select(None, &[], None).unwrap();
+        assert_eq!(set.endpoints[pick].addr, addr2);
+    }
+}

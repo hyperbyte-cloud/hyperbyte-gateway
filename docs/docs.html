@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hyperbyte-gateway documentation</title>
+  <meta name="description" content="Documentation for hyperbyte-gateway, the Kubernetes ingress controller in Rust: install, migrate from ingress-nginx or Traefik, annotations, rate limiting, TLS, Gateway API, flags, metrics and troubleshooting.">
+  <link rel="canonical" href="https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html">
+  <meta name="theme-color" content="#f1f0ea">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="hyperbyte-gateway">
+  <meta property="og:title" content="hyperbyte-gateway documentation">
+  <meta property="og:description" content="Install, migrate, annotations, rate limiting, TLS, Gateway API, flags, metrics and troubleshooting.">
+  <meta property="og:url" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html">
+  <meta property="og:image" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/og.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=2">
+  <link rel="stylesheet" href="docs.css?v=1">
+</head>
+<body class="docs">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="./" aria-label="hyperbyte-gateway home">
+        <img src="favicon.svg" alt="" width="44" height="36">
+        <span class="word">hyperbyte<span class="hyphen">-</span>gateway</span>
+        <span class="badge">Docs</span>
+      </a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="primary-nav">Menu</button>
+      <nav id="primary-nav" class="nav" aria-label="Primary">
+        <a href="./#benchmark">Benchmark</a>
+        <a href="./#compatibility">Compatibility</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+        <a href="./#faq">FAQ</a>
+        <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway" class="github">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="wrap docs-layout">
+    <aside class="toc" aria-label="Documentation">
+      <button class="toc-toggle" type="button" aria-expanded="false" aria-controls="toc-list">On this page</button>
+      <nav id="toc-list" class="toc-list">
+        <p class="toc-group">Getting started</p>
+        <a href="#overview">Overview</a>
+        <a href="#install">Install</a>
+        <a href="#migrate">Migrate an existing cluster</a>
+        <p class="toc-group">How it works</p>
+        <a href="#engines">Engines and protocols</a>
+        <a href="#data-planes">Gateway data planes</a>
+        <a href="#availability">Availability and shutdown</a>
+        <p class="toc-group">Ingress</p>
+        <a href="#annotations">Annotations</a>
+        <a href="#rate-limiting">Rate limiting</a>
+        <a href="#access-control">Allow lists and basic auth</a>
+        <a href="#tls">TLS and redirects</a>
+        <a href="#traffic">Canary, affinity, balancing</a>
+        <a href="#configmap">ConfigMap</a>
+        <p class="toc-group">Gateway API</p>
+        <a href="#gateway-api">Gateway API support</a>
+        <p class="toc-group">Operations</p>
+        <a href="#flags">Command-line flags</a>
+        <a href="#audit">Audit</a>
+        <a href="#observability">Health, metrics, logs</a>
+        <a href="#security">Security and RBAC</a>
+        <a href="#limits">Known limitations</a>
+        <a href="#troubleshooting">Troubleshooting</a>
+      </nav>
+    </aside>
+
+    <main id="content" class="doc">
+      <p class="kicker">Documentation · hyperbyte-gateway 0.1</p>
+      <h1>hyperbyte-gateway documentation</h1>
+      <p class="lead">A Kubernetes ingress controller in Rust. It serves your existing <code>Ingress</code> objects with the ingress-nginx annotations they already use, and Gateway API <code>HTTPRoute</code>s from the same process.</p>
+
+      <section id="overview">
+        <h2>Overview</h2>
+        <p>hyperbyte-gateway watches Ingresses, Gateway API objects, Services, EndpointSlices and Secrets, compiles them into a routing plan, and swaps that plan into the running proxy without a reload. There is no configuration file to render and no worker restart when something changes.</p>
+        <div class="facts">
+          <div><span>Controller name</span><code>hyperbyte.cloud/ingress</code></div>
+          <div><span>Default IngressClass</span><code>nginx</code></div>
+          <div><span>Image</span><code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code> · amd64 and arm64</div>
+          <div><span>Ports</span><code>80</code> HTTP · <code>443</code> HTTPS · <code>10254</code> health and metrics</div>
+          <div><span>License</span>Apache-2.0</div>
+        </div>
+        <p>What it is good at:</p>
+        <ul>
+          <li><strong>Drop-in for ingress-nginx.</strong> 37 <code>nginx.ingress.kubernetes.io</code> annotations behave as they do on ingress-nginx; the four snippet annotations are refused instead of being silently ignored.</li>
+          <li><strong>Fast HTTP/1.</strong> Cleartext HTTP/1.1 and HTTPS HTTP/1.1 run on a purpose-built per-thread event loop that serves more requests per CPU-second than nginx in the <a href="./#benchmark">benchmark</a>.</li>
+          <li><strong>Gateway API.</strong> GATEWAY-HTTP conformance v1.7.0: 40 passed, 0 failed. Every Gateway gets its own data plane, which has no Kubernetes API access.</li>
+        </ul>
+      </section>
+
+      <section id="install">
+        <h2>Install</h2>
+        <p>The Gateway API CRDs go first, because the manifest creates a GatewayClass.</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
+kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
+        <p>Or with Helm:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway \
+  --namespace hyperbyte-gateway --create-namespace</code></pre>
+        <p>Common values: <code>replicaCount</code>, <code>ingressClass.name</code> and <code>ingressClass.create</code>, <code>service.type</code> and <code>service.externalTrafficPolicy</code>, <code>config</code> (ConfigMap defaults), <code>resources</code>, <code>metrics.serviceMonitor.enabled</code>. The full list is in the <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/tree/main/charts/hyperbyte-gateway">chart's README</a>. <code>install.yaml</code> is the chart rendered with its defaults.</p>
+        <p>The manifest creates:</p>
+        <ul>
+          <li>the namespace <code>hyperbyte-gateway</code>, a ServiceAccount, ClusterRole, Role and bindings;</li>
+          <li>the IngressClass <code>nginx</code> and the GatewayClass <code>hyperbyte</code>, both owned by <code>hyperbyte.cloud/ingress</code>;</li>
+          <li>a Deployment behind a <code>LoadBalancer</code> Service on 80 and 443;</li>
+          <li>the <code>hyperbyte-gateway-config</code> Service (port 18000), which Gateway data planes dial for their configuration.</li>
+        </ul>
+        <p>Check it is up:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl -n hyperbyte-gateway get svc hyperbyte-gateway        # EXTERNAL-IP is your ingress address
+kubectl -n hyperbyte-gateway port-forward deploy/hyperbyte-gateway 10254 &amp;
+curl -s localhost:10254/healthz                               # ok</code></pre>
+        <div class="note"><strong>No load-balancer address?</strong> On bare metal or kind, a <code>LoadBalancer</code> Service may never get an address. Install a load balancer such as MetalLB. Until then, <code>--status-address=&lt;IP clients can reach&gt;</code> (chart value <code>statusAddress</code>) puts an address in Ingress status; Gateway data planes each publish their own Service's address and need a real load balancer.</div>
+      </section>
+
+      <section id="migrate">
+        <h2>Migrate an existing cluster</h2>
+        <p>A migration needs no change to your Ingress objects when their annotations are supported. Plan it in three stages: audit, run side by side, then move the ports.</p>
+
+        <h3>1. Audit</h3>
+        <p>List what will not carry over, from manifests or from the live cluster:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>hyperbyte-gateway audit -f k8s/manifests/     # or without -f to read the current cluster</code></pre>
+        <p>Exit status <code>0</code> means everything carries over, <code>1</code> that some annotations are unsupported and will be ignored, and <code>2</code> that a snippet annotation would stop an Ingress from being served. See <a href="#audit">Audit</a>.</p>
+        <p>The audit only knows <code>nginx.ingress.kubernetes.io/*</code> annotations. Coming from Traefik or another controller, translate their features by hand: a Traefik <code>ipAllowList</code> middleware becomes <a href="#access-control"><code>whitelist-source-range</code></a>, a <code>rateLimit</code> middleware becomes <a href="#rate-limiting"><code>limit-rpm</code> or <code>limit-rps</code></a>.</p>
+
+        <h3>2. Run side by side</h3>
+        <p>The controller selects Ingresses by <code>ingressClassName</code> alone, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, so certificate renewals keep working.</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway \
+  -n hyperbyte-gateway --create-namespace \
+  --set ingressClass.name=traefik --set ingressClass.create=false \
+  --set service.type=NodePort --set publishService.enabled=false</code></pre>
+        <ul>
+          <li>Run with <code>--ingress-class=&lt;your class&gt;</code> (<code>ingressClass.name</code> in the chart), for example <code>nginx</code> or <code>traefik</code>.</li>
+          <li>Leave out the manifest's IngressClass object: an IngressClass's controller field cannot be changed, and your existing class keeps working because only its name matters here.</li>
+          <li>Start with the Service as <code>NodePort</code> and without <code>--publish-service</code>, so the old controller keeps the ports and keeps writing Ingress status.</li>
+        </ul>
+        <p>Then compare every host through both controllers before any traffic moves:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code># old controller (live address) vs hyperbyte-gateway (node port 32704 here)
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' https://app.example.com/
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
+  --connect-to app.example.com:443:127.0.0.1:32704 https://app.example.com/</code></pre>
+        <div class="warn"><strong>Check access controls first.</strong> Any allow list or auth the old controller enforced with its own CRDs must exist as annotations before cutover, or those hosts become public. Test from an address that should be refused.</div>
+        <div class="warn"><strong>GitOps tools strip <code>kubectl</code> edits.</strong> Flux removes fields set through <code>kubectl</code>'s own field managers on objects it manages. Put new annotations in Git. If you need one live first, apply it under a separate field manager, which Flux leaves alone, and confirm it survives a reconcile:
+          <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl annotate ingress app --field-manager=ingress-migration \
+  nginx.ingress.kubernetes.io/whitelist-source-range=203.0.113.0/24</code></pre></div>
+
+        <h3>3. Move the ports</h3>
+        <p>When everything matches, take ports 80 and 443 off the old controller's Service and make ours a <code>LoadBalancer</code>. Keep <code>externalTrafficPolicy: Local</code> if allow lists or rate limits must see the client's address. Then add <code>--publish-service=hyperbyte-gateway/hyperbyte-gateway</code> so status points at our Service.</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl -n hyperbyte-gateway patch svc hyperbyte-gateway \
+  -p '{"spec":{"type":"LoadBalancer","externalTrafficPolicy":"Local"}}'</code></pre>
+        <p>Keep the old controller installed for a while. Rolling back is giving the ports back to it. hyperbyte-gateway does not proxy raw TCP or UDP, so leave the old controller (or a dedicated Service) for those.</p>
+      </section>
+
+      <section id="engines">
+        <h2>Engines and protocols</h2>
+        <p>One process serves every protocol, each on the engine that does it best:</p>
+        <table>
+          <thead><tr><th>Traffic</th><th>Served by</th></tr></thead>
+          <tbody>
+            <tr><td>Cleartext HTTP/1.1 on port 80</td><td>hyperbyte-gateway's own event loop, one per worker thread</td></tr>
+            <tr><td>HTTPS with HTTP/1.1 on port 443</td><td>The same event loop, with OpenSSL on the non-blocking socket</td></tr>
+            <tr><td>HTTPS with HTTP/2 on port 443</td><td>Handed to Pingora, which serves each connection on one thread</td></tr>
+            <tr><td>Backends speaking HTTPS, gRPC or gRPCS</td><td>Pingora, over a local Unix socket (<code>--handoff-socket</code>)</td></tr>
+          </tbody>
+        </table>
+        <p>On port 443 every connection's TLS ClientHello is read before the handshake, without consuming it. When the client offers <code>h2</code> in ALPN, the socket itself is passed to Pingora in-process: Pingora runs the handshake and serves HTTP/2 as if it had accepted the connection. Every other client gets the handshake and HTTP/1.1 from the event loop. Certificates are chosen by SNI from the live configuration in both cases.</p>
+        <p>Each connection stays on one thread from start to finish, as an nginx worker does, so requests on a busy connection never pay for cross-thread hand-offs.</p>
+        <p>Choose engines with <code>--http-engine</code> and <code>--https-engine</code> (<code>fast</code>, the default, or <code>pingora</code>). <code>--https-engine pingora</code> lets Pingora terminate all TLS.</p>
+      </section>
+
+      <section id="data-planes">
+        <h2>Gateway data planes</h2>
+        <p>Like Istio and NGINX Gateway Fabric, the controller provisions one data plane per Gateway: a Deployment (2 replicas), a <code>LoadBalancer</code> Service and a ServiceAccount named <code>&lt;gateway&gt;-&lt;gatewayclass&gt;</code> in the Gateway's namespace, owned by the Gateway. Labels and annotations in <code>spec.infrastructure</code> are copied onto them. Deleting the Gateway removes its data plane.</p>
+        <p>Data planes have <strong>no Kubernetes API access</strong>: their pods run with <code>automountServiceAccountToken: false</code> and no Role. The controller streams each one its configuration:</p>
+        <ul>
+          <li>a snapshot of only what that Gateway needs: its routes, the Services and EndpointSlices they use, and the TLS Secrets its listeners reference and are allowed to use under ReferenceGrant;</li>
+          <li>over TLS to the <code>hyperbyte-gateway-config</code> Service, trusting only the controller's own CA (Secret <code>hyperbyte-gateway-config-ca</code>);</li>
+          <li>authenticated with a projected ServiceAccount token whose audience is <code>hyperbyte-gateway</code>, checked with TokenReview. The token's identity decides which Gateway's snapshot is sent.</li>
+        </ul>
+        <p>A data plane keeps serving its last configuration when the controller is unavailable, and <code>/readyz</code> stays <code>503</code> until the first snapshot arrives, so new pods take traffic only once configured.</p>
+        <p><code>--gateway-mode=shared</code> keeps the older model: every Gateway is served by the controller's own pods on the controller's address.</p>
+      </section>
+
+      <section id="availability">
+        <h2>Availability and shutdown</h2>
+        <ul>
+          <li><strong>Replicas.</strong> Several controller replicas can share the Service. A Lease (<code>--election-id</code> in <code>--election-namespace</code>) picks the leader, which alone writes status and Events. Every replica serves traffic.</li>
+          <li><strong>No reloads.</strong> Configuration changes swap the routing plan in place. Existing connections and pooled upstream connections are kept.</li>
+          <li><strong>Graceful shutdown.</strong> Pods wait 5 seconds in <code>preStop</code> while Kubernetes removes their endpoint, as ingress-nginx's <code>wait-shutdown</code> does. On SIGTERM, the default engines keep accepting connections for a 3 second grace period, and in-flight requests get 2 more seconds.</li>
+          <li><strong>Upstream keep-alive.</strong> Upstream connections are pooled per worker thread and reused across requests.</li>
+        </ul>
+      </section>
+
+      <section id="annotations">
+        <h2>Annotations</h2>
+        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 37 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Annotation</th><th>Values and default</th><th>Behaviour</th></tr></thead>
+          <tbody>
+            <tr><td><code>ssl-redirect</code></td><td><code>true</code> when the host has TLS</td><td>Redirects HTTP to HTTPS with 308.</td></tr>
+            <tr><td><code>force-ssl-redirect</code></td><td><code>false</code></td><td>Redirects even when the host has no TLS section.</td></tr>
+            <tr><td><code>rewrite-target</code></td><td>Path, may use <code>$1</code>…</td><td>Rewrites the path sent upstream. Use with <code>use-regex</code> for capture groups.</td></tr>
+            <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions.</td></tr>
+            <tr><td><code>app-root</code></td><td>Path</td><td>Redirects <code>/</code> to this path (302, absolute URL).</td></tr>
+            <tr><td><code>proxy-connect-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream connect timeout.</td></tr>
+            <tr><td><code>proxy-read-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream read timeout.</td></tr>
+            <tr><td><code>proxy-send-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream send timeout.</td></tr>
+            <tr><td><code>proxy-body-size</code></td><td>Size, default <code>1m</code>; <code>0</code> is unlimited</td><td>Larger request bodies get 413.</td></tr>
+            <tr><td><code>proxy-buffer-size</code></td><td>Size, default <code>4k</code></td><td>Largest upstream response head accepted.</td></tr>
+            <tr><td><code>proxy-next-upstream</code></td><td><code>error</code>, <code>timeout</code>, <code>non_idempotent</code></td><td>When to retry the request on another endpoint. Status-code conditions such as <code>http_502</code> are not supported.</td></tr>
+            <tr><td><code>proxy-next-upstream-tries</code></td><td>Number</td><td>Most endpoints tried per request.</td></tr>
+            <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates.</td></tr>
+            <tr><td><code>backend-protocol</code></td><td><code>HTTP</code>, <code>HTTPS</code>, <code>GRPC</code>, <code>GRPCS</code></td><td>Protocol spoken to the backend.</td></tr>
+            <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret with key <code>auth</code></td><td>Basic authentication. See <a href="#access-control">Allow lists and basic auth</a>.</td></tr>
+            <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs</td><td>Other client addresses get 403.</td></tr>
+            <tr><td><code>limit-rps</code>, <code>limit-rpm</code></td><td>Number</td><td>Requests per second or minute, per client IP. See <a href="#rate-limiting">Rate limiting</a>.</td></tr>
+            <tr><td><code>limit-burst-multiplier</code></td><td>Number, default <code>5</code></td><td>Burst is the rate times this.</td></tr>
+            <tr><td><code>limit-connections</code></td><td>Number</td><td>Concurrent requests for the path (across all clients for now).</td></tr>
+            <tr><td><code>enable-cors</code></td><td><code>false</code></td><td>Answers preflight requests and adds CORS headers.</td></tr>
+            <tr><td><code>cors-allow-origin</code>, <code>cors-allow-methods</code>, <code>cors-allow-headers</code>, <code>cors-expose-headers</code>, <code>cors-allow-credentials</code>, <code>cors-max-age</code></td><td>As ingress-nginx</td><td>CORS response headers. <code>cors-enable</code> still works as an alias of <code>enable-cors</code>.</td></tr>
+            <tr><td><code>canary</code>, <code>canary-by-header</code>, <code>canary-by-header-value</code>, <code>canary-weight</code></td><td>As ingress-nginx</td><td>Splits traffic to a canary Ingress. See <a href="#traffic">Canary</a>.</td></tr>
+            <tr><td><code>affinity</code>, <code>session-cookie-name</code>, <code>session-cookie-max-age</code></td><td><code>cookie</code>; name <code>INGRESSCOOKIE</code></td><td>Sticky sessions with a cookie.</td></tr>
+            <tr><td><code>load-balance</code></td><td><code>round_robin</code> or <code>least_conn</code></td><td>Endpoint selection.</td></tr>
+            <tr><td><code>upstream-hash-by</code></td><td>nginx variable, for example <code>$request_uri</code></td><td>Consistent hashing on that value.</td></tr>
+          </tbody>
+        </table></div>
+        <h3 id="rejected">Refused</h3>
+        <p><code>configuration-snippet</code>, <code>server-snippet</code>, <code>auth-snippet</code> and <code>modsecurity-snippet</code> paste raw nginx configuration. An Ingress that uses one is <strong>not served</strong>, and a Warning Event says why, so a security setting can never be dropped silently. The ConfigMap keys <code>http-snippet</code>, <code>server-snippet</code> and <code>location-snippet</code> are refused the same way.</p>
+      </section>
+
+      <section id="rate-limiting">
+        <h2>Rate limiting</h2>
+        <p><code>limit-rps</code> and <code>limit-rpm</code> limit each <strong>client IP</strong> separately, with the semantics of nginx's <code>limit_req</code> with <code>burst</code> and <code>nodelay</code>: a client may send <em>burst + 1</em> requests at once, then one request every <em>period ÷ rate</em>. Burst is the rate times <code>limit-burst-multiplier</code> (default 5). Requests over the limit get <code>429</code>.</p>
+        <p>Limits apply to every path of the Ingress that carries them. To limit one endpoint, give it its own Ingress for the same host; Ingresses on one host are merged and the longest path wins:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api-waitlist
+  annotations:
+    nginx.ingress.kubernetes.io/limit-rpm: "5"              # 5 per minute per client
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "1" # 6 at once, then one every 12 s
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts: [api.example.com]
+    secretName: api-example-com-tls
+  rules:
+  - host: api.example.com
+    http:
+      paths:
+      - path: /v1/waitlist
+        pathType: Prefix
+        backend:
+          service: {name: api, port: {number: 8080}}</code></pre>
+        <p>The client address is the TCP peer. For it to be the real client, keep the Service's <code>externalTrafficPolicy: Local</code>. Limits are kept per replica; idle clients are forgotten automatically.</p>
+      </section>
+
+      <section id="access-control">
+        <h2>Allow lists and basic auth</h2>
+        <h3>Allow list</h3>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>nginx.ingress.kubernetes.io/whitelist-source-range: "203.0.113.0/24,198.51.100.7/32"</code></pre>
+        <p>Clients outside the ranges get <code>403</code>. As with rate limits, the Service needs <code>externalTrafficPolicy: Local</code> so the controller sees the client's address.</p>
+        <h3>Basic auth</h3>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>htpasswd -c auth alice
+kubectl create secret generic basic-auth --from-file=auth
+# on the Ingress:
+#   nginx.ingress.kubernetes.io/auth-type: basic
+#   nginx.ingress.kubernetes.io/auth-secret: basic-auth</code></pre>
+        <p>Password hashes may be bcrypt (<code>$2y$</code>), Apache MD5 (<code>$apr1$</code>, the <code>htpasswd</code> default) or <code>{SHA}</code>. Wrong or missing credentials get <code>401</code> with realm <code>ingress</code>. As on ingress-nginx, the <code>Authorization</code> header is not passed to the backend.</p>
+      </section>
+
+      <section id="tls">
+        <h2>TLS and redirects</h2>
+        <ul>
+          <li>Certificates come from <code>kubernetes.io/tls</code> Secrets named in the Ingress <code>tls</code> section or on Gateway listeners. They are picked per connection by SNI, including wildcards, and update without a restart, so cert-manager works unchanged.</li>
+          <li><code>--default-ssl-certificate=&lt;namespace/name&gt;</code> answers clients that send no SNI or an unknown name.</li>
+          <li>TLS 1.2 and 1.3 are accepted (Mozilla's intermediate profile). ALPN offers HTTP/2 and HTTP/1.1.</li>
+          <li>Hosts with TLS redirect HTTP to HTTPS with <code>308</code> unless <code>ssl-redirect: "false"</code>. A request that arrived over TLS is never redirected.</li>
+          <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, with the client's address and the scheme and port it connected to.</li>
+        </ul>
+      </section>
+
+      <section id="traffic">
+        <h2>Canary, affinity, balancing</h2>
+        <h3>Canary</h3>
+        <p>Mark a second Ingress for the same host and path with <code>canary: "true"</code>. With <code>canary-by-header</code>, a request whose header is <code>always</code> goes to the canary and <code>never</code> to the main backend; <code>canary-by-header-value</code> matches a specific value instead. Otherwise <code>canary-weight</code> (0–100) sends that share of requests to the canary.</p>
+        <h3>Session affinity</h3>
+        <p><code>affinity: cookie</code> sets a cookie (<code>INGRESSCOOKIE</code> unless <code>session-cookie-name</code> says otherwise) that pins the client to one endpoint. <code>session-cookie-max-age</code> makes it persistent.</p>
+        <h3>Load balancing</h3>
+        <p>Round robin by default. <code>load-balance: least_conn</code> picks the endpoint with the fewest requests in flight; <code>upstream-hash-by</code> hashes a request value so the same key reaches the same endpoint. Failed endpoints are skipped and retried according to <code>proxy-next-upstream</code>.</p>
+      </section>
+
+      <section id="configmap">
+        <h2>ConfigMap</h2>
+        <p>Point <code>--configmap=&lt;namespace/name&gt;</code> at a ConfigMap to set defaults for every Ingress. Annotations override them.</p>
+        <table>
+          <thead><tr><th>Key</th><th>Default</th></tr></thead>
+          <tbody>
+            <tr><td><code>ssl-redirect</code></td><td><code>true</code></td></tr>
+            <tr><td><code>proxy-connect-timeout</code>, <code>proxy-read-timeout</code>, <code>proxy-send-timeout</code></td><td><code>60</code> seconds</td></tr>
+            <tr><td><code>proxy-body-size</code></td><td><code>1m</code></td></tr>
+            <tr><td><code>proxy-buffer-size</code></td><td><code>4k</code></td></tr>
+          </tbody>
+        </table>
+        <p>Client-side timeouts follow ingress-nginx's defaults: 60 seconds for request headers and bodies, 75 seconds keep-alive, at most 1000 requests per connection.</p>
+      </section>
+
+      <section id="gateway-api">
+        <h2>Gateway API support</h2>
+        <p>Gateway API v1.7.0, GATEWAY-HTTP profile: <strong>40 passed, 0 failed</strong>. The GatewayClass must name <code>hyperbyte.cloud/ingress</code>; the manifest creates one called <code>hyperbyte</code>.</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: web, namespace: shop}
+spec:
+  gatewayClassName: hyperbyte
+  listeners:
+  - {name: http, port: 80, protocol: HTTP}
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: shop-tls}]}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: app, namespace: shop}
+spec:
+  parentRefs: [{name: web}]
+  hostnames: [shop.example.com]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    backendRefs: [{name: app, port: 80}]</code></pre>
+        <table>
+          <thead><tr><th>Supported</th><th>Not yet</th></tr></thead>
+          <tbody><tr>
+            <td>HTTP and HTTPS listeners (TLS Terminate); hostnames with wildcards; <code>allowedRoutes</code>; path <code>PathPrefix</code> and <code>Exact</code>; exact header matches; backend weights; <code>RequestRedirect</code> and <code>RequestHeaderModifier</code> filters; ReferenceGrant for Services and Secrets; status conditions.</td>
+            <td>GRPCRoute, TLSRoute, TCPRoute, UDPRoute; TLS passthrough; regular-expression, method and query matches; response header changes; URL rewrite; request mirroring.</td>
+          </tr></tbody>
+        </table>
+        <p>A data plane serves one HTTP and one HTTPS port; listeners on other ports are <code>Accepted=False</code> with reason <code>PortUnavailable</code>. The full matrix is in <a href="gateway-api.md">gateway-api.md</a>.</p>
+      </section>
+
+      <section id="flags">
+        <h2>Command-line flags</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Flag</th><th>Default</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code>--ingress-class</code></td><td><code>nginx</code></td><td>IngressClass name to serve, matched by name.</td></tr>
+            <tr><td><code>--controller-class</code></td><td><code>hyperbyte.cloud/ingress</code></td><td>Controller name for IngressClass and GatewayClass.</td></tr>
+            <tr><td><code>--watch-ingress-without-class</code></td><td><code>false</code></td><td>Also serve Ingresses with only the old <code>kubernetes.io/ingress.class</code> annotation.</td></tr>
+            <tr><td><code>--configmap</code></td><td>none</td><td><code>namespace/name</code> of the defaults ConfigMap.</td></tr>
+            <tr><td><code>--publish-service</code></td><td>none</td><td><code>namespace/name</code> of the Service whose address goes into Ingress status.</td></tr>
+            <tr><td><code>--status-address</code></td><td>none</td><td>Address for Ingress status (and Gateway status in shared mode) when that Service has none.</td></tr>
+            <tr><td><code>--default-ssl-certificate</code></td><td>none</td><td><code>namespace/name</code> of the TLS Secret for clients without a matching SNI.</td></tr>
+            <tr><td><code>--http-port</code>, <code>--https-port</code></td><td><code>80</code>, <code>443</code></td><td>Listening ports.</td></tr>
+            <tr><td><code>--healthz-port</code></td><td><code>10254</code></td><td><code>/healthz</code>, <code>/readyz</code> and <code>/metrics</code>.</td></tr>
+            <tr><td><code>--threads</code></td><td>CPU count</td><td>Worker threads per engine.</td></tr>
+            <tr><td><code>--http-engine</code></td><td><code>fast</code></td><td><code>fast</code> or <code>pingora</code> for cleartext HTTP.</td></tr>
+            <tr><td><code>--https-engine</code></td><td><code>fast</code></td><td><code>fast</code> (HTTP/1.1 on the event loop, HTTP/2 handed to Pingora) or <code>pingora</code>.</td></tr>
+            <tr><td><code>--handoff-socket</code></td><td><code>/run/hyperbyte-gateway/h1.sock</code></td><td>Unix socket to Pingora for HTTPS and gRPC backends.</td></tr>
+            <tr><td><code>--election-id</code>, <code>--election-namespace</code></td><td><code>hyperbyte-gateway</code></td><td>Leader election Lease.</td></tr>
+            <tr><td><code>--gateway-mode</code></td><td><code>provisioned</code></td><td><code>provisioned</code> (a data plane per Gateway) or <code>shared</code>.</td></tr>
+            <tr><td><code>--dataplane-image</code></td><td>none</td><td>Image for provisioned data planes; the manifest sets it to the controller's image.</td></tr>
+            <tr><td><code>--config-port</code></td><td><code>18000</code></td><td>Port of the data-plane config channel.</td></tr>
+            <tr><td><code>--config-service</code></td><td><code>hyperbyte-gateway/hyperbyte-gateway-config</code></td><td>Service in front of the config channel; its namespace holds the CA Secret.</td></tr>
+            <tr><td><code>--access-log</code></td><td>none</td><td>File for access log lines. See <a href="#observability">logs</a>.</td></tr>
+            <tr><td><code>--static-mode</code></td><td><code>false</code></td><td>Serve <code>--upstream</code> for <code>--host</code>/<code>--path</code> without Kubernetes; for testing and benchmarks.</td></tr>
+          </tbody>
+        </table></div>
+        <p><code>--gateway</code>, <code>--controller</code> and <code>--controller-token</code> are set by the controller on the data planes it provisions; you don't set them yourself.</p>
+      </section>
+
+      <section id="audit">
+        <h2>Audit</h2>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>hyperbyte-gateway audit -f k8s/manifests/                 # files or directories, multi-document YAML
+hyperbyte-gateway audit                                    # the current cluster
+hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
+        <table>
+          <thead><tr><th>Exit status</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>0</code></td><td>Every annotation carries over.</td></tr>
+            <tr><td><code>1</code></td><td>Some annotations are unsupported and will be ignored.</td></tr>
+            <tr><td><code>2</code></td><td>A snippet annotation would stop an Ingress from being served.</td></tr>
+            <tr><td><code>3</code></td><td>The audit itself failed, for example an unreadable file.</td></tr>
+          </tbody>
+        </table>
+        <p>The running controller reports the same findings as Warning Events (<code>UnsupportedAnnotation</code>, <code>RejectedSnippet</code>) on each Ingress, once per revision.</p>
+      </section>
+
+      <section id="observability">
+        <h2>Health, metrics, logs</h2>
+        <table>
+          <thead><tr><th>Endpoint on <code>:10254</code></th><th>Answers</th></tr></thead>
+          <tbody>
+            <tr><td><code>/healthz</code></td><td><code>200</code> while the process runs. Use it for liveness.</td></tr>
+            <tr><td><code>/readyz</code></td><td><code>200</code> once configured. A data plane answers <code>503</code> until its first snapshot arrives.</td></tr>
+            <tr><td><code>/metrics</code></td><td>Prometheus text.</td></tr>
+          </tbody>
+        </table>
+        <p>The request counter keeps ingress-nginx's name and labels, so existing dashboards keep working:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>nginx_ingress_controller_requests{ingress, namespace, service, status, path}</code></pre>
+        <p>Logs go to stderr; set the level with <code>RUST_LOG</code> (for example <code>RUST_LOG=info</code> or <code>debug</code>). <code>--access-log</code> writes one line per request — client, host, method, path and status — from a side thread. In this release it records requests served by Pingora (HTTP/2 and HTTPS or gRPC backends); requests on the HTTP/1 event loop are counted in the metric but not logged.</p>
+      </section>
+
+      <section id="security">
+        <h2>Security and RBAC</h2>
+        <ul>
+          <li>The controller reads Ingresses, Gateway API objects, Services, EndpointSlices, Secrets, ConfigMaps and Namespaces; writes their status and Events; and manages the Deployments, Services and ServiceAccounts of Gateway data planes. It creates Secrets only in its own namespace, for the config channel's CA, and can create TokenReviews.</li>
+          <li>Gateway data planes have no Kubernetes API access and receive only their own Gateway's certificates. See <a href="#data-planes">Gateway data planes</a>.</li>
+          <li>Containers run with a read-only root filesystem, no privilege escalation and all capabilities dropped except <code>NET_BIND_SERVICE</code>.</li>
+          <li>Snippet annotations, the usual way to inject configuration into ingress-nginx, are refused.</li>
+          <li>Upstream TLS certificates are not verified unless <code>proxy-ssl-verify: "on"</code>, as on ingress-nginx.</li>
+        </ul>
+      </section>
+
+      <section id="limits">
+        <h2>Known limitations</h2>
+        <ul>
+          <li>No raw TCP or UDP proxying (ingress-nginx's <code>tcp-services</code> ConfigMap, TCPRoute, UDPRoute).</li>
+          <li>HTTP/2 is served by Pingora and is slower than nginx per CPU; HTTP/1.1 is faster.</li>
+          <li><code>limit-connections</code> counts across all clients, not per client IP.</li>
+          <li><code>auth-realm</code> is not read; the realm is always <code>ingress</code>.</li>
+          <li>The access log covers Pingora-served requests only.</li>
+          <li>Rate-limit state is per replica.</li>
+          <li>Gateway API: see the <a href="#gateway-api">not-yet list</a>.</li>
+        </ul>
+      </section>
+
+      <section id="troubleshooting">
+        <h2>Troubleshooting</h2>
+        <dl class="faq">
+          <dt>An Ingress is ignored.</dt>
+          <dd>Check that its <code>ingressClassName</code> matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
+          <dt>Allow lists or rate limits apply to the wrong address.</dt>
+          <dd>The controller sees the TCP peer. Set <code>externalTrafficPolicy: Local</code> on its Service so the client address is preserved.</dd>
+          <dt>Gateway stays <code>AddressNotAssigned</code>.</dt>
+          <dd>The Gateway's data plane Service (<code>&lt;gateway&gt;-&lt;gatewayclass&gt;</code>, type <code>LoadBalancer</code>) has no address. Install a load balancer such as MetalLB or your cloud's. <code>--status-address</code> only applies to Gateways in shared mode.</dd>
+          <dt>A Gateway data plane is not ready.</dt>
+          <dd>It waits for its first configuration. Check that it can reach <code>hyperbyte-gateway-config</code> on port 18000 (NetworkPolicies) and read its log for <code>config stream</code> errors.</dd>
+          <dt>An annotation I added disappeared.</dt>
+          <dd>A GitOps tool reverted it. Put it in Git, or see the note in <a href="#migrate">Migrate</a>.</dd>
+          <dt>Requests get 502.</dt>
+          <dd>The backend refused or reset the connection, or has no ready endpoints. With <code>backend-protocol: HTTPS</code> or <code>GRPC</code>, also check the handoff socket is writable (<code>/run/hyperbyte-gateway</code> is an <code>emptyDir</code> in the manifest).</dd>
+        </dl>
+      </section>
+
+      <p class="doc-end">Something missing or wrong? <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/issues">Open an issue</a>.</p>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="wrap legal">
+      <span>hyperbyte-gateway 0.1.0</span>
+      <a href="./">Home</a>
+      <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">GitHub</a>
+      <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>
+    </div>
+  </footer>
+  <script src="docs.js?v=1"></script>
+</body>
+</html>

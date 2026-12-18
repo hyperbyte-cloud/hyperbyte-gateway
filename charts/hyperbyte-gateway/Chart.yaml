@@ -1,0 +1,21 @@
+apiVersion: v2
+name: hyperbyte-gateway
+description: Kubernetes ingress controller in Rust. Serves ingress-nginx Ingresses unchanged, and Gateway API HTTPRoutes.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.26.0-0"
+home: https://hyperbyte-cloud.github.io/hyperbyte-gateway/
+icon: https://hyperbyte-cloud.github.io/hyperbyte-gateway/favicon.svg
+sources:
+  - https://github.com/hyperbyte-cloud/hyperbyte-gateway
+keywords:
+  - ingress
+  - ingress-controller
+  - ingress-nginx
+  - gateway-api
+  - pingora
+license: Apache-2.0
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: networking

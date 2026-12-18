@@ -1,0 +1,160 @@
+{{- $fullname := include "hbg.fullname" . -}}
+{{- $image := include "hbg.image" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hbg.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "hbg.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hbg.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "hbg.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # Unix socket where Pingora takes requests for HTTPS and gRPC backends.
+        - name: run
+          emptyDir: {}
+      containers:
+        - name: controller
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            - --ingress-class={{ .Values.ingressClass.name }}
+            - --controller-class={{ .Values.controllerName }}
+            - --election-id={{ $fullname }}
+            - --election-namespace={{ .Release.Namespace }}
+            {{- if .Values.publishService.enabled }}
+            - --publish-service={{ default (printf "%s/%s" .Release.Namespace $fullname) .Values.publishService.pathOverride }}
+            {{- end }}
+            - --healthz-port={{ .Values.containerPorts.health }}
+            - --http-port={{ .Values.containerPorts.http }}
+            - --https-port={{ .Values.containerPorts.https }}
+            - --dataplane-image={{ default $image .Values.dataplane.image }}
+            - --config-port={{ .Values.containerPorts.config }}
+            - --config-service={{ .Release.Namespace }}/{{ include "hbg.configServiceName" . }}
+            {{- if .Values.config }}
+            - --configmap={{ .Release.Namespace }}/{{ $fullname }}
+            {{- end }}
+            {{- if ne .Values.gatewayMode "provisioned" }}
+            - --gateway-mode={{ .Values.gatewayMode }}
+            {{- end }}
+            {{- if ne .Values.httpEngine "fast" }}
+            - --http-engine={{ .Values.httpEngine }}
+            {{- end }}
+            {{- if ne .Values.httpsEngine "fast" }}
+            - --https-engine={{ .Values.httpsEngine }}
+            {{- end }}
+            {{- with .Values.threads }}
+            - --threads={{ . }}
+            {{- end }}
+            {{- with .Values.statusAddress }}
+            - --status-address={{ . }}
+            {{- end }}
+            {{- with .Values.defaultSSLCertificate }}
+            - --default-ssl-certificate={{ . }}
+            {{- end }}
+            {{- if .Values.watchIngressWithoutClass }}
+            - --watch-ingress-without-class=true
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . }}
+            {{- end }}
+          {{- if or .Values.logLevel .Values.extraEnv }}
+          env:
+            {{- with .Values.logLevel }}
+            - name: RUST_LOG
+              value: {{ . | quote }}
+            {{- end }}
+            {{- /* Values are quoted: Kubernetes wants strings, and --set turns 1 or true into other types. */}}
+            {{- range .Values.extraEnv }}
+            - name: {{ .name }}
+              {{- if hasKey . "value" }}
+              value: {{ .value | toString | quote }}
+              {{- end }}
+              {{- with .valueFrom }}
+              valueFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPorts.http }}
+            - name: https
+              containerPort: {{ .Values.containerPorts.https }}
+            - name: health
+              containerPort: {{ .Values.containerPorts.health }}
+            - name: config
+              containerPort: {{ .Values.containerPorts.config }}
+          # Keep serving while Kubernetes removes the endpoint (as ingress-nginx's
+          # wait-shutdown does); SIGTERM comes after.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ .Values.preStopSleepSeconds }}"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /run/hyperbyte-gateway
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

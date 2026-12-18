@@ -1,0 +1,359 @@
+use std::net::SocketAddr;
+
+use hyperbyte_gateway::controller::{backend_policy, compile, ClusterView, WatchConfig};
+use hyperbyte_gateway::plan::{match_request, LbPolicy};
+use k8s_openapi::api::core::v1::{Secret, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::networking::v1::Ingress;
+
+fn obj<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn compiles_prefix_exact_and_endpoints() {
+    let ingress: Ingress = obj(serde_json::json!({
+        "metadata": {"name": "app", "namespace": "shop"},
+        "spec": {
+            "ingressClassName": "nginx",
+            "rules": [{
+                "host": "shop.example",
+                "http": {"paths": [
+                    {"path": "/foo", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}},
+                    {"path": "/foo/exact", "pathType": "Exact", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+                ]}
+            }]
+        }
+    }));
+    let service: Service = obj(serde_json::json!({
+        "metadata": {"name": "web", "namespace": "shop"},
+        "spec": {"ports": [{"name": "http", "port": 80, "targetPort": 8080}]}
+    }));
+    let slice: EndpointSlice = obj(serde_json::json!({
+        "metadata": {
+            "name": "web-a",
+            "namespace": "shop",
+            "labels": {"kubernetes.io/service-name": "web"}
+        },
+        "addressType": "IPv4",
+        "endpoints": [
+            {"addresses": ["10.0.0.8"], "conditions": {"ready": true}},
+            {"addresses": ["10.0.0.9"], "conditions": {"ready": false}}
+        ],
+        "ports": [{"name": "http", "port": 8080}]
+    }));
+    let out = compile(
+        &WatchConfig::default(),
+        &ClusterView {
+            ingresses: &[ingress],
+            services: &[service],
+            slices: &[slice],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        },
+    );
+    assert!(out.rejected.is_empty());
+    let hit = match_request(&out.plan, "shop.example", "/foo/bar").unwrap();
+    assert_eq!(hit.backend_id, "shop/web/80");
+    let exact = match_request(&out.plan, "shop.example", "/foo/exact").unwrap();
+    assert_eq!(exact.path_idx, Some(1));
+    assert!(match_request(&out.plan, "shop.example", "/foobar").is_none());
+    let set = out.plan.backends["shop/web/80"].set.load();
+    let addrs: Vec<SocketAddr> = set.endpoints.iter().map(|ep| ep.addr).collect();
+    assert_eq!(addrs, vec!["10.0.0.8:8080".parse().unwrap()]);
+}
+
+#[test]
+fn rejects_snippets_and_applies_annotations() {
+    let bad: Ingress = obj(serde_json::json!({
+        "metadata": {
+            "name": "bad",
+            "namespace": "shop",
+            "annotations": {"nginx.ingress.kubernetes.io/configuration-snippet": "deny all;"}
+        },
+        "spec": {
+            "ingressClassName": "nginx",
+            "rules": [{"host": "bad.example", "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+            ]}}]
+        }
+    }));
+    let good: Ingress = obj(serde_json::json!({
+        "metadata": {
+            "name": "app",
+            "namespace": "shop",
+            "annotations": {
+                "nginx.ingress.kubernetes.io/use-regex": "true",
+                "nginx.ingress.kubernetes.io/rewrite-target": "/$2",
+                "nginx.ingress.kubernetes.io/load-balance": "least_conn",
+                "nginx.ingress.kubernetes.io/proxy-body-size": "8m",
+                "nginx.ingress.kubernetes.io/backend-protocol": "HTTPS",
+                "nginx.ingress.kubernetes.io/cors-enable": "true",
+                "nginx.ingress.kubernetes.io/whitelist-source-range": "10.0.0.0/8",
+                "nginx.ingress.kubernetes.io/affinity": "cookie"
+            }
+        },
+        "spec": {
+            "ingressClassName": "nginx",
+            "rules": [{"host": "app.example", "http": {"paths": [
+                {"path": "/api(/|$)(.*)", "pathType": "ImplementationSpecific", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+            ]}}]
+        }
+    }));
+    let service: Service = obj(serde_json::json!({
+        "metadata": {"name": "web", "namespace": "shop"},
+        "spec": {"ports": [{"port": 80, "targetPort": 8080}]}
+    }));
+    let out = compile(
+        &WatchConfig::default(),
+        &ClusterView {
+            ingresses: &[bad, good],
+            services: &[service],
+            slices: &[],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        },
+    );
+    assert!(out.rejected.iter().any(|line| line.contains("snippet")));
+    assert!(match_request(&out.plan, "bad.example", "/").is_none());
+    let found = match_request(&out.plan, "app.example", "/api/v1").unwrap();
+    let rule = &out.plan.hosts[found.host_idx].paths[found.path_idx.unwrap()];
+    assert_eq!(rule.rewrite.as_deref(), Some("/$2"));
+    assert_eq!(rule.body_limit, Some(8 * 1024 * 1024));
+    assert!(rule.cors.is_some());
+    assert_eq!(rule.whitelist.len(), 1);
+    assert!(rule.affinity.is_some());
+    assert_eq!(
+        backend_policy(&out.plan, "shop/web/80"),
+        Some(LbPolicy::LeastConn)
+    );
+    let set = out.plan.backends["shop/web/80"].set.load();
+    assert!(set.protocol.tls());
+    let _secret: Secret = obj(serde_json::json!({
+        "metadata": {"name": "unused", "namespace": "shop"},
+        "data": {"auth": "dXNlcjpwYXNz"}
+    }));
+}
+
+fn two_ingresses(first: (&str, &str, &str), second: (&str, &str, &str)) -> hyperbyte_gateway::plan::Plan {
+    // (name, creationTimestamp, path); both on host app.example, Service web in shop.
+    let mk = |(name, created, path): (&str, &str, &str), svc: &str| -> Ingress {
+        obj(serde_json::json!({
+            "metadata": {"name": name, "namespace": "shop", "creationTimestamp": created},
+            "spec": {"ingressClassName": "nginx", "rules": [{"host": "app.example", "http": {"paths": [
+                {"path": path, "pathType": "Prefix", "backend": {"service": {"name": svc, "port": {"number": 80}}}}
+            ]}}]}
+        }))
+    };
+    let svc = |name: &str| -> Service {
+        obj(serde_json::json!({"metadata": {"name": name, "namespace": "shop"}, "spec": {"ports": [{"name": "http", "port": 80}]}}))
+    };
+    compile(
+        &WatchConfig::default(),
+        &ClusterView {
+            ingresses: &[mk(first, "one"), mk(second, "two")],
+            services: &[svc("one"), svc("two")],
+            slices: &[],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        },
+    )
+    .plan
+}
+
+#[test]
+fn ingresses_sharing_a_host_merge_into_one_server() {
+    let plan = two_ingresses(("admin", "2024-01-01T00:00:00Z", "/admin"), ("public", "2024-01-02T00:00:00Z", "/public"));
+    assert_eq!(match_request(&plan, "app.example", "/admin/x").unwrap().backend_id, "shop/one/80");
+    assert_eq!(match_request(&plan, "app.example", "/public/x").unwrap().backend_id, "shop/two/80");
+}
+
+#[test]
+fn identical_paths_go_to_the_oldest_ingress() {
+    // "zeta" is older than "alpha", so it wins even though it sorts last by name.
+    let plan = two_ingresses(("zeta", "2024-01-01T00:00:00Z", "/"), ("alpha", "2024-06-01T00:00:00Z", "/"));
+    assert_eq!(match_request(&plan, "app.example", "/x").unwrap().backend_id, "shop/one/80");
+}
+
+#[test]
+fn next_upstream_tries_annotation_is_compiled() {
+    let mk = |annotations: serde_json::Value| -> Ingress {
+        obj(serde_json::json!({
+            "metadata": {"name": "app", "namespace": "shop", "annotations": annotations},
+            "spec": {"ingressClassName": "nginx", "rules": [{"host": "app.example", "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+            ]}}]}
+        }))
+    };
+    let tries_of = |ing: Ingress| {
+        let out = compile(
+            &WatchConfig::default(),
+            &ClusterView {
+                ingresses: &[ing],
+                services: &[],
+                slices: &[],
+                secrets: &[],
+                config: None,
+                default_secret: None,
+                gateway_classes: &[],
+                gateways: &[],
+                http_routes: &[],
+                grants: &[],
+                namespaces: &[],
+            },
+        );
+        out.plan.hosts[0].paths[0].next_upstream.tries
+    };
+    assert_eq!(tries_of(mk(serde_json::json!({"nginx.ingress.kubernetes.io/proxy-next-upstream-tries": "5"}))), 5);
+    assert_eq!(tries_of(mk(serde_json::json!({}))), 3);
+}
+
+#[test]
+fn proxy_buffer_size_comes_from_annotation_and_configmap() {
+    let ing: Ingress = obj(serde_json::json!({
+        "metadata": {"name": "app", "namespace": "shop",
+            "annotations": {"nginx.ingress.kubernetes.io/proxy-buffer-size": "16k"}},
+        "spec": {"ingressClassName": "nginx", "rules": [{"host": "app.example", "http": {"paths": [
+            {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+        ]}}]}
+    }));
+    let config: k8s_openapi::api::core::v1::ConfigMap = obj(serde_json::json!({
+        "metadata": {"name": "cfg", "namespace": "hyperbyte-gateway"},
+        "data": {"proxy-buffer-size": "8k"}
+    }));
+    let compile_with = |config: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
+        compile(
+            &WatchConfig::default(),
+            &ClusterView {
+                ingresses: std::slice::from_ref(&ing),
+                services: &[],
+                slices: &[],
+                secrets: &[],
+                config,
+                default_secret: None,
+                gateway_classes: &[],
+                gateways: &[],
+                http_routes: &[],
+                grants: &[],
+                namespaces: &[],
+            },
+        )
+        .plan
+    };
+    let plain = compile_with(None);
+    assert_eq!(plain.proxy_buffer_size, 4 * 1024, "ingress-nginx default");
+    assert_eq!(plain.hosts[0].paths[0].proxy_buffer_size, Some(16 * 1024));
+    assert_eq!(compile_with(Some(&config)).proxy_buffer_size, 8 * 1024);
+}
+
+#[test]
+fn enable_cors_is_the_ingress_nginx_annotation() {
+    let ing: Ingress = obj(serde_json::json!({
+        "metadata": {"name": "app", "namespace": "shop",
+            "annotations": {"nginx.ingress.kubernetes.io/enable-cors": "true",
+                            "nginx.ingress.kubernetes.io/cors-allow-origin": "https://a.example"}},
+        "spec": {"ingressClassName": "nginx", "rules": [{"host": "app.example", "http": {"paths": [
+            {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+        ]}}]}
+    }));
+    let plan = compile(
+        &WatchConfig::default(),
+        &ClusterView {
+            ingresses: &[ing],
+            services: &[],
+            slices: &[],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        },
+    )
+    .plan;
+    let cors = plan.hosts[0].paths[0].cors.as_ref().expect("enable-cors must turn CORS on");
+    assert_eq!(cors.allow_origin, "https://a.example");
+}
+
+#[test]
+fn proxy_ssl_verify_annotation_is_compiled() {
+    let mk = |annotations: serde_json::Value| -> Ingress {
+        obj(serde_json::json!({
+            "metadata": {"name": "app", "namespace": "shop", "annotations": annotations},
+            "spec": {"ingressClassName": "nginx", "rules": [{"host": "app.example", "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+            ]}}]}
+        }))
+    };
+    let verify_of = |ing: Ingress| {
+        compile(
+            &WatchConfig::default(),
+            &ClusterView {
+                ingresses: &[ing],
+                services: &[],
+                slices: &[],
+                secrets: &[],
+                config: None,
+                default_secret: None,
+                gateway_classes: &[],
+                gateways: &[],
+                http_routes: &[],
+                grants: &[],
+                namespaces: &[],
+            },
+        )
+        .plan
+        .hosts[0]
+        .paths[0]
+        .proxy_ssl_verify
+    };
+    assert!(verify_of(mk(serde_json::json!({"nginx.ingress.kubernetes.io/proxy-ssl-verify": "on"}))));
+    assert!(!verify_of(mk(serde_json::json!({"nginx.ingress.kubernetes.io/proxy-ssl-verify": "off"}))));
+    assert!(!verify_of(mk(serde_json::json!({}))), "ingress-nginx default is off");
+}
+
+#[test]
+fn configmap_proxy_body_size_zero_means_no_limit() {
+    let config: k8s_openapi::api::core::v1::ConfigMap = obj(serde_json::json!({
+        "metadata": {"name": "cfg", "namespace": "hyperbyte-gateway"},
+        "data": {"proxy-body-size": "0"}
+    }));
+    let plan = compile(
+        &WatchConfig::default(),
+        &ClusterView {
+            ingresses: &[],
+            services: &[],
+            slices: &[],
+            secrets: &[],
+            config: Some(&config),
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        },
+    )
+    .plan;
+    assert_eq!(plan.body_limit, usize::MAX, "ingress-nginx: 0 disables the limit");
+}

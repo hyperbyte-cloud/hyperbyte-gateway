@@ -1,0 +1,144 @@
+# Default values for hyperbyte-gateway. Names follow the ingress-nginx chart where the
+# meaning is the same.
+
+image:
+  repository: ghcr.io/hyperbyte-cloud/hyperbyte-gateway
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+# The IngressClass to serve. Ingresses are matched by ingressClassName alone, so an
+# existing class (nginx, traefik) can be served without editing any Ingress.
+ingressClass:
+  name: nginx
+  # Create the IngressClass object. Turn off when another controller's IngressClass
+  # with this name already exists: its controller field cannot be changed.
+  create: true
+  # Mark it as the cluster default (ingressclass.kubernetes.io/is-default-class).
+  default: false
+
+# Also serve Ingresses that only set the old kubernetes.io/ingress.class annotation.
+watchIngressWithoutClass: false
+
+# Controller name on the IngressClass and GatewayClass.
+controllerName: hyperbyte.cloud/ingress
+
+gatewayClass:
+  # Needs the Gateway API CRDs installed first.
+  create: true
+  name: hyperbyte
+
+# provisioned: a data plane (Deployment, Service, ServiceAccount) per Gateway.
+# shared: every Gateway is served by the controller's own pods.
+gatewayMode: provisioned
+
+dataplane:
+  # Image for provisioned data planes. Defaults to the controller image.
+  image: ""
+
+# Write the controller Service's address into Ingress and Gateway status.
+publishService:
+  enabled: true
+  # namespace/name of another Service to publish instead.
+  pathOverride: ""
+
+# Address for Ingress status when the Service never gets one (bare metal, kind). Gateway
+# data planes publish their own Service's address and need a load balancer.
+statusAddress: ""
+
+# namespace/name of the TLS Secret for clients without a matching SNI.
+defaultSSLCertificate: ""
+
+# Defaults for every Ingress, as ingress-nginx's ConfigMap. Creates a ConfigMap and
+# passes --configmap when not empty. Keys: ssl-redirect, proxy-connect-timeout,
+# proxy-read-timeout, proxy-send-timeout, proxy-body-size, proxy-buffer-size.
+config: {}
+
+# Engines: fast (the event loop; HTTPS HTTP/2 clients are handed to Pingora) or pingora.
+httpEngine: fast
+httpsEngine: fast
+
+# Worker threads per engine. Defaults to the container's CPU count.
+threads: null
+
+# RUST_LOG for the controller, for example info or debug.
+logLevel: ""
+
+extraArgs: []
+extraEnv: []
+
+containerPorts:
+  http: 80
+  https: 443
+  health: 10254
+  config: 18000
+
+service:
+  type: LoadBalancer
+  annotations: {}
+  labels: {}
+  # Local keeps the client's address, which allow lists and rate limits need.
+  externalTrafficPolicy: ""
+  loadBalancerIP: ""
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+  ports:
+    http: 80
+    https: 443
+  nodePorts:
+    http: ""
+    https: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+terminationGracePeriodSeconds: 30
+
+# Seconds to keep serving while Kubernetes removes the endpoint, before SIGTERM.
+preStopSleepSeconds: 5
+
+podSecurityContext: {}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+    add: ["NET_BIND_SERVICE"]
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+metrics:
+  # A ClusterIP Service for /metrics on the health port.
+  service:
+    enabled: false
+    annotations: {}
+  # A Prometheus Operator ServiceMonitor (needs metrics.service.enabled).
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    additionalLabels: {}

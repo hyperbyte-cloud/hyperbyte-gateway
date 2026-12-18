@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hyperbyte-gateway: Rust ingress-nginx replacement on Pingora</title>
+  <meta name="description" content="hyperbyte-gateway is an open-source Kubernetes ingress controller in Rust on Cloudflare Pingora. Keep ingressClassName: nginx and your annotations. Apache-2.0.">
+  <link rel="canonical" href="https://hyperbyte-cloud.github.io/hyperbyte-gateway/">
+  <meta name="theme-color" content="#f1f0ea">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="hyperbyte-gateway">
+  <meta property="og:title" content="hyperbyte-gateway: replace ingress-nginx, keep the nginx class">
+  <meta property="og:description" content="Open-source Kubernetes ingress controller in Rust on Cloudflare Pingora. Existing Ingress objects keep ingressClassName: nginx. 36 nginx annotations enforced, snippets rejected.">
+  <meta property="og:url" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/">
+  <meta property="og:image" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="hyperbyte-gateway: replace ingress-nginx, keep the nginx class. Kubernetes ingress controller in Rust on Cloudflare Pingora.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="hyperbyte-gateway: replace ingress-nginx, keep the nginx class">
+  <meta name="twitter:description" content="Open-source Kubernetes ingress controller in Rust on Cloudflare Pingora. Existing Ingress objects keep ingressClassName: nginx.">
+  <meta name="twitter:image" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/og.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="alternate" type="text/plain" href="llms.txt" title="llms.txt">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=2">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+    "name": "hyperbyte-gateway",
+    "description": "Open-source Kubernetes ingress controller written in Rust on Cloudflare Pingora. A successor to the retired community ingress-nginx: existing Ingress objects keep ingressClassName: nginx, 36 nginx.ingress.kubernetes.io annotations are enforced, and snippet annotations are rejected. It also serves Gateway API v1.7.0 HTTPRoutes.",
+    "applicationCategory": "DeveloperApplication",
+    "applicationSubCategory": "Kubernetes ingress controller",
+    "operatingSystem": "Kubernetes",
+    "softwareVersion": "0.1.0",
+    "programmingLanguage": "Rust",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "url": "https://hyperbyte-cloud.github.io/hyperbyte-gateway/",
+    "codeRepository": "https://github.com/hyperbyte-cloud/hyperbyte-gateway",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "What happened to ingress-nginx?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "The Kubernetes project announced in November 2025 that the community ingress-nginx controller would be retired in March 2026. After that it gets no releases, bug fixes, or security patches. Existing installs keep running, unpatched."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Is hyperbyte-gateway a drop-in replacement for ingress-nginx?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "For Ingress objects that use the 37 supported annotations, yes: the class stays nginx and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example auth-url, custom-http-errors, or ssl-passthrough), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, hyperbyte-gateway audit -f <manifests> lists them for you."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Do I need to change ingressClassName?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. The manifest creates an IngressClass named nginx whose controller is hyperbyte.cloud/ingress. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you apply."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Why are configuration-snippet and server-snippet rejected?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Snippets paste raw nginx configuration into the proxy. Configuration injection through annotations is the bug class behind IngressNightmare (CVE-2025-1974, CVSS 9.8). hyperbyte-gateway generates no nginx configuration: annotations are parsed into typed settings, there is no admission webhook, and an Ingress that uses a snippet is not served."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does it support the Gateway API?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes, HTTPRoute on Gateway API v1.7.0. The GATEWAY-HTTP conformance profile reports 40 passed and 0 failed. Each Gateway gets its own data plane and address, as with Istio. GRPCRoute, TLSRoute, TCPRoute, and UDPRoute are not supported yet."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "What isn't supported yet?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "TLS passthrough, snippet annotations, annotations not on the list above, the Gateway API routes listed above, method and query matches, response header changes, and URL rewrite on HTTPRoute. On HTTP/2, nginx serves more requests per second and per CPU-second in the benchmark."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Is it ready for production?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "It is an early release, version 0.1.0. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Why Rust and Pingora instead of nginx?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Rust is memory-safe, and Cloudflare's open-source Pingora framework handles TLS and HTTP/2. HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own event loop, which is faster than Pingora for that protocol; HTTP/2 runs on Pingora. Nothing writes or reloads an nginx config file."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "What license is it under?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Apache-2.0."
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="#top" aria-label="hyperbyte-gateway home">
+        <img src="favicon.svg" alt="" width="44" height="36">
+        <span class="word">hyperbyte<span class="hyphen">-</span>gateway</span>
+        <span class="badge">Controller</span>
+      </a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="primary-nav">Menu</button>
+      <nav id="primary-nav" class="nav" aria-label="Primary">
+        <a href="#benchmark">Benchmark</a>
+        <a href="#compatibility">Compatibility</a>
+        <a href="#gateway-api">Gateway API</a>
+        <a href="#install">Install</a>
+        <a href="docs.html">Docs</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway" class="github">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="content">
+    <div class="wrap hero" id="top">
+      <div>
+        <p class="pills">
+          <span>Kubernetes ingress controller</span>
+          <span>Rust · Cloudflare Pingora</span>
+          <span>Apache-2.0</span>
+        </p>
+        <h1>Replace ingress-nginx. <br>Keep the nginx class.</h1>
+        <p class="lede"><strong>hyperbyte-gateway is an open-source Kubernetes ingress controller written in Rust on Cloudflare Pingora.</strong> It takes over from the retired community ingress-nginx without touching your Ingress objects: they keep <code>ingressClassName: nginx</code>, 36 <code>nginx.ingress.kubernetes.io</code> annotations are enforced, and snippet annotations are rejected. The same process serves Gateway API v1.7.0 HTTPRoutes.</p>
+        <div class="cmd">
+          <code id="hero-cmd">kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>
+          <button type="button" data-copy="hero-cmd" aria-label="Copy install commands">Copy</button>
+        </div>
+        <p class="cmd-note">Gateway API CRDs first, then the controller. Version 0.1.0. See <a href="#install">Install</a> before replacing a running ingress-nginx.</p>
+      </div>
+      <figure class="face">
+        <svg class="flow" viewBox="0 0 520 320" role="img" aria-labelledby="face-title face-desc">
+          <title id="face-title">Ingress in a cluster</title>
+          <desc id="face-desc">Two clients reach hyperbyte-gateway. The ingress matches the request, sends it to a Service, and the Service sends it to a ready pod.</desc>
+          <rect width="520" height="320" fill="#1c1c1a"/>
+          <rect x="214" y="14" width="292" height="292" fill="none" stroke="#3a3a36" stroke-dasharray="3 4"/>
+          <text x="226" y="32" fill="#a8a79f" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="10" letter-spacing="1.4">CLUSTER</text>
+          <path class="lane" d="M78 86 C 100 86, 108 150, 128 150"/>
+          <path class="lane lane-move" d="M78 86 C 100 86, 108 150, 128 150"/>
+          <path class="lane" d="M78 230 C 100 230, 108 178, 128 178"/>
+          <path class="lane lane-move delay" d="M78 230 C 100 230, 108 178, 128 178"/>
+          <path class="lane" d="M236 142 C 258 142, 262 70, 286 70"/>
+          <path class="lane lane-move delay2" d="M236 142 C 258 142, 262 70, 286 70"/>
+          <path class="lane" d="M236 176 C 258 176, 262 246, 286 246"/>
+          <path class="lane lane-move" d="M236 176 C 258 176, 262 246, 286 246"/>
+          <path class="lane" d="M360 58 C 390 58, 398 46, 418 46"/>
+          <path class="lane lane-move delay" d="M360 58 C 390 58, 398 46, 418 46"/>
+          <path class="lane" d="M360 82 C 390 82, 398 98, 418 98"/>
+          <path class="lane lane-move delay2" d="M360 82 C 390 82, 398 98, 418 98"/>
+          <path class="lane" d="M360 234 C 390 234, 398 222, 418 222"/>
+          <path class="lane lane-move" d="M360 234 C 390 234, 398 222, 418 222"/>
+          <path class="lane" d="M360 258 C 390 258, 398 274, 418 274"/>
+          <path class="lane lane-move delay" d="M360 258 C 390 258, 398 274, 418 274"/>
+          <g font-family="IBM Plex Mono, ui-monospace, monospace" fill="#f1f0ea">
+            <rect x="8" y="66" width="70" height="40" fill="#1c1c1a" stroke="#f1f0ea"/>
+            <text x="43" y="84" text-anchor="middle" font-size="10" fill="#a8a79f">CLIENT</text>
+            <text x="43" y="98" text-anchor="middle" font-size="11">shop</text>
+            <rect x="8" y="210" width="70" height="40" fill="#1c1c1a" stroke="#f1f0ea"/>
+            <text x="43" y="228" text-anchor="middle" font-size="10" fill="#a8a79f">CLIENT</text>
+            <text x="43" y="242" text-anchor="middle" font-size="11">api</text>
+            <rect x="128" y="112" width="108" height="96" fill="#1c1c1a" stroke="#e4572e" stroke-width="1.5"/>
+            <text x="182" y="146" text-anchor="middle" font-size="11">INGRESS</text>
+            <text x="182" y="164" text-anchor="middle" font-size="10" fill="#e4572e">:80 · :443</text>
+            <text x="182" y="182" text-anchor="middle" font-size="10" fill="#c9c8c0">class nginx</text>
+            <rect x="286" y="48" width="74" height="44" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="323" y="66" text-anchor="middle" font-size="10" fill="#a8a79f">SERVICE</text>
+            <text x="323" y="82" text-anchor="middle" font-size="12">web</text>
+            <rect x="286" y="224" width="74" height="44" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="323" y="242" text-anchor="middle" font-size="10" fill="#a8a79f">SERVICE</text>
+            <text x="323" y="258" text-anchor="middle" font-size="12">api</text>
+            <rect x="418" y="32" width="78" height="28" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="432" y="50" font-size="11">web-0</text>
+            <circle cx="484" cy="46" r="3" fill="#e4572e"/>
+            <rect x="418" y="84" width="78" height="28" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="432" y="102" font-size="11">web-1</text>
+            <circle cx="484" cy="98" r="3" fill="#e4572e"/>
+            <rect x="418" y="208" width="78" height="28" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="432" y="226" font-size="11">api-0</text>
+            <circle cx="484" cy="222" r="3" fill="#e4572e"/>
+            <rect x="418" y="260" width="78" height="28" fill="#1c1c1a" stroke="#c9c8c0"/>
+            <text x="432" y="278" font-size="11">api-1</text>
+            <circle cx="484" cy="274" r="3" fill="#e4572e"/>
+          </g>
+          <circle class="dot" r="3.5" fill="#e4572e"><animateMotion dur="3.2s" repeatCount="indefinite" path="M72 86 C 100 86, 108 150, 128 150 H236 C 258 142, 262 70, 286 70 H360 C 390 58, 398 46, 418 46"/></circle>
+          <circle class="dot" r="3.5" fill="#f1f0ea"><animateMotion dur="3.2s" begin="1.6s" repeatCount="indefinite" path="M72 86 C 100 86, 108 150, 128 150 H236 C 258 142, 262 70, 286 70 H360 C 390 82, 398 98, 418 98"/></circle>
+          <circle class="dot" r="3.5" fill="#e4572e"><animateMotion dur="3.4s" begin="0.6s" repeatCount="indefinite" path="M72 230 C 100 230, 108 178, 128 178 H236 C 258 176, 262 246, 286 246 H360 C 390 234, 398 222, 418 222"/></circle>
+          <circle class="dot" r="3.5" fill="#f1f0ea"><animateMotion dur="3.4s" begin="2.2s" repeatCount="indefinite" path="M72 230 C 100 230, 108 178, 128 178 H236 C 258 176, 262 246, 286 246 H360 C 390 258, 398 274, 418 274"/></circle>
+        </svg>
+        <figcaption>Fig. 1 — Clients hit the ingress. It chooses a Service, and the Service chooses a ready pod.</figcaption>
+      </figure>
+    </div>
+
+    <section class="wrap section" id="benchmark">
+      <p class="kicker">01 — Benchmark</p>
+      <h2>Benchmark: hyperbyte-gateway vs nginx, Traefik, Envoy, Istio</h2>
+      <p class="sub">The proxies people already run: nginx 1.27 (configured the way ingress-nginx generates it), Traefik v3.3, Envoy 1.32, and the Istio gateway (proxy 1.27.1), next to hyperbyte-gateway. Same origins, same client, pinned to 12 CPUs.</p>
+      <div class="bench" id="bench-chart">
+        <div class="bench-controls">
+          <div role="tablist" aria-label="Protocol">
+            <button type="button" role="tab" id="proto-h1" aria-selected="true" data-proto="h1">HTTP/1</button>
+            <button type="button" role="tab" id="proto-h1s" aria-selected="false" data-proto="h1s">HTTP/1 TLS</button>
+            <button type="button" role="tab" id="proto-h2" aria-selected="false" data-proto="h2">HTTP/2</button>
+          </div>
+          <div role="tablist" aria-label="Metric">
+            <button type="button" role="tab" id="metric-rps" aria-selected="true" data-metric="rps">Requests/s</button>
+            <button type="button" role="tab" id="metric-p50" aria-selected="false" data-metric="p50">p50 latency</button>
+            <button type="button" role="tab" id="metric-cpu" aria-selected="false" data-metric="perCpu">Requests per CPU-second</button>
+          </div>
+        </div>
+        <ul class="legend">
+          <li><i class="swatch hb"></i>hyperbyte-gateway</li>
+          <li><i class="swatch nginx"></i>nginx</li>
+          <li><i class="swatch traefik"></i>Traefik</li>
+          <li><i class="swatch envoy"></i>Envoy</li>
+          <li><i class="swatch istio"></i>istio-gateway</li>
+        </ul>
+        <p class="bench-unit" id="bench-unit">Requests per second. Longer is more.</p>
+        <div class="panels" id="bench-panels"></div>
+        <p class="bench-lead" id="bench-lead" aria-live="polite">Highest throughput: hyperbyte-gateway at 1 client (15,351), hyperbyte-gateway at 32 clients (172,641), and nginx at 128 clients (183,129).</p>
+      </div>
+      <p class="caption">Fig. 2 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
+      <details class="numbers">
+        <summary>All benchmark numbers (requests per second, p50 latency, and CPU)</summary>
+        <div class="table-wrap"><table class="bench-table">
+        <caption>Requests per second (p50 latency in parentheses). Higher requests/s and lower latency are better.</caption>
+        <thead><tr><th scope="col">Proxy</th><th scope="col">HTTP/1 · 1 client</th><th scope="col">HTTP/1 · 32 clients</th><th scope="col">HTTP/1 · 128 clients</th><th scope="col">HTTP/1 TLS · 1 client</th><th scope="col">HTTP/1 TLS · 32 clients</th><th scope="col">HTTP/1 TLS · 128 clients</th><th scope="col">HTTP/2 · 1 client</th><th scope="col">HTTP/2 · 32 clients</th><th scope="col">HTTP/2 · 128 clients</th></tr></thead><tbody>
+        <tr><th scope="row">hyperbyte-gateway</th><td>15,351 <span>(60.0 µs)</span></td><td>172,641 <span>(152.0 µs)</span></td><td>182,568 <span>(507.0 µs)</span></td><td>11,661 <span>(76.0 µs)</span></td><td>134,732 <span>(191.0 µs)</span></td><td>149,688 <span>(595.0 µs)</span></td><td>5,806 <span>(162.0 µs)</span></td><td>61,581 <span>(462.0 µs)</span></td><td>80,938 <span>(1.42 ms)</span></td></tr>
+        <tr><th scope="row">nginx</th><td>13,866 <span>(69.0 µs)</span></td><td>153,017 <span>(156.0 µs)</span></td><td>183,129 <span>(592.0 µs)</span></td><td>11,497 <span>(81.0 µs)</span></td><td>119,203 <span>(187.0 µs)</span></td><td>143,454 <span>(720.0 µs)</span></td><td>7,893 <span>(116.0 µs)</span></td><td>73,058 <span>(422.0 µs)</span></td><td>96,524 <span>(1.04 ms)</span></td></tr>
+        <tr><th scope="row">Traefik</th><td>6,306 <span>(158.0 µs)</span></td><td>79,579 <span>(246.0 µs)</span></td><td>87,105 <span>(1.11 ms)</span></td><td>5,815 <span>(151.0 µs)</span></td><td>72,783 <span>(280.0 µs)</span></td><td>80,164 <span>(1.24 ms)</span></td><td>3,164 <span>(341.0 µs)</span></td><td>44,811 <span>(666.0 µs)</span></td><td>53,436 <span>(2.19 ms)</span></td></tr>
+        <tr><th scope="row">Envoy</th><td>5,927 <span>(163.0 µs)</span></td><td>68,629 <span>(412.0 µs)</span></td><td>87,033 <span>(1.42 ms)</span></td><td>5,640 <span>(172.0 µs)</span></td><td>62,747 <span>(485.0 µs)</span></td><td>80,926 <span>(1.57 ms)</span></td><td>4,415 <span>(220.0 µs)</span></td><td>46,783 <span>(646.0 µs)</span></td><td>61,982 <span>(1.96 ms)</span></td></tr>
+        <tr><th scope="row">istio-gateway</th><td>6,168 <span>(157.0 µs)</span></td><td>71,561 <span>(412.0 µs)</span></td><td>95,316 <span>(1.29 ms)</span></td><td>5,575 <span>(171.0 µs)</span></td><td>66,581 <span>(411.0 µs)</span></td><td>85,210 <span>(1.42 ms)</span></td><td>4,330 <span>(222.0 µs)</span></td><td>47,057 <span>(644.0 µs)</span></td><td>64,293 <span>(1.89 ms)</span></td></tr>
+        </tbody></table></div>
+        <div class="table-wrap"><table class="bench-table">
+        <caption>Requests per CPU-second (CPU used, where 100% is one core). Higher requests per CPU-second is more efficient.</caption>
+        <thead><tr><th scope="col">Proxy</th><th scope="col">HTTP/1 · 1 client</th><th scope="col">HTTP/1 · 32 clients</th><th scope="col">HTTP/1 · 128 clients</th><th scope="col">HTTP/1 TLS · 1 client</th><th scope="col">HTTP/1 TLS · 32 clients</th><th scope="col">HTTP/1 TLS · 128 clients</th><th scope="col">HTTP/2 · 1 client</th><th scope="col">HTTP/2 · 32 clients</th><th scope="col">HTTP/2 · 128 clients</th></tr></thead><tbody>
+        <tr><th scope="row">hyperbyte-gateway</th><td>27,076 <span>(57%)</span></td><td>30,353 <span>(569%)</span></td><td>32,093 <span>(569%)</span></td><td>20,211 <span>(58%)</span></td><td>23,582 <span>(571%)</span></td><td>25,394 <span>(590%)</span></td><td>9,123 <span>(64%)</span></td><td>9,962 <span>(618%)</span></td><td>12,942 <span>(625%)</span></td></tr>
+        <tr><th scope="row">nginx</th><td>23,484 <span>(59%)</span></td><td>25,266 <span>(606%)</span></td><td>27,488 <span>(666%)</span></td><td>18,355 <span>(63%)</span></td><td>19,183 <span>(622%)</span></td><td>20,645 <span>(695%)</span></td><td>16,907 <span>(47%)</span></td><td>20,383 <span>(359%)</span></td><td>20,000 <span>(483%)</span></td></tr>
+        <tr><th scope="row">Traefik</th><td>5,261 <span>(120%)</span></td><td>9,340 <span>(852%)</span></td><td>9,942 <span>(876%)</span></td><td>4,958 <span>(117%)</span></td><td>8,757 <span>(831%)</span></td><td>9,384 <span>(854%)</span></td><td>2,954 <span>(107%)</span></td><td>6,512 <span>(688%)</span></td><td>7,286 <span>(733%)</span></td></tr>
+        <tr><th scope="row">Envoy</th><td>7,241 <span>(82%)</span></td><td>7,719 <span>(890%)</span></td><td>9,124 <span>(954%)</span></td><td>6,924 <span>(81%)</span></td><td>7,076 <span>(887%)</span></td><td>8,795 <span>(920%)</span></td><td>6,226 <span>(71%)</span></td><td>6,762 <span>(692%)</span></td><td>8,110 <span>(764%)</span></td></tr>
+        <tr><th scope="row">istio-gateway</th><td>7,400 <span>(83%)</span></td><td>8,111 <span>(882%)</span></td><td>10,130 <span>(941%)</span></td><td>6,851 <span>(81%)</span></td><td>7,519 <span>(885%)</span></td><td>9,382 <span>(908%)</span></td><td>6,153 <span>(70%)</span></td><td>6,889 <span>(683%)</span></td><td>8,417 <span>(764%)</span></td></tr>
+        </tbody></table></div>
+      </details>
+    </section>
+
+    <section class="wrap section" id="compatibility">
+      <p class="kicker">02 — Compatibility</p>
+      <h2>What carries over from ingress-nginx</h2>
+      <p class="sub">The Ingress you already run is the config. The IngressClass stays <code>nginx</code>; its controller becomes <code>hyperbyte.cloud/ingress</code>.</p>
+      <ol class="route">
+        <li>
+          <span class="stop">01</span>
+          <h3>Keep</h3>
+          <p>Ingress objects stay. The annotations listed below still apply. <code>configuration-snippet</code>, <code>server-snippet</code>, <code>auth-snippet</code>, and <code>modsecurity-snippet</code> are refused.</p>
+        </li>
+        <li>
+          <span class="stop">02</span>
+          <h3>Shift</h3>
+          <p>Canary by header or by weight. Cookie affinity. Round-robin, least-conn, or hash.</p>
+        </li>
+        <li>
+          <span class="stop">03</span>
+          <h3>Guard</h3>
+          <p>TLS from a Secret. Basic auth. Rate limits. CORS. A source allow-list.</p>
+        </li>
+        <li>
+          <span class="stop">04</span>
+          <h3>Watch</h3>
+          <p><code>/healthz</code> and <code>/metrics</code> on port 10254. The request counter is named <code>nginx_ingress_controller_requests</code>, so a dashboard built for ingress-nginx still reads it.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="wrap section" id="annotations">
+      <p class="kicker">03 — Annotations</p>
+      <h2>Supported nginx.<wbr>ingress.<wbr>kubernetes.<wbr>io annotations</h2>
+      <p class="sub">37 annotations are enforced. Four snippet annotations are rejected: an Ingress that uses one is not served. Other annotations are ignored.</p>
+      <div class="cards">
+        <article>
+          <p class="idx">P01 · Class</p>
+          <h3>Class name stays nginx</h3>
+          <p>The IngressClass named <code>nginx</code> belongs to <code>hyperbyte.cloud/ingress</code>. You don't rename objects.</p>
+        </article>
+        <article>
+          <p class="idx">P02 · TLS</p>
+          <h3>TLS from a Secret</h3>
+          <p>Certs come from Secrets. SNI picks the cert. A listener with no hostname can use a default. <code>ssl-redirect</code> and <code>force-ssl-redirect</code> work. Passthrough isn't supported.</p>
+        </article>
+        <article>
+          <p class="idx">P03 · Path</p>
+          <h3>Paths and rewrites</h3>
+          <p>A prefix stops at a path segment. An exact path wins. <code>use-regex</code> plus <code>rewrite-target</code> rewrites the upstream path. <code>app-root</code> redirects <code>/</code>.</p>
+        </article>
+        <article>
+          <p class="idx">P04 · Canary</p>
+          <h3>Canary</h3>
+          <p><code>canary</code>, <code>canary-by-header</code>, <code>canary-by-header-value</code>, and <code>canary-weight</code> send some traffic to another backend.</p>
+        </article>
+        <article>
+          <p class="idx">P05 · Auth</p>
+          <h3>Basic auth</h3>
+          <p><code>auth-type: basic</code> and <code>auth-secret</code> check the Authorization header against an htpasswd Secret. The realm is always <code>ingress</code>; <code>auth-realm</code> is not read yet.</p>
+        </article>
+        <article>
+          <p class="idx">P06 · Limits</p>
+          <h3>Rate limits and timeouts</h3>
+          <p><code>limit-rps</code> and <code>limit-rpm</code> per client IP, with <code>limit-burst-multiplier</code>, and <code>limit-connections</code>. The proxy timeouts, <code>proxy-body-size</code>, and <code>proxy-buffer-size</code>.</p>
+        </article>
+        <article>
+          <p class="idx">P07 · Edge</p>
+          <h3>CORS, allow lists, cookies</h3>
+          <p><code>enable-cors</code> and the <code>cors-*</code> annotations, <code>whitelist-source-range</code>, and cookie affinity (<code>affinity: cookie</code>).</p>
+        </article>
+        <article>
+          <p class="idx">P08 · Balance</p>
+          <h3>How traffic is split</h3>
+          <p>Round-robin is the default. <code>load-balance: least_conn</code> and <code>upstream-hash-by</code> change it. <code>proxy-next-upstream</code> retries another endpoint.</p>
+        </article>
+      </div>
+      <p class="chips-label">All 37 enforced annotations</p>
+      <ul class="chips">
+        <li>ssl-redirect</li><li>force-ssl-redirect</li><li>rewrite-target</li><li>use-regex</li><li>app-root</li>
+        <li>proxy-connect-timeout</li><li>proxy-read-timeout</li><li>proxy-send-timeout</li><li>proxy-body-size</li><li>proxy-buffer-size</li>
+        <li>proxy-next-upstream</li><li>proxy-next-upstream-tries</li><li>backend-protocol</li><li>proxy-ssl-verify</li>
+        <li>auth-type</li><li>auth-secret</li>
+        <li>enable-cors</li><li>cors-allow-origin</li><li>cors-allow-methods</li><li>cors-allow-headers</li><li>cors-allow-credentials</li><li>cors-expose-headers</li><li>cors-max-age</li>
+        <li>canary</li><li>canary-by-header</li><li>canary-by-header-value</li><li>canary-weight</li>
+        <li>affinity</li><li>session-cookie-name</li><li>session-cookie-max-age</li>
+        <li>limit-rps</li><li>limit-rpm</li><li>limit-burst-multiplier</li><li>limit-connections</li>
+        <li>whitelist-source-range</li><li>load-balance</li><li>upstream-hash-by</li>
+      </ul>
+      <p class="chips-label">Rejected</p>
+      <ul class="chips no">
+        <li>configuration-snippet</li><li>server-snippet</li><li>auth-snippet</li><li>modsecurity-snippet</li>
+      </ul>
+    </section>
+
+    <section class="wrap section" id="gateway-api">
+      <p class="kicker">04 — Gateway API</p>
+      <h2>Gateway API v1.7.0 support</h2>
+      <p class="sub">For teams writing HTTPRoutes instead of Ingress, the same process and the same proxy serve Gateway API. The GatewayClass is <code>hyperbyte</code> (controller <code>hyperbyte.cloud/ingress</code>).</p>
+      <div class="split-list">
+        <div>
+          <h3>Conformance</h3>
+          <p>Gateway API v1.7.0, standard channel, profile GATEWAY-HTTP: <strong>40 tests passed, 0 failed</strong>. <a href="conformance-gateway-http.yaml">Conformance report</a> · <a href="gateway-api.md">Feature matrix</a>.</p>
+        </div>
+        <div>
+          <h3>Works</h3>
+          <p>HTTP and HTTPS listeners, TLS from Secrets, <code>PathPrefix</code> and <code>Exact</code> paths, exact header matches, backend weights, request redirects, request header changes, ReferenceGrant for cross-namespace Services and Secrets.</p>
+        </div>
+        <div>
+          <h3>Not yet</h3>
+          <p>GRPCRoute, TLSRoute, TCPRoute, UDPRoute, TLS passthrough, method and query matches, response header changes, URL rewrite. A data plane serves one HTTP and one HTTPS port per Gateway.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" id="install">
+      <p class="kicker">05 — Install</p>
+      <h2>Install on Kubernetes</h2>
+      <p class="sub">The manifest creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code>. It listens on 80, 443, and 10254.</p>
+      <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before applying, or try hyperbyte-gateway first on a staging cluster.</p>
+      <div class="codebox">
+        <div class="codehead">
+          <span class="code-label">hyperbyte-gateway · examples</span>
+          <div class="tabs" role="tablist" aria-label="Examples">
+            <button type="button" role="tab" id="tab-install" aria-controls="panel-install" aria-selected="true">install</button>
+            <button type="button" role="tab" id="tab-ingress" aria-controls="panel-ingress" aria-selected="false">ingress</button>
+            <button type="button" role="tab" id="tab-route" aria-controls="panel-route" aria-selected="false">httproute</button>
+          </div>
+        </div>
+        <div class="panel on" role="tabpanel" id="panel-install" aria-labelledby="tab-install">
+          <pre><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
+kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
+          <p class="hint">The Gateway API CRDs go first, because the manifest creates a GatewayClass. If the LoadBalancer Service never gets an address, pass <code>--status-address</code> so Gateways can become Programmed.</p>
+        </div>
+        <div class="panel" role="tabpanel" id="panel-ingress" aria-labelledby="tab-ingress" hidden>
+          <pre><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [shop.example.com]
+      secretName: shop-tls
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop
+                port:
+                  number: 8080</code></pre>
+          <p class="hint">The class stays <code>nginx</code>. TLS comes from the Secret. Body size and the redirect are annotations. Put them there, not in a snippet.</p>
+        </div>
+        <div class="panel" role="tabpanel" id="panel-route" aria-labelledby="tab-route" hidden>
+          <pre><code>apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+spec:
+  gatewayClassName: hyperbyte
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+spec:
+  parentRefs:
+    - name: web
+      sectionName: http
+  hostnames: ["shop.example.com"]
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: shop
+          port: 8080</code></pre>
+          <p class="hint">The Gateway uses the GatewayClass <code>hyperbyte</code>. The route attaches to it by name. Prefix and exact paths, exact header matches, weights, and redirects all work.</p>
+        </div>
+      </div>
+
+      <ol class="steps">
+        <li>
+          <span>01 · CRDs</span>
+          <code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml</code>
+          <button type="button" data-copy-text="kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml">Copy</button>
+        </li>
+        <li>
+          <span>02 · Controller</span>
+          <code>kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>
+          <button type="button" data-copy-text="kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml">Copy</button>
+        </li>
+        <li>
+          <span>03 · Class</span>
+          <code>ingressClassName: nginx</code>
+          <button type="button" data-copy-text="ingressClassName: nginx">Copy</button>
+        </li>
+        <li>
+          <span>04 · Health</span>
+          <code>kubectl -n hyperbyte-gateway port-forward deploy/hyperbyte-gateway 10254 &amp; curl -fsS http://127.0.0.1:10254/healthz</code>
+          <button type="button" data-copy-text="kubectl -n hyperbyte-gateway port-forward deploy/hyperbyte-gateway 10254 &amp; curl -fsS http://127.0.0.1:10254/healthz">Copy</button>
+        </li>
+      </ol>
+    </section>
+
+    <section class="wrap section" id="faq">
+      <p class="kicker">06 — FAQ</p>
+      <h2>Questions people ask</h2>
+      <div class="faq">
+        <div class="qa">
+          <h3>What happened to ingress-nginx?</h3>
+          <p>The Kubernetes project <a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">announced in November 2025</a> that the community ingress-nginx controller would be retired in March 2026. After that it gets no releases, bug fixes, or security patches. Existing installs keep running, unpatched.</p>
+        </div>
+        <div class="qa">
+          <h3>Is hyperbyte-gateway a drop-in replacement for ingress-nginx?</h3>
+          <p>For Ingress objects that use the 37 supported annotations, yes: the class stays <code>nginx</code> and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example <code>auth-url</code>, <code>custom-http-errors</code>, or <code>ssl-passthrough</code>), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, <code>hyperbyte-gateway audit -f &lt;manifests&gt;</code> lists them for you.</p>
+        </div>
+        <div class="qa">
+          <h3>Do I need to change ingressClassName?</h3>
+          <p>No. The manifest creates an IngressClass named <code>nginx</code> whose controller is <code>hyperbyte.cloud/ingress</code>. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you apply.</p>
+        </div>
+        <div class="qa">
+          <h3>Why are configuration-snippet and server-snippet rejected?</h3>
+          <p>Snippets paste raw nginx configuration into the proxy. Configuration injection through annotations is the bug class behind <a href="https://kubernetes.io/blog/2025/03/24/ingress-nginx-cve-2025-1974/">IngressNightmare (CVE-2025-1974, CVSS 9.8)</a>. hyperbyte-gateway generates no nginx configuration: annotations are parsed into typed settings, there is no admission webhook, and an Ingress that uses a snippet is not served.</p>
+        </div>
+        <div class="qa">
+          <h3>Does it support the Gateway API?</h3>
+          <p>Yes, HTTPRoute on Gateway API v1.7.0. The GATEWAY-HTTP conformance profile reports 40 passed and 0 failed. Each Gateway gets its own data plane and address, as with Istio. GRPCRoute, TLSRoute, TCPRoute, and UDPRoute are not supported yet.</p>
+        </div>
+        <div class="qa">
+          <h3>What isn't supported yet?</h3>
+          <p>TLS passthrough, snippet annotations, annotations not on the list above, the Gateway API routes listed above, method and query matches, response header changes, and URL rewrite on HTTPRoute. On HTTP/2, nginx serves more requests per second and per CPU-second in the benchmark.</p>
+        </div>
+        <div class="qa">
+          <h3>Is it ready for production?</h3>
+          <p>It is an early release, version 0.1.0. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory.</p>
+        </div>
+        <div class="qa">
+          <h3>Why Rust and Pingora instead of nginx?</h3>
+          <p>Rust is memory-safe, and Cloudflare's open-source Pingora framework handles TLS and HTTP/2. HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own event loop, which is faster than Pingora for that protocol; HTTP/2 runs on Pingora. Nothing writes or reloads an nginx config file.</p>
+        </div>
+        <div class="qa">
+          <h3>What license is it under?</h3>
+          <p>Apache-2.0.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="close">
+      <div class="wrap">
+        <p class="kicker on-dark">07 — Next</p>
+        <h2>Apply the files, then check health.</h2>
+        <p class="close-lead">Apply the Gateway API CRDs, then <code>install.yaml</code>. Leave <code>ingressClassName: nginx</code> alone. When the pod is up, <code>/healthz</code> on port 10254 answers <code>ok</code>.</p>
+        <a class="github fat" href="#install">Install steps</a>
+        <a class="github fat ghost" href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap foot">
+      <div>
+        <a class="brand" href="#top">
+          <img src="favicon.svg" alt="" width="44" height="36">
+          <span class="word">hyperbyte<span class="hyphen">-</span>gateway</span>
+        </a>
+        <p>Kubernetes ingress controller in Rust on Cloudflare Pingora. Your Ingress objects keep the class nginx.</p>
+      </div>
+      <nav aria-label="On this page">
+        <a href="#benchmark">Benchmark</a>
+        <a href="#compatibility">Compatibility</a>
+        <a href="#annotations">Annotations</a>
+        <a href="#gateway-api">Gateway API</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <nav aria-label="Project">
+        <a href="docs.html">Documentation</a>
+        <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a>
+        <a href="install.yaml">install.yaml</a>
+        <a href="gateway-api.md">Gateway API matrix</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>
+      </nav>
+    </div>
+    <div class="wrap legal">
+      <span>hyperbyte-gateway 0.1.0</span>
+      <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>
+    </div>
+  </footer>
+  <script src="site.js?v=12e"></script>
+</body>
+</html>

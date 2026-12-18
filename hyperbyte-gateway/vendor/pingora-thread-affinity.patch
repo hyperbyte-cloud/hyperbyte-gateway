@@ -1,0 +1,176 @@
+diff -ruN pingora-core-0.9.1/src/apps/mod.rs pingora-core/src/apps/mod.rs
+--- pingora-core-0.9.1/src/apps/mod.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/apps/mod.rs	2026-12-14 18:44:35.196153612 +0000
+@@ -329,7 +329,8 @@
+                 |h2_stream, guard| {
+                     let app = app.clone();
+                     let shutdown = shutdown_for_session.clone();
+-                    pingora_runtime::current_handle().spawn(async move {
++                    // hyperbyte-gateway patch: streams stay on their connection's thread.
++                    tokio::spawn(async move {
+                         // hold `guard` for the session's lifetime so the accept
+                         // loop's idle timeout sees this connection as busy.
+                         let _guard = guard;
+diff -ruN pingora-core-0.9.1/src/connectors/http/v2.rs pingora-core/src/connectors/http/v2.rs
+--- pingora-core-0.9.1/src/connectors/http/v2.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/connectors/http/v2.rs	2026-12-14 18:44:35.196153612 +0000
+@@ -489,8 +489,8 @@
+             let idle_meta = IdleConnection::new(meta);
+             let pool = self.idle_pool.clone(); //clone the arc
+             let keepalive_pool_callback = self.pool_callback.clone();
+-            let rt = pingora_runtime::current_handle();
+-            rt.spawn(async move {
++            // hyperbyte-gateway patch: the idle watcher stays on the connection's thread.
++            tokio::spawn(async move {
+                 if pool
+                     .idle_timeout(
+                         &idle_meta.connection,
+@@ -575,7 +575,6 @@
+ /// Perform an HTTP/2 handshake on the given stream with the given settings.
+ pub async fn handshake(stream: Stream, settings: H2HandshakeSettings) -> Result<ConnectionRef> {
+     use h2::client::Builder;
+-    use pingora_runtime::current_handle;
+ 
+     let max_streams = settings.max_streams;
+ 
+@@ -647,7 +646,8 @@
+ 
+     let (closed_tx, closed_rx) = watch::channel(false);
+ 
+-    current_handle().spawn(async move {
++    // hyperbyte-gateway patch: drive the upstream h2 connection on the thread using it.
++    tokio::spawn(async move {
+         drive_connection(
+             connection,
+             id,
+diff -ruN pingora-core-0.9.1/src/connectors/mod.rs pingora-core/src/connectors/mod.rs
+--- pingora-core-0.9.1/src/connectors/mod.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/connectors/mod.rs	2026-12-14 21:24:59.432644448 +0000
+@@ -261,7 +261,7 @@
+                         // test_reusable_stream: we assume server would never actively send data
+                         // first on an idle stream.
+                         #[cfg(unix)]
+-                        if peer.matches_fd(stream.id())
++                        if peer_matches_cached(peer, &stream)
+                             && test_reusable_stream(&mut stream, &self.unexpected_data_conn_count)
+                         {
+                             Some(stream)
+@@ -327,8 +327,8 @@
+         let idle_meta = IdleConnection::new(meta);
+         let pool = self.connection_pool.clone(); //clone the arc
+         let keepalive_pool_callback = self.keepalive_pool_callback.clone();
+-        let rt = pingora_runtime::current_handle();
+-        rt.spawn(async move {
++        // hyperbyte-gateway patch: the idle watcher stays on the connection's thread.
++        tokio::spawn(async move {
+             if pool
+                 .idle_poll(
+                     locked_stream,
+@@ -497,6 +497,25 @@
+ }
+ 
+ /// Test utilities for creating mock acceptors.
++/// hyperbyte-gateway patch: check a pooled stream's peer against the address cached in its
++/// socket digest, so reuse costs no `getpeername` per request. The digest caches the
++/// address after the first lookup. Proxied peers and unspecified destination addresses
++/// keep the original per-reuse check.
++#[cfg(unix)]
++fn peer_matches_cached<P: Peer>(peer: &P, stream: &Stream) -> bool {
++    use crate::protocols::l4::socket::SocketAddr as PeerAddr;
++    if peer.get_proxy().is_none() {
++        if let PeerAddr::Inet(want) = peer.address() {
++            if !want.ip().is_unspecified() {
++                if let Some(have) = stream.get_socket_digest().as_deref().and_then(|d| d.peer_addr()) {
++                    return have.as_inet() == Some(want);
++                }
++            }
++        }
++    }
++    peer.matches_fd(stream.id())
++}
++
+ #[cfg(all(test, unix))]
+ pub(crate) mod test_utils {
+     use tokio::io::AsyncWriteExt;
+diff -ruN pingora-core-0.9.1/src/protocols/http/v2/client.rs pingora-core/src/protocols/http/v2/client.rs
+--- pingora-core-0.9.1/src/protocols/http/v2/client.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/protocols/http/v2/client.rs	2026-12-14 18:44:35.204153733 +0000
+@@ -590,7 +590,8 @@
+         let dropped2 = dropped.clone();
+ 
+         if let Some(ping_pong) = c.ping_pong() {
+-            pingora_runtime::current_handle().spawn(async move {
++            // hyperbyte-gateway patch: keep pings on the connection's thread.
++            tokio::spawn(async move {
+                 do_ping_pong(ping_pong, interval, tx, dropped2, id).await;
+             });
+         } else {
+diff -ruN pingora-core-0.9.1/src/protocols/l4/stream.rs pingora-core/src/protocols/l4/stream.rs
+--- pingora-core-0.9.1/src/protocols/l4/stream.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/protocols/l4/stream.rs	2026-12-14 21:55:24.632306068 +0000
+@@ -625,7 +625,9 @@
+ 
+     /// Set the read and write buffer sizes
+     /// It is only set later because of the malloc overhead in critical accept() path
+-    pub(crate) fn set_buffer(&mut self, buffer: L4BufferSettings) {
++    // hyperbyte-gateway patch: public, so a connection handed over from another
++    // listener gets the same buffers as one Pingora accepted itself.
++    pub fn set_buffer(&mut self, buffer: L4BufferSettings) {
+         use std::mem;
+         // Since the buffers can't be resized in place,
+         // we take the raw stream out of them and put it in new buffers with the size we want
+diff -ruN pingora-core-0.9.1/src/services/listening.rs pingora-core/src/services/listening.rs
+--- pingora-core-0.9.1/src/services/listening.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/services/listening.rs	2026-12-14 18:44:35.208153793 +0000
+@@ -229,7 +229,10 @@
+                 Ok(io) => {
+                     let app = app_logic.clone();
+                     let shutdown = shutdown.clone();
+-                    current_handle().spawn(async move {
++                    // hyperbyte-gateway patch: process on the accepting thread. The socket
++                    // is registered with this thread's reactor, so the connection never
++                    // crosses threads (nginx's worker model).
++                    tokio::spawn(async move {
+                         let peer_addr = io.peer_addr();
+                         match timeout(Duration::from_secs(60), io.handshake()).await {
+                             Ok(handshake) => {
+@@ -300,13 +303,17 @@
+ 
+         let mut handlers = Vec::new();
+ 
++        // hyperbyte-gateway patch: one accept loop per runtime thread, so every thread
++        // takes connections (a no-op on a work-stealing runtime).
++        let handles = pingora_runtime::all_handles();
++        drop(runtime);
+         endpoints.into_iter().for_each(|endpoint| {
+-            for _ in 0..listeners_per_fd {
++            for rt in handles.iter().cycle().take(handles.len() * listeners_per_fd) {
+                 let shutdown = shutdown.clone();
+                 let my_app_logic = app_logic.clone();
+                 let endpoint = endpoint.clone();
+ 
+-                let jh = runtime.spawn(async move {
++                let jh = rt.spawn(async move {
+                     Self::run_endpoint(my_app_logic, endpoint, shutdown).await;
+                 });
+ 
+diff -ruN pingora-runtime-0.9.1/src/lib.rs pingora-runtime/src/lib.rs
+--- pingora-runtime-0.9.1/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-runtime/src/lib.rs	2026-12-14 18:44:35.208153793 +0000
+@@ -585,6 +585,16 @@
+     }
+ }
+ 
++/// hyperbyte-gateway patch: every thread's [Handle] when the current thread is under a
++/// `NoSteal` runtime, otherwise the current tokio runtime's. Used to run one accept loop
++/// per thread.
++pub fn all_handles() -> Vec<Handle> {
++    match CURRENT_HANDLE.get() {
++        Some(pools) => pools.get().unwrap().to_vec(),
++        None => vec![Handle::current()],
++    }
++}
++
+ type Control = (Sender<Duration>, JoinHandle<()>);
+ type Pools = Arc<OnceCell<Box<[Handle]>>>;
+ 

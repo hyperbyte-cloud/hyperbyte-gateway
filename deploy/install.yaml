@@ -1,0 +1,301 @@
+# hyperbyte-gateway, plain manifests. Generated from charts/hyperbyte-gateway by
+# deploy/render-install.sh; edit the chart, not this file.
+#
+#   kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+#   kubectl apply -f install.yaml
+#
+# Or with Helm:
+#   helm install hyperbyte-gateway charts/hyperbyte-gateway -n hyperbyte-gateway --create-namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hyperbyte-gateway
+---
+# Source: hyperbyte-gateway/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hyperbyte-gateway
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+---
+# Source: hyperbyte-gateway/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "ingressclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services", "secrets", "configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses", "gateways", "httproutes", "referencegrants"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses/status", "gateways/status", "httproutes/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  # One data plane per Gateway (Deployment, Service, ServiceAccount). Data planes get
+  # no Kubernetes API access: the controller streams each one its config.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "serviceaccounts"]
+    verbs: ["create", "update", "patch", "delete"]
+  # Data planes authenticate to the config channel with a ServiceAccount token.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+# Source: hyperbyte-gateway/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hyperbyte-gateway
+subjects:
+  - kind: ServiceAccount
+    name: hyperbyte-gateway
+    namespace: hyperbyte-gateway
+---
+# Source: hyperbyte-gateway/templates/rbac.yaml
+# The config channel's CA lives in this namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hyperbyte-gateway
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+# Source: hyperbyte-gateway/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hyperbyte-gateway
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hyperbyte-gateway
+subjects:
+  - kind: ServiceAccount
+    name: hyperbyte-gateway
+    namespace: hyperbyte-gateway
+---
+# Source: hyperbyte-gateway/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperbyte-gateway
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+    - name: https
+      port: 443
+      targetPort: https
+---
+# Source: hyperbyte-gateway/templates/service.yaml
+# Data planes dial the controller here for their config (TLS, token-authenticated).
+apiVersion: v1
+kind: Service
+metadata:
+  name: hyperbyte-gateway-config
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+  ports:
+    - name: config
+      port: 18000
+      targetPort: config
+---
+# Source: hyperbyte-gateway/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hyperbyte-gateway
+  namespace: hyperbyte-gateway
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hyperbyte-gateway
+      app.kubernetes.io/instance: hyperbyte-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hyperbyte-gateway
+        app.kubernetes.io/instance: hyperbyte-gateway
+    spec:
+      serviceAccountName: hyperbyte-gateway
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # Unix socket where Pingora takes requests for HTTPS and gRPC backends.
+        - name: run
+          emptyDir: {}
+      containers:
+        - name: controller
+          image: ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+          args:
+            - --ingress-class=nginx
+            - --controller-class=hyperbyte.cloud/ingress
+            - --election-id=hyperbyte-gateway
+            - --election-namespace=hyperbyte-gateway
+            - --publish-service=hyperbyte-gateway/hyperbyte-gateway
+            - --healthz-port=10254
+            - --http-port=80
+            - --https-port=443
+            - --dataplane-image=ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0
+            - --config-port=18000
+            - --config-service=hyperbyte-gateway/hyperbyte-gateway-config
+          ports:
+            - name: http
+              containerPort: 80
+            - name: https
+              containerPort: 443
+            - name: health
+              containerPort: 10254
+            - name: config
+              containerPort: 18000
+          # Keep serving while Kubernetes removes the endpoint (as ingress-nginx's
+          # wait-shutdown does); SIGTERM comes after.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /run/hyperbyte-gateway
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              add:
+              - NET_BIND_SERVICE
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+---
+# Source: hyperbyte-gateway/templates/classes.yaml
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  controller: hyperbyte.cloud/ingress
+---
+# Source: hyperbyte-gateway/templates/classes.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: hyperbyte
+  labels:
+    helm.sh/chart: hyperbyte-gateway-0.1.0
+    app.kubernetes.io/name: hyperbyte-gateway
+    app.kubernetes.io/instance: hyperbyte-gateway
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  controllerName: hyperbyte.cloud/ingress

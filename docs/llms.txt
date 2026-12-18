@@ -1,0 +1,31 @@
+# hyperbyte-gateway
+
+> hyperbyte-gateway is an open-source (Apache-2.0) Kubernetes ingress controller written in Rust on Cloudflare Pingora. It is a successor to the community ingress-nginx controller, which the Kubernetes project retired in March 2026: existing Ingress objects keep `ingressClassName: nginx`, 37 `nginx.ingress.kubernetes.io` annotations are enforced, and snippet annotations (configuration-snippet, server-snippet, auth-snippet, modsecurity-snippet) are rejected. The same process serves Gateway API v1.7.0 HTTPRoutes (GATEWAY-HTTP conformance: 40 passed, 0 failed; one data plane per Gateway). Current version: 0.1.0.
+
+Key facts:
+
+- Controller name: `hyperbyte.cloud/ingress`. IngressClass: `nginx`. GatewayClass: `hyperbyte`.
+- Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0`. Ports 80, 443, and 10254 (`/healthz`, `/metrics`).
+- Cleartext HTTP/1 runs on the controller's own event loop. TLS and HTTP/2 run on Pingora.
+- There is no nginx configuration and no admission webhook. Annotations are parsed into typed settings.
+- The request counter is `nginx_ingress_controller_requests`, so ingress-nginx dashboards still read it.
+- Not supported yet: TLS passthrough, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, HTTPRoute method/query matches, response header changes, URL rewrite, and annotations outside the supported list (for example auth-url, custom-http-errors, ssl-passthrough).
+
+## Docs
+
+- [Overview, benchmark, annotations, install, FAQ](https://hyperbyte-cloud.github.io/hyperbyte-gateway/): the project page
+- [Documentation](https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html): install, migration, annotations, rate limiting, TLS, Gateway API, flags, metrics, troubleshooting
+- [Install manifest](https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml): namespace, RBAC, IngressClass, GatewayClass, Deployment, and Service
+- [Gateway API feature matrix](https://hyperbyte-cloud.github.io/hyperbyte-gateway/gateway-api.md): what is programmed, partial, or missing
+- [Gateway API conformance report](https://hyperbyte-cloud.github.io/hyperbyte-gateway/conformance-gateway-http.yaml): v1.7.0, GATEWAY-HTTP profile
+
+## Install
+
+- [Gateway API v1.7.0 CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml): apply with `kubectl apply --server-side -f` before the manifest
+- Then: `kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml`
+
+## Optional
+
+- [Source code](https://github.com/hyperbyte-cloud/hyperbyte-gateway)
+- [ingress-nginx retirement announcement](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/)
+- [IngressNightmare advisory (CVE-2025-1974)](https://kubernetes.io/blog/2025/03/24/ingress-nginx-cve-2025-1974/)

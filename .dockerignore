@@ -1,0 +1,5 @@
+*
+!Cargo.toml
+!Cargo.lock
+!hyperbyte-gateway/
+hyperbyte-gateway/target

@@ -1,0 +1,15 @@
+hyperbyte-gateway is installed in {{ .Release.Namespace }}.
+
+Ingresses with ingressClassName: {{ .Values.ingressClass.name }} are served.
+{{- if .Values.gatewayClass.create }}
+Gateways with gatewayClassName: {{ .Values.gatewayClass.name }} get their own data plane.
+{{- end }}
+
+Address of the ingress:
+  kubectl -n {{ .Release.Namespace }} get svc {{ include "hbg.fullname" . }}
+
+Health and metrics:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "hbg.fullname" . }} {{ .Values.containerPorts.health }}
+  curl localhost:{{ .Values.containerPorts.health }}/healthz
+
+Documentation: https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html

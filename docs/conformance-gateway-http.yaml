@@ -1,0 +1,25 @@
+apiVersion: gateway.networking.k8s.io/v1
+date: "2026-12-14T22:07:14Z"
+gatewayAPIChannel: standard
+gatewayAPIVersion: v1.7.0
+implementation:
+  contact:
+  - https://github.com/hyperbyte-cloud/hyperbyte-gateway
+  organization: hyperbyte
+  project: hyperbyte-gateway
+  url: https://github.com/hyperbyte-cloud/hyperbyte-gateway
+  version: 0.1.0
+kind: ConformanceReport
+mode: default
+profiles:
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 40
+      Skipped: 0
+  name: GATEWAY-HTTP
+  summary: Core tests succeeded.
+succeededProvisionalTests:
+- GatewayPreserveForeignConditions
+- HTTPRoutePreserveForeignStatus

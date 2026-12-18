@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hbg.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hbg.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerIP }}
+  loadBalancerIP: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "hbg.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.ports.http }}
+      targetPort: http
+      {{- with .Values.service.nodePorts.http }}
+      nodePort: {{ . }}
+      {{- end }}
+    - name: https
+      port: {{ .Values.service.ports.https }}
+      targetPort: https
+      {{- with .Values.service.nodePorts.https }}
+      nodePort: {{ . }}
+      {{- end }}
+---
+# Data planes dial the controller here for their config (TLS, token-authenticated).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hbg.configServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hbg.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "hbg.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: config
+      port: {{ .Values.containerPorts.config }}
+      targetPort: config

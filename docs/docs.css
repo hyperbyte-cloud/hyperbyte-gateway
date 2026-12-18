@@ -1,0 +1,236 @@
+/* Documentation page: a sticky side menu beside one long article. Uses the tokens in styles.css. */
+
+.docs-layout {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 56px;
+  align-items: start;
+  padding-top: 40px;
+  padding-bottom: 96px;
+}
+
+/* Side menu */
+.toc {
+  position: sticky;
+  top: 88px;
+  max-height: calc(100vh - 112px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--rule);
+  padding-right: 16px;
+  scrollbar-width: thin;
+}
+.toc-toggle { display: none; }
+.toc-list { display: flex; flex-direction: column; }
+.toc-group {
+  margin: 20px 0 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--mute);
+}
+.toc-group:first-child { margin-top: 0; }
+.toc-list a {
+  display: block;
+  padding: 6px 10px;
+  margin-left: -10px;
+  border-left: 2px solid transparent;
+  font-size: 14px;
+  line-height: 1.35;
+  text-decoration: none;
+  color: var(--ink-2);
+}
+.toc-list a:hover { color: var(--ember-ink); }
+.toc-list a.active {
+  border-left-color: var(--ember);
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--paper-2);
+}
+
+/* Article */
+.doc { max-width: 780px; min-width: 0; }
+.doc .kicker {
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ember-text);
+  margin: 0 0 12px;
+}
+.doc h1 {
+  font-family: var(--display);
+  font-stretch: 85%;
+  font-weight: 800;
+  font-size: clamp(34px, 5vw, 52px);
+  line-height: 1.02;
+  letter-spacing: -0.01em;
+  margin: 0 0 16px;
+}
+.doc .lead { font-size: 19px; color: var(--ink-2); margin: 0 0 8px; }
+.doc section {
+  padding-top: 40px;
+  margin-top: 40px;
+  border-top: 1px solid var(--rule);
+  scroll-margin-top: 80px;
+}
+.doc h2 {
+  font-family: var(--display);
+  font-stretch: 90%;
+  font-weight: 750;
+  font-size: 30px;
+  line-height: 1.1;
+  margin: 0 0 16px;
+}
+.doc h3 {
+  font-size: 18px;
+  margin: 28px 0 8px;
+  scroll-margin-top: 80px;
+}
+.doc p, .doc li, .doc dd { color: var(--ink-2); }
+.doc ul { padding-left: 20px; }
+.doc li { margin: 6px 0; }
+.doc a { color: var(--ember-text); text-underline-offset: 3px; }
+.doc :not(pre) > code {
+  background: var(--paper-2);
+  border: 1px solid var(--rule);
+  padding: 1px 5px;
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+
+/* Key facts */
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1px;
+  background: var(--rule);
+  border: 1px solid var(--rule);
+  margin: 20px 0;
+}
+.facts div { background: var(--paper); padding: 12px 14px; font-size: 14px; }
+.facts span {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--mute);
+  margin-bottom: 4px;
+}
+
+/* Code */
+pre.code {
+  position: relative;
+  background: var(--code);
+  color: var(--code-text);
+  padding: 16px 18px;
+  margin: 16px 0;
+  overflow-x: auto;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+pre.code code { font-family: var(--mono); white-space: pre; }
+.copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: transparent;
+  color: var(--code-mute);
+  border: 1px solid #45453f;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.copy:hover { color: var(--code-text); border-color: var(--code-mute); }
+
+/* Tables */
+.doc table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 16px 0;
+  font-size: 14px;
+}
+.doc th, .doc td {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--rule);
+}
+.doc th {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--mute);
+  border-bottom: 1px solid var(--ink);
+}
+.doc .table-wrap { overflow-x: auto; }
+
+/* Callouts */
+.note, .warn {
+  border-left: 3px solid var(--ink);
+  background: var(--paper-2);
+  padding: 14px 16px;
+  margin: 18px 0;
+  font-size: 15px;
+  color: var(--ink-2);
+}
+.warn { border-left-color: var(--ember); }
+.warn pre.code { margin-bottom: 0; }
+
+/* Troubleshooting */
+.faq dt { font-weight: 600; margin-top: 18px; }
+.faq dd { margin: 4px 0 0; }
+
+.doc-end { margin-top: 56px; color: var(--mute); }
+
+/* Phones and narrow tablets: the menu becomes a collapsible bar under the header. */
+@media (max-width: 900px) {
+  .docs-layout { display: block; padding-top: 0; }
+  .toc {
+    position: sticky;
+    top: 64px;
+    z-index: 3;
+    max-height: none;
+    overflow: visible;
+    border-right: 0;
+    border-bottom: 1px solid var(--ink);
+    background: var(--paper);
+    margin: 0 -16px;
+    padding: 0 16px;
+  }
+  .toc-toggle {
+    display: flex;
+    width: 100%;
+    justify-content: space-between;
+    align-items: center;
+    background: transparent;
+    border: 0;
+    padding: 12px 0;
+    font-family: var(--mono);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .toc-toggle::after { content: "+"; font-size: 16px; }
+  .toc-toggle[aria-expanded="true"]::after { content: "−"; }
+  .toc-toggle .current { color: var(--ember-text); margin-left: 8px; }
+  .toc-list {
+    display: none;
+    max-height: 60vh;
+    overflow-y: auto;
+    padding-bottom: 12px;
+  }
+  .toc.open .toc-list { display: flex; }
+  .toc-list a { margin-left: 0; }
+  .doc { padding-top: 24px; }
+  .doc section, .doc h3 { scroll-margin-top: 120px; }
+}
+
+@media (max-width: 720px) {
+  .wrap.docs-layout { padding-left: 16px; padding-right: 16px; }
+  .doc h2 { font-size: 26px; }
+  pre.code { margin-left: -16px; margin-right: -16px; }
+}

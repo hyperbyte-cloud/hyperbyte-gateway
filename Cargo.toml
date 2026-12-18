@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["hyperbyte-gateway"]
+# Patched Pingora crates, used through [patch.crates-io] below.
+exclude = ["hyperbyte-gateway/vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/hyperbyte-cloud/hyperbyte-gateway"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Thread affinity for Pingora (see hyperbyte-gateway/vendor/README.md).
+[patch.crates-io]
+pingora-core = { path = "hyperbyte-gateway/vendor/pingora-core" }
+pingora-runtime = { path = "hyperbyte-gateway/vendor/pingora-runtime" }
