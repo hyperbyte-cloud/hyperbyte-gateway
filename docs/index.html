@@ -72,7 +72,7 @@
         "name": "Do I need to change ingressClassName?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "No. The manifest creates an IngressClass named nginx whose controller is hyperbyte.cloud/ingress. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you apply."
+          "text": "No. The chart creates an IngressClass named nginx whose controller is hyperbyte.cloud/ingress. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you install."
         }
       },
       {
@@ -161,10 +161,12 @@
         <p class="lede"><strong>hyperbyte-gateway is an open-source Kubernetes ingress controller written in Rust on Cloudflare Pingora.</strong> It takes over from the retired community ingress-nginx without touching your Ingress objects: they keep <code>ingressClassName: nginx</code>, 36 <code>nginx.ingress.kubernetes.io</code> annotations are enforced, and snippet annotations are rejected. The same process serves Gateway API v1.7.0 HTTPRoutes.</p>
         <div class="cmd">
           <code id="hero-cmd">kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>
+helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+  -n hyperbyte-gateway --create-namespace</code>
           <button type="button" data-copy="hero-cmd" aria-label="Copy install commands">Copy</button>
         </div>
-        <p class="cmd-note">Gateway API CRDs first, then the controller. Version 0.1.0. See <a href="#install">Install</a> before replacing a running ingress-nginx.</p>
+        <p class="cmd-note">Gateway API CRDs first, then the chart. Version 0.1.0. No Helm? <a href="#install">Use install.yaml</a>. Read <a href="#install">Install</a> before replacing a running ingress-nginx.</p>
       </div>
       <figure class="face">
         <svg class="flow" viewBox="0 0 520 320" role="img" aria-labelledby="face-title face-desc">
@@ -395,8 +397,8 @@ kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yam
     <section class="wrap section" id="install">
       <p class="kicker">05 — Install</p>
       <h2>Install on Kubernetes</h2>
-      <p class="sub">The manifest creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code>. It listens on 80, 443, and 10254.</p>
-      <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before applying, or try hyperbyte-gateway first on a staging cluster.</p>
+      <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code>. It listens on 80, 443, and 10254.</p>
+      <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before installing, or try hyperbyte-gateway first on a staging cluster.</p>
       <div class="codebox">
         <div class="codehead">
           <span class="code-label">hyperbyte-gateway · examples</span>
@@ -408,9 +410,11 @@ kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yam
         </div>
         <div class="panel on" role="tabpanel" id="panel-install" aria-labelledby="tab-install">
           <pre><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
+helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+  -n hyperbyte-gateway --create-namespace
 kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
-          <p class="hint">The Gateway API CRDs go first, because the manifest creates a GatewayClass. If the LoadBalancer Service never gets an address, pass <code>--status-address</code> so Gateways can become Programmed.</p>
+          <p class="hint">The Gateway API CRDs go first, because the chart creates a GatewayClass. Without Helm: <code>kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>, the chart rendered with its defaults. If the LoadBalancer Service never gets an address, pass <code>--status-address</code> so Gateways can become Programmed.</p>
         </div>
         <div class="panel" role="tabpanel" id="panel-ingress" aria-labelledby="tab-ingress" hidden>
           <pre><code>apiVersion: networking.k8s.io/v1
@@ -478,9 +482,10 @@ spec:
           <button type="button" data-copy-text="kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml">Copy</button>
         </li>
         <li>
-          <span>02 · Controller</span>
-          <code>kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>
-          <button type="button" data-copy-text="kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml">Copy</button>
+          <span>02 · Chart</span>
+          <code>helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace</code>
+          <button type="button" data-copy-text="helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts&#10;helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace">Copy</button>
         </li>
         <li>
           <span>03 · Class</span>
@@ -509,7 +514,7 @@ spec:
         </div>
         <div class="qa">
           <h3>Do I need to change ingressClassName?</h3>
-          <p>No. The manifest creates an IngressClass named <code>nginx</code> whose controller is <code>hyperbyte.cloud/ingress</code>. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you apply.</p>
+          <p>No. The chart creates an IngressClass named <code>nginx</code> whose controller is <code>hyperbyte.cloud/ingress</code>. Because an IngressClass's controller can't be changed, remove the one ingress-nginx created before you install, or set <code>ingressClass.create=false</code> and serve it side by side.</p>
         </div>
         <div class="qa">
           <h3>Why are configuration-snippet and server-snippet rejected?</h3>
@@ -541,8 +546,8 @@ spec:
     <section class="close">
       <div class="wrap">
         <p class="kicker on-dark">07 — Next</p>
-        <h2>Apply the files, then check health.</h2>
-        <p class="close-lead">Apply the Gateway API CRDs, then <code>install.yaml</code>. Leave <code>ingressClassName: nginx</code> alone. When the pod is up, <code>/healthz</code> on port 10254 answers <code>ok</code>.</p>
+        <h2>Install the chart, then check health.</h2>
+        <p class="close-lead">Apply the Gateway API CRDs, then install the Helm chart. Leave <code>ingressClassName: nginx</code> alone. When the pod is up, <code>/healthz</code> on port 10254 answers <code>ok</code>.</p>
         <a class="github fat" href="#install">Install steps</a>
         <a class="github fat ghost" href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a>
       </div>
@@ -569,6 +574,7 @@ spec:
       <nav aria-label="Project">
         <a href="docs.html">Documentation</a>
         <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a>
+        <a href="charts/index.yaml">Helm repository</a>
         <a href="install.yaml">install.yaml</a>
         <a href="gateway-api.md">Gateway API matrix</a>
         <a href="llms.txt">llms.txt</a>

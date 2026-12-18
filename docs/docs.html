@@ -98,17 +98,23 @@
 
       <section id="install">
         <h2>Install</h2>
-        <p>The Gateway API CRDs go first, because the manifest creates a GatewayClass.</p>
+        <p>Install with Helm. The Gateway API CRDs go first, because the chart creates a GatewayClass.</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+  --namespace hyperbyte-gateway --create-namespace</code></pre>
+        <p>Pin a release with <code>--version</code>. <code>helm upgrade</code> moves to a new one, <code>helm rollback</code> goes back, and <code>helm uninstall</code> removes everything, cluster-wide objects included. The chart is also at <code>oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway</code>.</p>
+        <p>Common values: <code>replicaCount</code>, <code>ingressClass.name</code> and <code>ingressClass.create</code>, <code>service.type</code> and <code>service.externalTrafficPolicy</code>, <code>config</code> (ConfigMap defaults), <code>resources</code>, <code>metrics.serviceMonitor.enabled</code>. The full list is in the <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/tree/main/charts/hyperbyte-gateway">chart's README</a>. Set them with <code>--set</code> or a values file:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm upgrade --install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+  -n hyperbyte-gateway --create-namespace \
+  --set replicaCount=2 --set service.externalTrafficPolicy=Local</code></pre>
+        <h3 id="without-helm">Without Helm</h3>
+        <p><code>install.yaml</code> is the chart rendered with its defaults, for plain <code>kubectl</code> and GitOps tools that apply manifests. Each <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/releases">release</a> attaches one pinned to its version; the site serves the latest release's.</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
 kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
-        <p>Or with Helm:</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
-  --namespace hyperbyte-gateway --create-namespace</code></pre>
-        <p>The chart is also at <code>oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway</code> for registries that mirror OCI artifacts.</p>
-        <p>Common values: <code>replicaCount</code>, <code>ingressClass.name</code> and <code>ingressClass.create</code>, <code>service.type</code> and <code>service.externalTrafficPolicy</code>, <code>config</code> (ConfigMap defaults), <code>resources</code>, <code>metrics.serviceMonitor.enabled</code>. The full list is in the <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/tree/main/charts/hyperbyte-gateway">chart's README</a>. <code>install.yaml</code> is the chart rendered with its defaults.</p>
-        <p>The manifest creates:</p>
+        <p>To change a setting, render your own with <code>helm template</code> rather than editing the file.</p>
+        <p>Either way, the install creates:</p>
         <ul>
           <li>the namespace <code>hyperbyte-gateway</code>, a ServiceAccount, ClusterRole, Role and bindings;</li>
           <li>the IngressClass <code>nginx</code> and the GatewayClass <code>hyperbyte</code>, both owned by <code>hyperbyte.cloud/ingress</code>;</li>
@@ -140,7 +146,7 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
   --set service.type=NodePort --set publishService.enabled=false</code></pre>
         <ul>
           <li>Run with <code>--ingress-class=&lt;your class&gt;</code> (<code>ingressClass.name</code> in the chart), for example <code>nginx</code> or <code>traefik</code>.</li>
-          <li>Leave out the manifest's IngressClass object: an IngressClass's controller field cannot be changed, and your existing class keeps working because only its name matters here.</li>
+          <li>Don't create the IngressClass (<code>ingressClass.create=false</code>): an IngressClass's controller field cannot be changed, and your existing class keeps working because only its name matters here.</li>
           <li>Start with the Service as <code>NodePort</code> and without <code>--publish-service</code>, so the old controller keeps the ports and keeps writing Ingress status.</li>
         </ul>
         <p>Then compare every host through both controllers before any traffic moves:</p>
@@ -368,7 +374,7 @@ spec:
             <tr><td><code>--handoff-socket</code></td><td><code>/run/hyperbyte-gateway/h1.sock</code></td><td>Unix socket to Pingora for HTTPS and gRPC backends.</td></tr>
             <tr><td><code>--election-id</code>, <code>--election-namespace</code></td><td><code>hyperbyte-gateway</code></td><td>Leader election Lease.</td></tr>
             <tr><td><code>--gateway-mode</code></td><td><code>provisioned</code></td><td><code>provisioned</code> (a data plane per Gateway) or <code>shared</code>.</td></tr>
-            <tr><td><code>--dataplane-image</code></td><td>none</td><td>Image for provisioned data planes; the manifest sets it to the controller's image.</td></tr>
+            <tr><td><code>--dataplane-image</code></td><td>none</td><td>Image for provisioned data planes; the chart sets it to the controller's image.</td></tr>
             <tr><td><code>--config-port</code></td><td><code>18000</code></td><td>Port of the data-plane config channel.</td></tr>
             <tr><td><code>--config-service</code></td><td><code>hyperbyte-gateway/hyperbyte-gateway-config</code></td><td>Service in front of the config channel; its namespace holds the CA Secret.</td></tr>
             <tr><td><code>--access-log</code></td><td>none</td><td>File for access log lines. See <a href="#observability">logs</a>.</td></tr>

@@ -15,15 +15,16 @@ Key facts:
 
 - [Overview, benchmark, annotations, install, FAQ](https://hyperbyte-cloud.github.io/hyperbyte-gateway/): the project page
 - [Documentation](https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html): install, migration, annotations, rate limiting, TLS, Gateway API, flags, metrics, troubleshooting
-- [Install manifest](https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml): namespace, RBAC, IngressClass, GatewayClass, Deployment, and Service
+- [Helm repository](https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts/index.yaml): `helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts`
+- [Install manifest](https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml): the chart's default render, for installs without Helm: namespace, RBAC, IngressClass, GatewayClass, Deployment, and Service
 - [Gateway API feature matrix](https://hyperbyte-cloud.github.io/hyperbyte-gateway/gateway-api.md): what is programmed, partial, or missing
 - [Gateway API conformance report](https://hyperbyte-cloud.github.io/hyperbyte-gateway/conformance-gateway-http.yaml): v1.7.0, GATEWAY-HTTP profile
 
 ## Install
 
-- [Gateway API v1.7.0 CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml): apply with `kubectl apply --server-side -f` before the manifest
-- Then: `kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml`
-- Or with Helm: `helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts` then `helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace`
+- [Gateway API v1.7.0 CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml): apply with `kubectl apply --server-side -f` first
+- Then with Helm (recommended): `helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts` and `helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace`
+- Or without Helm: `kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml` (the chart rendered with its defaults, from the latest release)
 
 ## Optional
 

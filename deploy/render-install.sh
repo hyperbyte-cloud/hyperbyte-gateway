@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Render deploy/install.yaml from the Helm chart's defaults:
 #   deploy/render-install.sh > deploy/install.yaml
+#   deploy/render-install.sh dist/hyperbyte-gateway-0.2.0.tgz   (a packaged release)
 # hyperbyte-gateway/tests/helm_chart.rs fails when the committed file differs from this output.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,4 +19,4 @@ kind: Namespace
 metadata:
   name: hyperbyte-gateway
 HEADER
-helm template hyperbyte-gateway charts/hyperbyte-gateway --namespace hyperbyte-gateway 2>/dev/null
+helm template hyperbyte-gateway "${1:-charts/hyperbyte-gateway}" --namespace hyperbyte-gateway 2>/dev/null

@@ -110,6 +110,9 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           helm lint charts/hyperbyte-gateway
           helm package charts/hyperbyte-gateway --version "$version" --app-version "$version" --destination dist
+          # install.yaml pinned to this release's image, for installs without Helm.
+          deploy/render-install.sh "dist/hyperbyte-gateway-${version}.tgz" > dist/install.yaml
+          grep -q "image: ghcr.io/${{ github.repository_owner }}/hyperbyte-gateway:${version}$" dist/install.yaml
       - name: Push to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -121,12 +124,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz dist/install.yaml --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+            gh release create "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz dist/install.yaml --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
           fi
 
-  # Rebuild the site so <site>/charts/index.yaml lists the new chart.
+  # Rebuild the site so <site>/charts/index.yaml lists the new chart and
+  # <site>/install.yaml is this release's.
   helm-repository:
     needs: chart
     permissions:

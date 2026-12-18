@@ -402,7 +402,7 @@ h1 { overflow-wrap: break-word; }
   text-transform: uppercase;
   color: var(--mute);
 }
-.steps code { font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.steps code { font-size: 13px; min-width: 0; overflow-wrap: anywhere; white-space: pre-line; }
 .steps button {
   border: 1px solid var(--ink);
   background: transparent;
