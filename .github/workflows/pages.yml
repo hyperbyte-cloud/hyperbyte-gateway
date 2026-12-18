@@ -8,6 +8,8 @@ on:
       - "deploy/install.yaml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
+  # Called by release.yml after a release adds a chart.
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,7 +29,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Configure Pages
+        id: pages
         uses: actions/configure-pages@v5
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
       - name: Build site
         # docs/ plus the install manifest, so `kubectl apply -f <site>/install.yaml`
         # works from the page.
@@ -35,6 +40,20 @@ jobs:
           mkdir -p _site
           cp -r docs/. _site/
           cp deploy/install.yaml _site/install.yaml
+      - name: Build the Helm repository
+        # Every chart attached to a published GitHub Release, plus index.yaml, under
+        # <site>/charts:  helm repo add hyperbyte-gateway <site>/charts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/charts
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate \
+            --jq '.[] | select(.draft | not) | .tag_name as $tag | .assets[] | select(.name | test("^hyperbyte-gateway-.+\\.tgz$")) | "\($tag) \(.name)"' |
+          while read -r tag name; do
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir _site/charts
+          done
+          helm repo index _site/charts --url "${{ steps.pages.outputs.base_url }}/charts"
+          echo "charts: $(ls _site/charts | grep -c '\.tgz$')"
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:

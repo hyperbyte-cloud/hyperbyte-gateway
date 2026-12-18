@@ -103,8 +103,10 @@
 kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
 kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
         <p>Or with Helm:</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway \
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace</code></pre>
+        <p>The chart is also at <code>oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway</code> for registries that mirror OCI artifacts.</p>
         <p>Common values: <code>replicaCount</code>, <code>ingressClass.name</code> and <code>ingressClass.create</code>, <code>service.type</code> and <code>service.externalTrafficPolicy</code>, <code>config</code> (ConfigMap defaults), <code>resources</code>, <code>metrics.serviceMonitor.enabled</code>. The full list is in the <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/tree/main/charts/hyperbyte-gateway">chart's README</a>. <code>install.yaml</code> is the chart rendered with its defaults.</p>
         <p>The manifest creates:</p>
         <ul>
@@ -132,7 +134,7 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
 
         <h3>2. Run side by side</h3>
         <p>The controller selects Ingresses by <code>ingressClassName</code> alone, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, so certificate renewals keep working.</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway \
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace \
   --set ingressClass.name=traefik --set ingressClass.create=false \
   --set service.type=NodePort --set publishService.enabled=false</code></pre>

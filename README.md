@@ -30,9 +30,12 @@ kubectl apply -f deploy/install.yaml
 Or with Helm (values reference in [charts/hyperbyte-gateway](charts/hyperbyte-gateway/README.md)):
 
 ```sh
-helm install hyperbyte-gateway oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway \
+helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace
 ```
+
+The chart is also published as an OCI artifact: `oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway`.
 
 `deploy/install.yaml` is the chart rendered with its defaults. The Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /healthz` on port 10254, which also serves Prometheus text at `/metrics`.
 

@@ -91,22 +91,46 @@ jobs:
             case " $platforms " in *" $want "*) ;; *) echo "missing $want"; exit 1 ;; esac
           done
 
-  # The Helm chart at the tag's version, as an OCI artifact:
-  #   helm install hyperbyte-gateway oci://ghcr.io/<owner>/charts/hyperbyte-gateway --version <version>
+  # The Helm chart at the tag's version, in two places:
+  #   oci://ghcr.io/<owner>/charts/hyperbyte-gateway
+  #   the GitHub Release for the tag, which the Pages job indexes as a Helm repository
   chart:
     needs: merge
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Set up Helm
         uses: azure/setup-helm@v4
-      - name: Package and push
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          helm lint charts/hyperbyte-gateway
+          helm package charts/hyperbyte-gateway --version "$version" --app-version "$version" --destination dist
+      - name: Push to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
           echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
-          helm lint charts/hyperbyte-gateway
-          helm package charts/hyperbyte-gateway --version "$version" --app-version "$version" --destination dist
-          helm push "dist/hyperbyte-gateway-${version}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          helm push dist/hyperbyte-gateway-*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
+      - name: Attach to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/hyperbyte-gateway-*.tgz --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi
+
+  # Rebuild the site so <site>/charts/index.yaml lists the new chart.
+  helm-repository:
+    needs: chart
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
