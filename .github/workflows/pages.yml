@@ -42,7 +42,7 @@ jobs:
           cp deploy/install.yaml _site/install.yaml
       - name: Build the Helm repository
         # Every chart attached to a published GitHub Release, plus index.yaml, under
-        # <site>/charts:  helm repo add hyperbyte-gateway <site>/charts
+        # <site>/charts:  helm repo add hyperbyte <site>/charts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

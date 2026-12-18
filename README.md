@@ -18,14 +18,22 @@ hyperbyte-gateway audit -f k8s/manifests/          # or: hyperbyte-gateway audit
 
 Exit status 0 means everything carries over, 1 means some annotations are unsupported and will be ignored, and 2 means a snippet annotation would stop an Ingress from being served. The controller also reports these as Warning Events on each Ingress.
 
+### Quick install
+
+```sh
+curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh
+```
+
+[install.sh](docs/install.sh) applies the Gateway API CRDs if they're missing, installs the Helm chart (or `install.yaml` without Helm) and waits for the controller. Arguments after `sh -s --` go to `helm`.
+
 ### Helm
 
 Gateway API CRDs go first, because the chart creates a GatewayClass.
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace
 ```
 

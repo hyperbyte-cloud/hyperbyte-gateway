@@ -8,8 +8,8 @@ The Gateway API CRDs go first, because the chart creates a GatewayClass (set `ga
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace
 ```
 
@@ -20,7 +20,7 @@ The same chart is at `oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway`, a
 Ingresses are matched by `ingressClassName` alone, so you can serve the class your current controller uses without editing any Ingress. An IngressClass's controller field cannot be changed, so don't create the class again:
 
 ```sh
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace \
   --set ingressClass.name=nginx --set ingressClass.create=false \
   --set service.type=NodePort --set publishService.enabled=false

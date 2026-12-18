@@ -98,14 +98,19 @@
 
       <section id="install">
         <h2>Install</h2>
-        <p>Install with Helm. The Gateway API CRDs go first, because the chart creates a GatewayClass.</p>
+        <p>The quickest route is the install script. It applies the Gateway API CRDs if the cluster doesn't have them, installs the Helm chart (or <code>install.yaml</code> when Helm is missing), and waits for the controller:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh
+curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh -s -- --set replicaCount=2   # arguments go to helm</code></pre>
+        <p><code>HBG_NAMESPACE</code> and <code>HBG_VERSION</code> pick the namespace and chart version. <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> before running it; it does the steps below.</p>
+        <h3 id="helm">With Helm</h3>
+        <p>The Gateway API CRDs go first, because the chart creates a GatewayClass.</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   --namespace hyperbyte-gateway --create-namespace</code></pre>
         <p>Pin a release with <code>--version</code>. <code>helm upgrade</code> moves to a new one, <code>helm rollback</code> goes back, and <code>helm uninstall</code> removes everything, cluster-wide objects included. The chart is also at <code>oci://ghcr.io/hyperbyte-cloud/charts/hyperbyte-gateway</code>.</p>
         <p>Common values: <code>replicaCount</code>, <code>ingressClass.name</code> and <code>ingressClass.create</code>, <code>service.type</code> and <code>service.externalTrafficPolicy</code>, <code>config</code> (ConfigMap defaults), <code>resources</code>, <code>metrics.serviceMonitor.enabled</code>. The full list is in the <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/tree/main/charts/hyperbyte-gateway">chart's README</a>. Set them with <code>--set</code> or a values file:</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>helm upgrade --install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm upgrade --install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace \
   --set replicaCount=2 --set service.externalTrafficPolicy=Local</code></pre>
         <h3 id="without-helm">Without Helm</h3>
@@ -140,7 +145,7 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
 
         <h3>2. Run side by side</h3>
         <p>The controller selects Ingresses by <code>ingressClassName</code> alone, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, so certificate renewals keep working.</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace \
   --set ingressClass.name=traefik --set ingressClass.create=false \
   --set service.type=NodePort --set publishService.enabled=false</code></pre>
@@ -160,7 +165,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
   nginx.ingress.kubernetes.io/whitelist-source-range=203.0.113.0/24</code></pre></div>
 
         <h3>3. Move the ports</h3>
-        <p>When everything matches, take ports 80 and 443 off the old controller's Service and make ours a <code>LoadBalancer</code>. Keep <code>externalTrafficPolicy: Local</code> if allow lists or rate limits must see the client's address. Then add <code>--publish-service=hyperbyte-gateway/hyperbyte-gateway</code> so status points at our Service.</p>
+        <p>When everything matches, take ports 80 and 443 off the old controller's Service and make ours a <code>LoadBalancer</code>. Keep <code>externalTrafficPolicy: Local</code> if allow lists or rate limits must see the client's address. Then add <code>--publish-service=hyperbyte/hyperbyte-gateway</code> so status points at our Service.</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl -n hyperbyte-gateway patch svc hyperbyte-gateway \
   -p '{"spec":{"type":"LoadBalancer","externalTrafficPolicy":"Local"}}'</code></pre>
         <p>Keep the old controller installed for a while. Rolling back is giving the ports back to it. hyperbyte-gateway does not proxy raw TCP or UDP, so leave the old controller (or a dedicated Service) for those.</p>
@@ -376,7 +381,7 @@ spec:
             <tr><td><code>--gateway-mode</code></td><td><code>provisioned</code></td><td><code>provisioned</code> (a data plane per Gateway) or <code>shared</code>.</td></tr>
             <tr><td><code>--dataplane-image</code></td><td>none</td><td>Image for provisioned data planes; the chart sets it to the controller's image.</td></tr>
             <tr><td><code>--config-port</code></td><td><code>18000</code></td><td>Port of the data-plane config channel.</td></tr>
-            <tr><td><code>--config-service</code></td><td><code>hyperbyte-gateway/hyperbyte-gateway-config</code></td><td>Service in front of the config channel; its namespace holds the CA Secret.</td></tr>
+            <tr><td><code>--config-service</code></td><td><code>hyperbyte/hyperbyte-gateway-config</code></td><td>Service in front of the config channel; its namespace holds the CA Secret.</td></tr>
             <tr><td><code>--access-log</code></td><td>none</td><td>File for access log lines. See <a href="#observability">logs</a>.</td></tr>
             <tr><td><code>--static-mode</code></td><td><code>false</code></td><td>Serve <code>--upstream</code> for <code>--host</code>/<code>--path</code> without Kubernetes; for testing and benchmarks.</td></tr>
           </tbody>

@@ -160,13 +160,10 @@
         <h1>Replace ingress-nginx. <br>Keep the nginx class.</h1>
         <p class="lede"><strong>hyperbyte-gateway is an open-source Kubernetes ingress controller written in Rust on Cloudflare Pingora.</strong> It takes over from the retired community ingress-nginx without touching your Ingress objects: they keep <code>ingressClassName: nginx</code>, 36 <code>nginx.ingress.kubernetes.io</code> annotations are enforced, and snippet annotations are rejected. The same process serves Gateway API v1.7.0 HTTPRoutes.</p>
         <div class="cmd">
-          <code id="hero-cmd">kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
-  -n hyperbyte-gateway --create-namespace</code>
+          <code id="hero-cmd">curl -sSfL <span class="nowrap">https://hyperbyte-cloud.github.io/</span><wbr><span class="nowrap">hyperbyte-gateway/install.sh | sh</span></code>
           <button type="button" data-copy="hero-cmd" aria-label="Copy install commands">Copy</button>
         </div>
-        <p class="cmd-note">Gateway API CRDs first, then the chart. Version 0.1.0. No Helm? <a href="#install">Use install.yaml</a>. Read <a href="#install">Install</a> before replacing a running ingress-nginx.</p>
+        <p class="cmd-note">Adds the Gateway API CRDs if they're missing, then installs the Helm chart (<code>install.yaml</code> without Helm). <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> or run the <a href="#install">steps by hand</a>. Version 0.1.0.</p>
       </div>
       <figure class="face">
         <svg class="flow" viewBox="0 0 520 320" role="img" aria-labelledby="face-title face-desc">
@@ -410,8 +407,8 @@ helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
         </div>
         <div class="panel on" role="tabpanel" id="panel-install" aria-labelledby="tab-install">
           <pre><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway \
+helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace
 kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
           <p class="hint">The Gateway API CRDs go first, because the chart creates a GatewayClass. Without Helm: <code>kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml</code>, the chart rendered with its defaults. If the LoadBalancer Service never gets an address, pass <code>--status-address</code> so Gateways can become Programmed.</p>
@@ -483,9 +480,9 @@ spec:
         </li>
         <li>
           <span>02 · Chart</span>
-          <code>helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
-helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace</code>
-          <button type="button" data-copy-text="helm repo add hyperbyte-gateway https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts&#10;helm install hyperbyte-gateway hyperbyte-gateway/hyperbyte-gateway -n hyperbyte-gateway --create-namespace">Copy</button>
+          <code>helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts
+helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway --create-namespace</code>
+          <button type="button" data-copy-text="helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts&#10;helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway --create-namespace">Copy</button>
         </li>
         <li>
           <span>03 · Class</span>
