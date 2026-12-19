@@ -6,6 +6,30 @@ HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own per-thread eve
 
 Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
 
+## Why we built it
+
+Hyperbyte Cloud takes about 120,000 Telegraf writes a second over HTTPS, and Traefik was spending more CPU on that ingress than we wanted. hyperbyte-gateway carries the same traffic on a quarter of the cores:
+
+- **7 vCPUs** at 120,000 writes/s, where Traefik 3.7 could not hold the rate on 28
+- **58 MB** of memory and a **4.7 ms** p99
+- **About $740 a month saved**, at GCP n2-standard on-demand prices
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/telegraf-cpu-dark.svg">
+  <img alt="vCPUs to carry 120,000 Telegraf writes per second over HTTPS: hyperbyte-gateway 7.1; Traefik 3.7 tuned 28 or more and defaults 29.5 or more, neither holding the rate." src="docs/img/telegraf-cpu-light.svg">
+</picture>
+
+## Performance
+
+More requests per CPU-second than nginx on HTTP/1.1, cleartext and TLS, and about three times Traefik, Envoy and the Istio gateway. On HTTP/2, nginx still leads.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/efficiency-dark.svg">
+  <img alt="Requests per CPU-second at 128 clients. HTTP/1: hyperbyte-gateway 32.1k, nginx 27.5k, Traefik 9.9k, Envoy 9.1k, istio-gateway 10.1k. HTTP/1 TLS: 25.4k, 20.6k, 9.4k, 8.8k, 9.4k. HTTP/2: 12.9k, 20.0k, 7.3k, 8.1k, 8.4k." src="docs/img/efficiency-light.svg">
+</picture>
+
+Throughput, latency and every number behind these charts: [gateway.hyperbyte.cloud](https://gateway.hyperbyte.cloud/#benchmark).
+
 ## Install
 
 ### Audit before you migrate
