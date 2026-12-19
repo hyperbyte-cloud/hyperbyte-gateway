@@ -19,8 +19,8 @@ Key facts:
 - [Documentation](https://gateway.hyperbyte.cloud/docs.html): install, migration, annotations, rate limiting, TLS, Gateway API, flags, metrics, troubleshooting
 - [Helm repository](https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts/index.yaml): `helm repo add hyperbyte https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts`
 - [Install manifest](https://gateway.hyperbyte.cloud/install.yaml): the chart's default render, for installs without Helm: namespace, RBAC, IngressClass, GatewayClass, Deployment, and Service
-- [Gateway API feature matrix](https://gateway.hyperbyte.cloud/gateway-api.md): what is programmed, partial, or missing
-- [Gateway API conformance report](https://gateway.hyperbyte.cloud/conformance-gateway-http.yaml): v1.7.0, GATEWAY-HTTP profile
+- [Gateway API feature matrix](https://gateway.hyperbyte.cloud/gateway-api.html): what is programmed, partial, or missing
+- [Gateway API conformance report](https://gateway.hyperbyte.cloud/conformance.html): v1.7.0, GATEWAY-HTTP profile, 40 passed, 0 failed ([raw report](https://gateway.hyperbyte.cloud/conformance-gateway-http.yaml))
 
 ## Install
 

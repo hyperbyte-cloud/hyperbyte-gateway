@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gateway API conformance report · hyperbyte-gateway</title>
+  <meta name="description" content="hyperbyte-gateway passes the Gateway API v1.7.0 GATEWAY-HTTP conformance profile: 40 passed, 0 failed, 0 skipped.">
+  <link rel="canonical" href="https://gateway.hyperbyte.cloud/conformance.html">
+  <meta name="theme-color" content="#f1f0ea">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="hyperbyte-gateway">
+  <meta property="og:title" content="Gateway API conformance report · hyperbyte-gateway">
+  <meta property="og:description" content="hyperbyte-gateway passes the Gateway API v1.7.0 GATEWAY-HTTP conformance profile: 40 passed, 0 failed, 0 skipped.">
+  <meta property="og:url" content="https://gateway.hyperbyte.cloud/conformance.html">
+  <meta property="og:image" content="https://gateway.hyperbyte.cloud/og.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="docs.css?v=3">
+</head>
+<body class="docs">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="./" aria-label="hyperbyte-gateway home">
+        <img src="favicon.svg" alt="" width="44" height="36">
+        <span class="word">hyperbyte<span class="hyphen">-</span>gateway</span>
+        <span class="badge">Docs</span>
+      </a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="primary-nav">Menu</button>
+      <nav id="primary-nav" class="nav" aria-label="Primary">
+        <a href="./#benchmark">Benchmark</a>
+        <a href="./#compatibility">Compatibility</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+        <a href="./#faq">FAQ</a>
+        <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway" class="github">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <aside class="toc" aria-label="Documentation">
+      <button class="toc-toggle" type="button" aria-expanded="false" aria-controls="toc-list">On this page</button>
+      <nav id="toc-list" class="toc-list">
+        <p class="toc-group">Gateway API</p>
+        <a href="docs.html#gateway-api">Gateway API in the docs</a>
+        <a href="gateway-api.html">Feature matrix</a>
+        <a href="conformance.html" aria-current="page">Conformance report</a>
+        <p class="toc-group">On this page</p>
+        <a href="#result">Result</a>
+        <a href="#provisional">Provisional tests</a>
+        <a href="#scope">What the report covers</a>
+        <a href="#report">The report</a>
+        <p class="toc-group">More</p>
+        <a href="docs.html">All documentation</a>
+      </nav>
+    </aside>
+    <main id="content" class="doc">
+      <p class="kicker">Documentation · Gateway API</p>
+      <h1>Gateway API conformance</h1>
+      <p class="lead">hyperbyte-gateway passes every core test in the <strong>GATEWAY-HTTP</strong> profile of the Gateway API <strong>v1.7.0</strong> conformance suite: <strong>40 passed, 0 failed, 0 skipped</strong>.</p>
+      <section id="result">
+        <h2>Result</h2>
+        <div class="facts">
+          <div><span>Result</span>40 passed · 0 failed · 0 skipped</div>
+          <div><span>Profile</span><code>GATEWAY-HTTP</code>, core</div>
+          <div><span>Gateway API</span><code>v1.7.0</code>, standard channel</div>
+          <div><span>Implementation</span>hyperbyte-gateway <code>0.1.0</code></div>
+          <div><span>Mode</span>default, one data plane per Gateway</div>
+          <div><span>Run</span>14 December 2026</div>
+        </div>
+        <p>The <a href="https://gateway-api.sigs.k8s.io/concepts/conformance/">Gateway API conformance suite</a> is the Kubernetes project's own test of an implementation. It creates Gateways and HTTPRoutes on a live cluster, sends real requests through them, and checks both where each request lands and the status the controller writes back.</p>
+      </section>
+      <section id="provisional">
+        <h2>Provisional tests</h2>
+        <p>Two provisional tests, which are not yet part of any profile, also passed:</p>
+        <ul>
+          <li><code>GatewayPreserveForeignConditions</code>: a condition another controller sets on a Gateway or listener is kept.</li>
+          <li><code>HTTPRoutePreserveForeignStatus</code>: a parent status another controller writes on an HTTPRoute is kept.</li>
+        </ul>
+      </section>
+      <section id="scope">
+        <h2>What the report covers</h2>
+        <p>The report claims the GATEWAY-HTTP core profile. Extended HTTPRoute features such as method and query matches, URL rewrite and response header changes are not claimed, and neither are the GRPC, TLS, TCP, UDP and mesh profiles. The <a href="gateway-api.html">feature matrix</a> lists what is supported beyond core.</p>
+        <p>Ingress objects are a separate API served by the same process and are not part of this suite; see <a href="docs.html#annotations">annotations</a>.</p>
+      </section>
+      <section id="report">
+        <h2>The report</h2>
+        <p>The report as the suite wrote it, in the Gateway API's <code>ConformanceReport</code> format (<a href="conformance-gateway-http.yaml">download</a>):</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>apiVersion: gateway.networking.k8s.io/v1
+date: &quot;2026-12-14T22:07:14Z&quot;
+gatewayAPIChannel: standard
+gatewayAPIVersion: v1.7.0
+implementation:
+  contact:
+  - https://github.com/hyperbyte-cloud/hyperbyte-gateway
+  organization: hyperbyte
+  project: hyperbyte-gateway
+  url: https://github.com/hyperbyte-cloud/hyperbyte-gateway
+  version: 0.1.0
+kind: ConformanceReport
+mode: default
+profiles:
+- core:
+    result: success
+    statistics:
+      Failed: 0
+      Passed: 40
+      Skipped: 0
+  name: GATEWAY-HTTP
+  summary: Core tests succeeded.
+succeededProvisionalTests:
+- GatewayPreserveForeignConditions
+- HTTPRoutePreserveForeignStatus</code></pre>
+      </section>
+      <p class="doc-end"><a href="docs.html">Back to the documentation</a> · <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a></p>
+    </main>
+  </div>
+  <script src="docs.js?v=2"></script>
+</body>
+</html>

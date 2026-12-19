@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gateway API feature matrix · hyperbyte-gateway</title>
+  <meta name="description" content="What hyperbyte-gateway supports from Gateway API v1.7.0: profiles, Gateway and listener features, HTTPRoute matches and filters, and the status reasons it writes.">
+  <link rel="canonical" href="https://gateway.hyperbyte.cloud/gateway-api.html">
+  <meta name="theme-color" content="#f1f0ea">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="hyperbyte-gateway">
+  <meta property="og:title" content="Gateway API feature matrix · hyperbyte-gateway">
+  <meta property="og:description" content="What hyperbyte-gateway supports from Gateway API v1.7.0: profiles, Gateway and listener features, HTTPRoute matches and filters, and the status reasons it writes.">
+  <meta property="og:url" content="https://gateway.hyperbyte.cloud/gateway-api.html">
+  <meta property="og:image" content="https://gateway.hyperbyte.cloud/og.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=3">
+  <link rel="stylesheet" href="docs.css?v=3">
+</head>
+<body class="docs">
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="./" aria-label="hyperbyte-gateway home">
+        <img src="favicon.svg" alt="" width="44" height="36">
+        <span class="word">hyperbyte<span class="hyphen">-</span>gateway</span>
+        <span class="badge">Docs</span>
+      </a>
+      <button class="menu" type="button" aria-expanded="false" aria-controls="primary-nav">Menu</button>
+      <nav id="primary-nav" class="nav" aria-label="Primary">
+        <a href="./#benchmark">Benchmark</a>
+        <a href="./#compatibility">Compatibility</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+        <a href="./#faq">FAQ</a>
+        <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway" class="github">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="wrap docs-layout">
+    <aside class="toc" aria-label="Documentation">
+      <button class="toc-toggle" type="button" aria-expanded="false" aria-controls="toc-list">On this page</button>
+      <nav id="toc-list" class="toc-list">
+        <p class="toc-group">Gateway API</p>
+        <a href="docs.html#gateway-api">Gateway API in the docs</a>
+        <a href="gateway-api.html" aria-current="page">Feature matrix</a>
+        <a href="conformance.html">Conformance report</a>
+        <p class="toc-group">On this page</p>
+        <a href="#profiles">Profiles</a>
+        <a href="#gatewayclass-and-gateway">GatewayClass and Gateway</a>
+        <a href="#httproute">HTTPRoute</a>
+        <a href="#status-reasons-the-controller-writes">Status reasons the controller writes</a>
+        <a href="#how-gateways-are-served">How Gateways are served</a>
+        <p class="toc-group">More</p>
+        <a href="docs.html">All documentation</a>
+      </nav>
+    </aside>
+    <main id="content" class="doc">
+      <p class="kicker">Documentation · Gateway API</p>
+      <h1>Gateway API feature matrix</h1>
+      <p class="lead">Checked against Gateway API <strong>v1.7.0</strong>, profile <strong>GATEWAY-HTTP</strong>, standard channel. The conformance suite reported <strong>40 passed, 0 failed</strong> for that profile. See the <a href="conformance.html">conformance report</a>. Ingress class <code>nginx</code> is a separate API on the same process and is not in this matrix.</p>
+      <p>Support means the object is watched, compiled into the plan of the Gateway's data plane, and the data plane enforces it. Partial means the happy path works and a conformance test still fails on status or an edge case.</p>
+      <section id="profiles">
+        <h2>Profiles</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Profile</th><th>Support</th></tr></thead>
+          <tbody>
+            <tr><td>GATEWAY-HTTP Core</td><td class="support yes">Yes. 40 passed, 0 failed.</td></tr>
+            <tr><td>GATEWAY-GRPC</td><td class="support no">No. <code>GRPCRoute</code> is not watched.</td></tr>
+            <tr><td>GATEWAY-TLS</td><td class="support no">No. <code>TLSRoute</code> is not watched.</td></tr>
+            <tr><td>GATEWAY-TCP</td><td class="support no">No. <code>TCPRoute</code> is not watched.</td></tr>
+            <tr><td>GATEWAY-UDP</td><td class="support no">No. <code>UDPRoute</code> is not watched.</td></tr>
+            <tr><td>MESH-HTTP / MESH-GRPC</td><td class="support no">No.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+      <section id="gatewayclass-and-gateway">
+        <h2>GatewayClass and Gateway</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Feature</th><th>Support</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>GatewayClass <code>Accepted</code></td><td class="support yes">Yes</td><td><code>spec.controllerName</code> must be <code>hyperbyte.cloud/ingress</code>.</td></tr>
+            <tr><td>Gateway HTTP listener</td><td class="support yes">Yes</td><td>Port 80 on this process.</td></tr>
+            <tr><td>Gateway HTTPS listener, TLS <code>Terminate</code></td><td class="support yes">Yes</td><td>Certificate from a <code>Secret</code> (<code>tls.crt</code> / <code>tls.key</code>). SNI map plus a default cert when the listener has no hostname.</td></tr>
+            <tr><td>TLS <code>Passthrough</code></td><td class="support no">No</td><td>Listener is not programmed.</td></tr>
+            <tr><td>Listener hostname</td><td class="support yes">Yes</td><td>Exact and <code>*.</code> suffix. Gateway wildcards match more than one label.</td></tr>
+            <tr><td><code>allowedRoutes</code> <code>Same</code> / <code>All</code> / <code>Selector</code></td><td class="support yes">Yes</td><td>Selector uses namespace <code>matchLabels</code> only.</td></tr>
+            <tr><td><code>allowedRoutes.kinds</code></td><td class="support yes">Yes</td><td>An unknown kind is omitted from <code>supportedKinds</code> and <code>ResolvedRefs</code> is <code>InvalidRouteKinds</code>. A list that also contains <code>HTTPRoute</code> keeps that kind.</td></tr>
+            <tr><td><code>parentRef</code> name, namespace, <code>sectionName</code>, port</td><td class="support yes">Yes</td><td>A <code>sectionName</code> or port that matches nothing yields <code>NoMatchingParent</code>.</td></tr>
+            <tr><td>ReferenceGrant for cross-namespace Secrets</td><td class="support yes">Yes</td><td>Missing grant is <code>RefNotPermitted</code>.</td></tr>
+            <tr><td>Invalid certificate ref</td><td class="support yes">Yes</td><td>Missing secret, malformed PEM, unsupported group, and unsupported kind are <code>InvalidCertificateRef</code>.</td></tr>
+            <tr><td>Unsupported listener protocol</td><td class="support yes">Yes</td><td>Protocol other than HTTP or HTTPS is <code>UnsupportedProtocol</code> with an empty <code>supportedKinds</code>. A Gateway whose listeners are all unsupported is <code>Accepted=False</code> / <code>ListenersNotValid</code>.</td></tr>
+            <tr><td>Gateway addresses</td><td class="support yes">Yes</td><td>From the publish Service, or <code>--status-address</code> when that Service has no address.</td></tr>
+            <tr><td>Conditions <code>Accepted</code>, <code>Programmed</code></td><td class="support yes">Yes</td><td>Written with <code>observedGeneration</code>. A condition this controller does not own is kept on the Gateway and on each listener.</td></tr>
+            <tr><td><code>BackendTLSPolicy</code></td><td class="support no">No</td><td></td></tr>
+          </tbody>
+        </table></div>
+      </section>
+      <section id="httproute">
+        <h2>HTTPRoute</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Feature</th><th>Level in v1.7</th><th>Support</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>Attachment to a parent Gateway</td><td>Core</td><td class="support yes">Yes</td><td>One status entry per matching listener.</td></tr>
+            <tr><td>Hostnames and listener intersection</td><td>Core</td><td class="support yes">Yes</td><td></td></tr>
+            <tr><td>Several Gateways</td><td>Core</td><td class="support yes">Yes</td><td>Each Gateway has its own data plane and address.</td></tr>
+            <tr><td>Path <code>PathPrefix</code> and <code>Exact</code></td><td>Core</td><td class="support yes">Yes</td><td>Prefix is a segment boundary. Exact wins over prefix.</td></tr>
+            <tr><td>Path <code>RegularExpression</code></td><td>Extended</td><td class="support no">No</td><td>The match is skipped.</td></tr>
+            <tr><td>Header match <code>Exact</code></td><td>Core</td><td class="support yes">Yes</td><td>Names are case-insensitive. Values are exact.</td></tr>
+            <tr><td>Header match <code>RegularExpression</code></td><td>Extended</td><td class="support no">No</td><td>The match is skipped.</td></tr>
+            <tr><td>Method match</td><td>Extended</td><td class="support no">No</td><td>A match that sets <code>method</code> is skipped.</td></tr>
+            <tr><td>Query param match</td><td>Extended</td><td class="support no">No</td><td>A match that sets <code>queryParams</code> is skipped.</td></tr>
+            <tr><td><code>backendRefs</code> to <code>Service</code></td><td>Core</td><td class="support yes">Yes</td><td>Port is the Service port. Ready EndpointSlice addresses are used.</td></tr>
+            <tr><td>Weight</td><td>Core</td><td class="support yes">Yes</td><td>Weight 0 sends no traffic. Weight is split across the Service's addresses.</td></tr>
+            <tr><td>Cross-namespace Service via ReferenceGrant</td><td>Core</td><td class="support yes">Yes</td><td>Without a grant the route is <code>RefNotPermitted</code> and the request is 500.</td></tr>
+            <tr><td>Unknown backend kind</td><td>Core</td><td class="support yes">Yes</td><td><code>InvalidKind</code>. The route still matches and the data plane returns 500.</td></tr>
+            <tr><td>Missing Service or port</td><td>Core</td><td class="support yes">Yes</td><td><code>BackendNotFound</code>. The data plane returns 500.</td></tr>
+            <tr><td>Rule with no <code>backendRefs</code></td><td>Core</td><td class="support yes">Yes</td><td>A redirect-only rule redirects. A rule with neither backends nor a redirect is programmed and the data plane returns 500.</td></tr>
+            <tr><td>Filter <code>RequestHeaderModifier</code></td><td>Core</td><td class="support yes">Yes</td><td><code>set</code>, <code>add</code>, and <code>remove</code> on the request sent upstream.</td></tr>
+            <tr><td>Filter <code>RequestRedirect</code></td><td>Core for scheme, host, path, and port. 303/307/308 are extended.</td><td class="support yes">Yes</td><td><code>ReplaceFullPath</code> and <code>ReplacePrefixMatch</code>. Status 301, 302, 303, 307, and 308.</td></tr>
+            <tr><td>Filter <code>ResponseHeaderModifier</code></td><td>Extended</td><td class="support no">No</td><td>Ignored.</td></tr>
+            <tr><td>Filter <code>URLRewrite</code></td><td>Extended</td><td class="support no">No</td><td>Ignored.</td></tr>
+            <tr><td>Filter <code>RequestMirror</code></td><td>Extended</td><td class="support no">No</td><td>Ignored.</td></tr>
+            <tr><td>Filter <code>ExtensionRef</code></td><td>Implementation-specific</td><td class="support no">No</td><td>Ignored.</td></tr>
+            <tr><td>Timeouts, retry, CORS on HTTPRoute</td><td>Extended</td><td class="support no">No</td><td>CORS exists for Ingress annotations, not for HTTPRoute filters.</td></tr>
+            <tr><td>Backend protocol <code>HTTP</code></td><td>Core</td><td class="support yes">Yes</td><td>Both listeners.</td></tr>
+            <tr><td>Backend protocol <code>HTTPS</code> / <code>h2c</code></td><td>Extended</td><td class="support partial">Partial</td><td>Pingora opens TLS or HTTP/2 upstream. Port 80 hands these requests to Pingora over a local Unix socket (<code>--handoff-socket</code>). Upstream certificates are not checked, as with nginx (<code>proxy_ssl_verify off</code>). On Ingress, <code>nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"</code> checks them against the system trust store. <code>BackendTLSPolicy</code> is not supported.</td></tr>
+          </tbody>
+        </table></div>
+      </section>
+      <section id="status-reasons-the-controller-writes">
+        <h2>Status reasons the controller writes</h2>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Object</th><th>Condition</th><th>Reasons</th></tr></thead>
+          <tbody>
+            <tr><td>GatewayClass</td><td><code>Accepted</code></td><td><code>Accepted</code></td></tr>
+            <tr><td>Gateway</td><td><code>Accepted</code></td><td><code>Accepted</code>, <code>ListenersNotValid</code></td></tr>
+            <tr><td>Gateway</td><td><code>Programmed</code></td><td><code>Programmed</code>, <code>Invalid</code>, <code>AddressNotAssigned</code></td></tr>
+            <tr><td>Listener</td><td><code>Accepted</code></td><td><code>Accepted</code>, <code>UnsupportedProtocol</code></td></tr>
+            <tr><td>Listener</td><td><code>ResolvedRefs</code></td><td><code>ResolvedRefs</code>, <code>InvalidCertificateRef</code>, <code>RefNotPermitted</code>, <code>Invalid</code></td></tr>
+            <tr><td>Listener</td><td><code>Programmed</code></td><td><code>Programmed</code>, <code>Invalid</code></td></tr>
+            <tr><td>HTTPRoute parent</td><td><code>Accepted</code></td><td><code>Accepted</code>, <code>NotAllowedByListeners</code>, <code>NoMatchingListenerHostname</code>, <code>NoMatchingParent</code></td></tr>
+            <tr><td>HTTPRoute parent</td><td><code>ResolvedRefs</code></td><td><code>ResolvedRefs</code>, <code>InvalidKind</code>, <code>BackendNotFound</code>, <code>RefNotPermitted</code></td></tr>
+          </tbody>
+        </table></div>
+      </section>
+      <section id="how-gateways-are-served">
+        <h2>How Gateways are served</h2>
+        <p>Like Istio and NGINX Gateway Fabric, the controller provisions one data plane per Gateway: a Deployment (2 replicas), a LoadBalancer Service and a ServiceAccount in the Gateway's namespace, named <code>&lt;gateway&gt;-&lt;gatewayclass&gt;</code> (for example <code>web-hyperbyte</code>), owned by the Gateway and labelled <code>gateway.networking.k8s.io/gateway-name</code>. Labels and annotations in the Gateway's <code>spec.infrastructure</code> are copied onto them. Each Gateway's address is its own Service's load-balancer address. A data plane serves one HTTP and one HTTPS port; listeners on any other port are <code>Accepted=False</code> with reason <code>PortUnavailable</code>. Deleting the Gateway removes its data plane.</p>
+        <h3 id="how-a-data-plane-gets-its-config">How a data plane gets its config</h3>
+        <p>Data planes have no Kubernetes API access. Their pods run with <code>automountServiceAccountToken: false</code>, and there is no Role or ClusterRoleBinding for them. As in NGINX Gateway Fabric and Istio, the controller sends each data plane its config:</p>
+        <ul>
+          <li>The controller compiles a snapshot per Gateway: its GatewayClass, the HTTPRoutes attached to it, the Services and EndpointSlices those routes may use, the namespaces and ReferenceGrants involved, and only the TLS Secrets the Gateway's listeners reference and are allowed to use. A data plane never holds another Gateway's certificates or any other Secret.</li>
+          <li>Data planes dial the <code>hyperbyte-gateway-config</code> Service (port 18000) over TLS. They trust only the controller's own CA, kept in Secret <code>hyperbyte-gateway-config-ca</code> in the controller's namespace and passed to each data plane as <code>HYPERBYTE_CONTROLLER_CA</code>.</li>
+          <li>A data plane authenticates with a projected ServiceAccount token whose audience is <code>hyperbyte-gateway</code>, not the API server's. The controller checks it with TokenReview, and the ServiceAccount decides which Gateway's snapshot it gets.</li>
+          <li>The controller pushes a new snapshot whenever it changes. A data plane keeps serving its last config if the controller is unavailable. <code>/readyz</code> stays 503 until the first snapshot arrives, so new pods take traffic only once configured.</li>
+        </ul>
+        <p>The controller needs <code>tokenreviews</code> create and Secret create in its own namespace (for the CA). It has no RBAC write access outside the objects it provisions.</p>
+        <p><code>--gateway-mode=shared</code> keeps the older model: every Gateway is served by the controller's own pods on the controller's address, so run one Gateway per controller there.</p>
+      </section>
+      <p class="doc-end"><a href="docs.html">Back to the documentation</a> · <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">Source on GitHub</a></p>
+    </main>
+  </div>
+  <script src="docs.js?v=2"></script>
+</body>
+</html>

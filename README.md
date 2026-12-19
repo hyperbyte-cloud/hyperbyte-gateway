@@ -60,7 +60,7 @@ Programmed: path Prefix and Exact, exact headers, weights, request redirects, an
 
 Each Gateway gets its own data plane, like Istio and NGINX Gateway Fabric: a Deployment, LoadBalancer Service and ServiceAccount named `<gateway>-<gatewayclass>` in the Gateway's namespace, owned by the Gateway. Data planes have no Kubernetes API access. The controller streams each one only its own Gateway's routes, endpoints and certificates, over TLS authenticated with a ServiceAccount token. GATEWAY-HTTP conformance (v1.7.0): 40 passed, 0 failed.
 
-Not in this release: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, TLS passthrough, method and query matches, response header changes, and URL rewrite. The matrix and the conformance report are in [docs/gateway-api.md](docs/gateway-api.md).
+Not in this release: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, TLS passthrough, method and query matches, response header changes, and URL rewrite. See the [feature matrix](https://gateway.hyperbyte.cloud/gateway-api.html) and the [conformance report](https://gateway.hyperbyte.cloud/conformance.html).
 
 ## Ingress
 

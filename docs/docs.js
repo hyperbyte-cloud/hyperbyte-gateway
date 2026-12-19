@@ -27,8 +27,9 @@
     });
   }
 
-  // Highlight the menu entry of the section in view.
-  var links = Array.prototype.slice.call(document.querySelectorAll(".toc-list a"));
+  // Highlight the menu entry of the section in view. Links to other pages keep their
+  // own state (aria-current="page" marks the page being read).
+  var links = Array.prototype.slice.call(document.querySelectorAll('.toc-list a[href^="#"]'));
   var byId = {};
   links.forEach(function (link) {
     byId[link.getAttribute("href").slice(1)] = link;

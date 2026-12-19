@@ -42,6 +42,11 @@
   color: var(--ink-2);
 }
 .toc-list a:hover { color: var(--ember-ink); }
+.toc-list a[aria-current="page"] {
+  border-left-color: var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+}
 .toc-list a.active {
   border-left-color: var(--ember);
   color: var(--ink);
@@ -167,7 +172,8 @@ pre.code code { font-family: var(--mono); white-space: pre; }
   color: var(--mute);
   border-bottom: 1px solid var(--ink);
 }
-.doc .table-wrap { overflow-x: auto; }
+.doc .table-wrap { overflow-x: auto; margin: 16px 0; }
+.doc .table-wrap table { margin: 0; }
 
 /* Callouts */
 .note, .warn {
@@ -234,3 +240,10 @@ pre.code code { font-family: var(--mono); white-space: pre; }
   .doc h2 { font-size: 26px; }
   pre.code { margin-left: -16px; margin-right: -16px; }
 }
+
+/* Feature matrix: the support column reads at a glance. */
+.doc td.support.yes { color: var(--ink); font-weight: 600; }
+.doc td.support.partial { color: var(--ink); font-style: italic; }
+.doc td.support.no { color: var(--mute); }
+/* Documentation tables are prose: undo the homepage's numeric columns. */
+.doc td:nth-child(n+4), .doc th:nth-child(n+4) { text-align: left; font-family: inherit; }

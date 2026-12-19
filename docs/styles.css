@@ -176,6 +176,7 @@ h1 {
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  overflow-wrap: anywhere;
 }
 .cmd-note { margin: 10px 0 0; font-size: 14px; color: var(--ink-2); }
 .cmd-note a, .qa a, .split-list a { color: var(--ember-text); }
@@ -787,6 +788,7 @@ tr.us td:nth-child(3) { color: var(--ember-text); font-weight: 600; }
   .hero { padding-top: 28px; }
   h1 { font-size: clamp(36px, 11vw, 56px); }
   .legal { flex-direction: column; }
+  .close .github.fat, .close .github.fat.ghost { display: block; margin: 8px 0 0; text-align: center; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -877,3 +879,4 @@ tr.us td:nth-child(3) { color: var(--ember-text); font-weight: 600; }
   .why-stats { grid-template-columns: 1fr; }
   .why-stats > div + div { border-left: 0; border-top: 1px solid var(--ink); }
 }
+.hint code { overflow-wrap: anywhere; }
