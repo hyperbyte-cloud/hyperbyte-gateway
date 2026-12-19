@@ -845,3 +845,37 @@ tr.us td:nth-child(3) { color: var(--ember-text); font-weight: 600; }
   .split-list { grid-template-columns: 1fr; }
   .split-list > div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--rule); }
 }
+
+/* Why we built it: three headline figures above the measured table. */
+.why-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--ink);
+  margin: 28px 0 20px;
+}
+.why-stats > div { padding: 18px 20px; }
+.why-stats > div + div { border-left: 1px solid var(--ink); }
+.why-stats span {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--mute);
+}
+.why-stats strong {
+  display: block;
+  margin: 6px 0 4px;
+  font-family: var(--display);
+  font-stretch: 85%;
+  font-weight: 800;
+  font-size: clamp(32px, 4vw, 46px);
+  line-height: 1.05;
+  color: var(--ink);
+}
+.why-stats p { margin: 0; font-size: 14px; color: var(--ink-2); }
+.why-table td span { color: var(--mute); }
+@media (max-width: 760px) {
+  .why-stats { grid-template-columns: 1fr; }
+  .why-stats > div + div { border-left: 0; border-top: 1px solid var(--ink); }
+}

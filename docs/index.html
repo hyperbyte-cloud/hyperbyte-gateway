@@ -53,6 +53,14 @@
     "mainEntity": [
       {
         "@type": "Question",
+        "name": "Who runs hyperbyte-gateway in production?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Hyperbyte Cloud, where it replaced Traefik as the ingress. At about 120,000 Telegraf writes a second over HTTPS it needs 7 vCPUs; Traefik 3.7 could not hold that rate on 28. At GCP on-demand prices that is about $740 a month saved."
+        }
+      },
+      {
+        "@type": "Question",
         "name": "What happened to ingress-nginx?",
         "acceptedAnswer": {
           "@type": "Answer",
@@ -227,8 +235,29 @@
       </figure>
     </div>
 
+    <section class="wrap section" id="why">
+      <p class="kicker">01 — Why</p>
+      <h2>Why we built it</h2>
+      <p class="sub">Hyperbyte Cloud takes about 120,000 Telegraf writes a second over HTTPS, and Traefik was spending more CPU than we wanted on that ingress. We built hyperbyte-gateway to carry the same traffic on a fraction of the cores, and made it serve ingress-nginx's Ingress objects unchanged because that is what most clusters run, and ingress-nginx is retired.</p>
+      <div class="why-stats">
+        <div><span>hyperbyte-gateway</span><strong>7 vCPUs</strong><p>at 120,000 writes/s over HTTPS, p99 4.7 ms, 58 MB of memory</p></div>
+        <div><span>Traefik 3.7</span><strong>28+ vCPUs</strong><p>could not hold 120,000 writes/s on 28 vCPUs, even tuned</p></div>
+        <div><span>Saved on GCP</span><strong>$740/month</strong><p>21 fewer vCPUs at n2-standard on-demand prices, about $8,900 a year</p></div>
+      </div>
+      <div class="table-wrap"><table class="bench-table why-table">
+        <caption>120,000 Telegraf writes per second over HTTPS, fixed rate, 60 seconds. Lower CPU and latency are better.</caption>
+        <thead><tr><th scope="col">Proxy</th><th scope="col">vCPUs given</th><th scope="col">Rate held</th><th scope="col">CPU at 120k/s</th><th scope="col">p99 latency</th><th scope="col">Memory</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">hyperbyte-gateway</th><td>16</td><td>120,000</td><td>7.1 vCPUs</td><td>4.7 ms</td><td>58 MB</td></tr>
+          <tr><th scope="row">Traefik 3.7, tuned pool</th><td>28</td><td>104,843</td><td>28 vCPUs<span>*</span></td><td>7.5 s <span>(queued)</span></td><td>254 MB</td></tr>
+          <tr><th scope="row">Traefik 3.7, defaults</th><td>28</td><td>97,319</td><td>29.5 vCPUs<span>*</span></td><td>11 s <span>(queued)</span></td><td>220 MB</td></tr>
+        </tbody>
+      </table></div>
+      <p class="caption">Fig. 2 — Each write is one Telegraf flush of the default host inputs: 6.2 KB of line protocol, gzipped to 2.1 KB, POSTed to <code>/api/v2/write</code> as Telegraf's <code>influxdb_v2</code> output sends it. 512 keep-alive connections, the rate held open-loop by <a href="https://github.com/hatoo/oha">oha</a> with latency correction, nginx returning 204 as the backend. Each proxy ran alone on the same CPUs of a 48-core node, one thread per vCPU, Traefik with Prometheus metrics on as in our production. * Traefik used every vCPU it was given and fell behind, so its figure is its CPU per request at 120,000 requests a second: a lower bound, since its cost per request rose with more cores. Savings: 21 vCPUs (Traefik tuned, the closer of the two, minus hyperbyte-gateway) × $0.0486 per vCPU-hour × 730 hours. $0.0486 is Google's on-demand n2-standard-8 list price in us-central1 ($0.388472 an hour for 8 vCPUs and 32 GB) per vCPU; a 3-year committed use discount brings the saving to about $335 a month.</p>
+    </section>
+
     <section class="wrap section" id="benchmark">
-      <p class="kicker">01 — Benchmark</p>
+      <p class="kicker">02 — Benchmark</p>
       <h2>Benchmark: hyperbyte-gateway vs nginx, Traefik, Envoy, Istio</h2>
       <p class="sub">The proxies people already run: nginx 1.27 (configured the way ingress-nginx generates it), Traefik v3.3, Envoy 1.32, and the Istio gateway (proxy 1.27.1), next to hyperbyte-gateway. Same origins, same client, pinned to 12 CPUs.</p>
       <div class="bench" id="bench-chart">
@@ -255,7 +284,7 @@
         <div class="panels" id="bench-panels"></div>
         <p class="bench-lead" id="bench-lead" aria-live="polite">Highest throughput: hyperbyte-gateway at 1 client (15,351), hyperbyte-gateway at 32 clients (172,641), and nginx at 128 clients (183,129).</p>
       </div>
-      <p class="caption">Fig. 2 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
+      <p class="caption">Fig. 3 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
       <details class="numbers">
         <summary>All benchmark numbers (requests per second, p50 latency, and CPU)</summary>
         <div class="table-wrap"><table class="bench-table">
@@ -280,7 +309,7 @@
     </section>
 
     <section class="wrap section" id="compatibility">
-      <p class="kicker">02 — Compatibility</p>
+      <p class="kicker">03 — Compatibility</p>
       <h2>What carries over from ingress-nginx</h2>
       <p class="sub">The Ingress you already run is the config. The IngressClass stays <code>nginx</code>; its controller becomes <code>hyperbyte.cloud/ingress</code>.</p>
       <ol class="route">
@@ -308,7 +337,7 @@
     </section>
 
     <section class="wrap section" id="annotations">
-      <p class="kicker">03 — Annotations</p>
+      <p class="kicker">04 — Annotations</p>
       <h2>Supported nginx.<wbr>ingress.<wbr>kubernetes.<wbr>io annotations</h2>
       <p class="sub">37 annotations are enforced. Four snippet annotations are rejected: an Ingress that uses one is not served. Other annotations are ignored.</p>
       <div class="cards">
@@ -372,7 +401,7 @@
     </section>
 
     <section class="wrap section" id="gateway-api">
-      <p class="kicker">04 — Gateway API</p>
+      <p class="kicker">05 — Gateway API</p>
       <h2>Gateway API v1.7.0 support</h2>
       <p class="sub">For teams writing HTTPRoutes instead of Ingress, the same process and the same proxy serve Gateway API. The GatewayClass is <code>hyperbyte</code> (controller <code>hyperbyte.cloud/ingress</code>).</p>
       <div class="split-list">
@@ -392,7 +421,7 @@
     </section>
 
     <section class="wrap section" id="install">
-      <p class="kicker">05 — Install</p>
+      <p class="kicker">06 — Install</p>
       <h2>Install on Kubernetes</h2>
       <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code>. It listens on 80, 443, and 10254.</p>
       <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before installing, or try hyperbyte-gateway first on a staging cluster.</p>
@@ -498,9 +527,13 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
     </section>
 
     <section class="wrap section" id="faq">
-      <p class="kicker">06 — FAQ</p>
+      <p class="kicker">07 — FAQ</p>
       <h2>Questions people ask</h2>
       <div class="faq">
+        <div class="qa">
+          <h3>Who runs hyperbyte-gateway in production?</h3>
+          <p>Hyperbyte Cloud, where it replaced Traefik as the ingress. At about 120,000 Telegraf writes a second over HTTPS it needs 7 vCPUs; Traefik 3.7 could not hold that rate on 28. At GCP on-demand prices that is about $740 a month saved. <a href="#why">How we measured it</a>.</p>
+        </div>
         <div class="qa">
           <h3>What happened to ingress-nginx?</h3>
           <p>The Kubernetes project <a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">announced in November 2025</a> that the community ingress-nginx controller would be retired in March 2026. After that it gets no releases, bug fixes, or security patches. Existing installs keep running, unpatched.</p>
@@ -542,7 +575,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
 
     <section class="close">
       <div class="wrap">
-        <p class="kicker on-dark">07 — Next</p>
+        <p class="kicker on-dark">08 — Next</p>
         <h2>Install the chart, then check health.</h2>
         <p class="close-lead">Apply the Gateway API CRDs, then install the Helm chart. Leave <code>ingressClassName: nginx</code> alone. When the pod is up, <code>/healthz</code> on port 10254 answers <code>ok</code>.</p>
         <a class="github fat" href="#install">Install steps</a>
@@ -561,6 +594,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
         <p>Kubernetes ingress controller in Rust on Cloudflare Pingora. Your Ingress objects keep the class nginx.</p>
       </div>
       <nav aria-label="On this page">
+        <a href="#why">Why we built it</a>
         <a href="#benchmark">Benchmark</a>
         <a href="#compatibility">Compatibility</a>
         <a href="#annotations">Annotations</a>
