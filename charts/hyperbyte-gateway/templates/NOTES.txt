@@ -12,4 +12,4 @@ Health and metrics:
   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "hbg.fullname" . }} {{ .Values.containerPorts.health }}
   curl localhost:{{ .Values.containerPorts.health }}/healthz
 
-Documentation: https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html
+Documentation: https://gateway.hyperbyte.cloud/docs.html

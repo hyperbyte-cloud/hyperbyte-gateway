@@ -21,7 +21,7 @@ Exit status 0 means everything carries over, 1 means some annotations are unsupp
 ### Quick install
 
 ```sh
-curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh
+curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh
 ```
 
 [install.sh](docs/install.sh) applies the Gateway API CRDs if they're missing, installs the Helm chart (or `install.yaml` without Helm) and waits for the controller. Arguments after `sh -s --` go to `helm`.
@@ -45,7 +45,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
 
 ```sh
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
+kubectl apply -f https://gateway.hyperbyte.cloud/install.yaml
 ```
 
 Either way, the Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /healthz` on port 10254, which also serves Prometheus text at `/metrics`.

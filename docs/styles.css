@@ -177,8 +177,6 @@ h1 {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.cmd .nowrap { white-space: nowrap; }
-@media (max-width: 380px) { .cmd .nowrap { white-space: normal; } }
 .cmd-note { margin: 10px 0 0; font-size: 14px; color: var(--ink-2); }
 .cmd-note a, .qa a, .split-list a { color: var(--ember-text); }
 .cmd button,

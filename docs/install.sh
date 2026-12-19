@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install hyperbyte-gateway into the current kubectl context.
 #
-#   curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh
+#   curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh
 #   curl -sSfL .../install.sh | sh -s -- --set replicaCount=2   # extra args go to helm
 #
 # 1. Applies the Gateway API v1.7.0 CRDs, unless the cluster already has them.
@@ -13,8 +13,8 @@
 #   HBG_REPO       Helm repository (default: the project's)
 set -eu
 
-SITE="https://hyperbyte-cloud.github.io/hyperbyte-gateway"
-REPO="${HBG_REPO:-$SITE/charts}"
+SITE="https://gateway.hyperbyte.cloud"
+REPO="${HBG_REPO:-https://hyperbyte-cloud.github.io/hyperbyte-gateway/charts}"
 NAMESPACE="${HBG_NAMESPACE:-hyperbyte-gateway}"
 VERSION="${HBG_VERSION:-}"
 CRDS="https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml"

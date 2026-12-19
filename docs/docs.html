@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>hyperbyte-gateway documentation</title>
   <meta name="description" content="Documentation for hyperbyte-gateway, the Kubernetes ingress controller in Rust: install, migrate from ingress-nginx or Traefik, annotations, rate limiting, TLS, Gateway API, flags, metrics and troubleshooting.">
-  <link rel="canonical" href="https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html">
+  <link rel="canonical" href="https://gateway.hyperbyte.cloud/docs.html">
   <meta name="theme-color" content="#f1f0ea">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="hyperbyte-gateway">
   <meta property="og:title" content="hyperbyte-gateway documentation">
   <meta property="og:description" content="Install, migrate, annotations, rate limiting, TLS, Gateway API, flags, metrics and troubleshooting.">
-  <meta property="og:url" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html">
-  <meta property="og:image" content="https://hyperbyte-cloud.github.io/hyperbyte-gateway/og.png">
+  <meta property="og:url" content="https://gateway.hyperbyte.cloud/docs.html">
+  <meta property="og:image" content="https://gateway.hyperbyte.cloud/og.png">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -99,8 +99,8 @@
       <section id="install">
         <h2>Install</h2>
         <p>The quickest route is the install script. It applies the Gateway API CRDs if the cluster doesn't have them, installs the Helm chart (or <code>install.yaml</code> when Helm is missing), and waits for the controller:</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh
-curl -sSfL https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.sh | sh -s -- --set replicaCount=2   # arguments go to helm</code></pre>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh
+curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh -s -- --set replicaCount=2   # arguments go to helm</code></pre>
         <p><code>HBG_NAMESPACE</code> and <code>HBG_VERSION</code> pick the namespace and chart version. <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> before running it; it does the steps below.</p>
         <h3 id="helm">With Helm</h3>
         <p>The Gateway API CRDs go first, because the chart creates a GatewayClass.</p>
@@ -116,7 +116,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
         <h3 id="without-helm">Without Helm</h3>
         <p><code>install.yaml</code> is the chart rendered with its defaults, for plain <code>kubectl</code> and GitOps tools that apply manifests. Each <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/releases">release</a> attaches one pinned to its version; the site serves the latest release's.</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
-kubectl apply -f https://hyperbyte-cloud.github.io/hyperbyte-gateway/install.yaml
+kubectl apply -f https://gateway.hyperbyte.cloud/install.yaml
 kubectl -n hyperbyte-gateway rollout status deploy/hyperbyte-gateway</code></pre>
         <p>To change a setting, render your own with <code>helm template</code> rather than editing the file.</p>
         <p>Either way, the install creates:</p>

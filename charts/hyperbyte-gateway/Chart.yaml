@@ -5,8 +5,8 @@ type: application
 version: 0.1.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.26.0-0"
-home: https://hyperbyte-cloud.github.io/hyperbyte-gateway/
-icon: https://hyperbyte-cloud.github.io/hyperbyte-gateway/favicon.svg
+home: https://gateway.hyperbyte.cloud/
+icon: https://gateway.hyperbyte.cloud/favicon.svg
 sources:
   - https://github.com/hyperbyte-cloud/hyperbyte-gateway
 keywords:

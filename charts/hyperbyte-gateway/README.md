@@ -1,6 +1,6 @@
 # hyperbyte-gateway Helm chart
 
-Kubernetes ingress controller in Rust. It serves your existing ingress-nginx `Ingress` objects unchanged, and Gateway API `HTTPRoute`s from the same process. Documentation: <https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html>.
+Kubernetes ingress controller in Rust. It serves your existing ingress-nginx `Ingress` objects unchanged, and Gateway API `HTTPRoute`s from the same process. Documentation: <https://gateway.hyperbyte.cloud/docs.html>.
 
 ## Install
 
@@ -26,7 +26,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   --set service.type=NodePort --set publishService.enabled=false
 ```
 
-Test every host through the node ports, then move ports 80 and 443 over: `service.type=LoadBalancer`, `publishService.enabled=true`. The [migration guide](https://hyperbyte-cloud.github.io/hyperbyte-gateway/docs.html#migrate) has the details.
+Test every host through the node ports, then move ports 80 and 443 over: `service.type=LoadBalancer`, `publishService.enabled=true`. The [migration guide](https://gateway.hyperbyte.cloud/docs.html#migrate) has the details.
 
 ## Values
 
