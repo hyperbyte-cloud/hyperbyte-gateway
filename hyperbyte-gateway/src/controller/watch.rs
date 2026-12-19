@@ -668,7 +668,7 @@ async fn update_statuses(
             || (cfg.watch_without_class
                 && class.is_none()
                 && annotation(ing, "kubernetes.io/ingress.class").as_deref() == Some(cfg.class_name.as_str()));
-        if !selected || status_changed(ing.status.as_ref(), addresses) == false {
+        if !selected || !status_changed(ing.status.as_ref(), addresses) {
             continue;
         }
         let Some(ns) = ing.metadata.namespace.as_deref() else {

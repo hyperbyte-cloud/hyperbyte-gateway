@@ -496,9 +496,7 @@ fn hostname_intersect(left: &str, right: &str) -> Option<String> {
         (Some(suffix), None) => host_matches_wildcard(right, suffix).then(|| right.to_string()),
         (None, Some(suffix)) => host_matches_wildcard(left, suffix).then(|| left.to_string()),
         (Some(left_suffix), Some(right_suffix)) => {
-            if left_suffix == right_suffix {
-                Some(left.to_string())
-            } else if left_suffix.ends_with(&format!(".{right_suffix}")) {
+            if left_suffix == right_suffix || left_suffix.ends_with(&format!(".{right_suffix}")) {
                 Some(left.to_string())
             } else if right_suffix.ends_with(&format!(".{left_suffix}")) {
                 Some(right.to_string())

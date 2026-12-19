@@ -88,7 +88,7 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     let ingresses: &[Ingress] = if cfg.only_gateway.is_some() { &[] } else { view.ingresses };
     for ing in ingresses {
         let name = object_name(&ing.metadata);
-        if snippet_present(&ing) {
+        if snippet_present(ing) {
             rejected.push(format!("{name}: snippet annotations are rejected (configuration-snippet, server-snippet)"));
             log::error!("rejecting ingress {name}: snippet annotations inject raw nginx and are not supported");
             continue;
@@ -555,7 +555,7 @@ fn index_hosts(plan: &mut Plan) {
             plan.exact_hosts.entry(host.name.clone()).or_default().push(idx);
         }
     }
-    plan.wildcards.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    plan.wildcards.sort_by_key(|w| std::cmp::Reverse(w.0.len()));
 }
 
 fn affinity_of(ing: &Ingress) -> Option<Affinity> {
