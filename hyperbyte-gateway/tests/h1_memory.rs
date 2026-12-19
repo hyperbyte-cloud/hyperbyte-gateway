@@ -39,4 +39,3 @@ fn large_close_delimited_body_stays_bounded() {
     }
     assert!(peak - before < 16 * 1024, "RSS grew {} KiB", peak - before);
 }
-

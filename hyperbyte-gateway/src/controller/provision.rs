@@ -8,10 +8,9 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, ExecAction, HTTPGetAction, Lifecycle,
-    LifecycleHandler, PodSpec, PodTemplateSpec, Probe,
-    ProjectedVolumeSource, SecurityContext, Service, ServiceAccount, ServiceAccountTokenProjection, ServicePort, ServiceSpec,
-    Volume, VolumeMount, VolumeProjection,
+    Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, ExecAction, HTTPGetAction, Lifecycle, LifecycleHandler, PodSpec,
+    PodTemplateSpec, Probe, ProjectedVolumeSource, SecurityContext, Service, ServiceAccount, ServiceAccountTokenProjection, ServicePort,
+    ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -88,11 +87,8 @@ pub fn gateways_to_provision<'a>(
     gateways: &'a [Gateway],
     controller_name: &str,
 ) -> Vec<&'a Gateway> {
-    let ours: Vec<&str> = classes
-        .iter()
-        .filter(|c| c.spec.controller_name == controller_name)
-        .filter_map(|c| c.metadata.name.as_deref())
-        .collect();
+    let ours: Vec<&str> =
+        classes.iter().filter(|c| c.spec.controller_name == controller_name).filter_map(|c| c.metadata.name.as_deref()).collect();
     gateways
         .iter()
         .filter(|g| g.metadata.deletion_timestamp.is_none() && ours.contains(&g.spec.gateway_class_name.as_str()))
@@ -206,7 +202,11 @@ pub fn dataplane_objects(gw: &Gateway, class_name: &str, image: &str, ports: &Li
     let mut service_ports = Vec::new();
     for (port_name, port) in [("http", ports.http), ("https", ports.https)] {
         if let Some(port) = port {
-            container_ports.push(ContainerPort { name: Some(port_name.into()), container_port: i32::from(port), ..ContainerPort::default() });
+            container_ports.push(ContainerPort {
+                name: Some(port_name.into()),
+                container_port: i32::from(port),
+                ..ContainerPort::default()
+            });
             service_ports.push(ServicePort {
                 name: Some(port_name.into()),
                 port: i32::from(port),
@@ -279,10 +279,7 @@ pub fn dataplane_objects(gw: &Gateway, class_name: &str, image: &str, ports: &Li
                         security_context: Some(SecurityContext {
                             allow_privilege_escalation: Some(false),
                             read_only_root_filesystem: Some(true),
-                            capabilities: Some(Capabilities {
-                                drop: Some(vec!["ALL".into()]),
-                                add: Some(vec!["NET_BIND_SERVICE".into()]),
-                            }),
+                            capabilities: Some(Capabilities { drop: Some(vec!["ALL".into()]), add: Some(vec!["NET_BIND_SERVICE".into()]) }),
                             ..SecurityContext::default()
                         }),
                         ..Container::default()
@@ -490,21 +487,33 @@ mod tests {
         let changed = fingerprint(&dataplane_objects(&gw, "hyperbyte", "img:2", &listener_ports(&gw), &controller()));
         assert_ne!(fp, changed);
         let rotated = ControllerEndpoint { ca_pem: "NEW-CA".into(), ..controller() };
-        assert_ne!(fp, fingerprint(&dataplane_objects(&gw, "hyperbyte", "img:1", &listener_ports(&gw), &rotated)), "a new CA rolls the data plane");
+        assert_ne!(
+            fp,
+            fingerprint(&dataplane_objects(&gw, "hyperbyte", "img:1", &listener_ports(&gw), &rotated)),
+            "a new CA rolls the data plane"
+        );
         assert!(cache.needs_apply("shop/web", changed, t0 + std::time::Duration::from_secs(11)), "image changed");
-        assert!(cache.needs_apply("shop/web", changed, t0 + std::time::Duration::from_secs(80)), "re-applied after the entry expires, to repair drift");
+        assert!(
+            cache.needs_apply("shop/web", changed, t0 + std::time::Duration::from_secs(80)),
+            "re-applied after the entry expires, to repair drift"
+        );
         cache.forget("shop/web");
         assert!(cache.needs_apply("shop/web", changed, t0 + std::time::Duration::from_secs(81)), "forgotten after a failed apply");
     }
 
     #[test]
     fn extra_listener_ports_are_port_unavailable() {
-        let gw = gateway("shop", "web", serde_json::json!([
-            {"name": "a", "port": 80, "protocol": "HTTP"},
-            {"name": "b", "port": 80, "protocol": "HTTP"},
-            {"name": "c", "port": 8080, "protocol": "HTTP"},
-            {"name": "d", "port": 443, "protocol": "HTTPS"}
-        ]), None);
+        let gw = gateway(
+            "shop",
+            "web",
+            serde_json::json!([
+                {"name": "a", "port": 80, "protocol": "HTTP"},
+                {"name": "b", "port": 80, "protocol": "HTTP"},
+                {"name": "c", "port": 8080, "protocol": "HTTP"},
+                {"name": "d", "port": 443, "protocol": "HTTPS"}
+            ]),
+            None,
+        );
         let ports = listener_ports(&gw);
         assert_eq!((ports.http, ports.https), (Some(80), Some(443)));
         assert_eq!(ports.unavailable, vec!["c".to_string()], "same-port listeners share it; a second HTTP port does not fit");

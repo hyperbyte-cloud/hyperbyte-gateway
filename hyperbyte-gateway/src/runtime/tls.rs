@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use pingora::listeners::TlsAccept;
 use pingora::tls::ext;
 use pingora::tls::ssl::{NameType, SslRef};

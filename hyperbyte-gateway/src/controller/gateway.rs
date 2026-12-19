@@ -15,8 +15,7 @@ use serde_json::{json, Value};
 
 use crate::controller::compile::{secret_cert, service_endpoints, service_has_port, ClusterView, WatchConfig};
 use crate::plan::{
-    BackendHandle, BackendSet, HeaderMod, HostRoute, LbPolicy, Limits, PathKind, PathRule, Plan, Protocol,
-    RedirectPath, RequestRedirect,
+    BackendHandle, BackendSet, HeaderMod, HostRoute, LbPolicy, Limits, PathKind, PathRule, Plan, Protocol, RedirectPath, RequestRedirect,
 };
 
 const GROUP: &str = "gateway.networking.k8s.io";
@@ -100,7 +99,6 @@ fn mark_unaddressed(gateway: &mut StatusUpdate) {
     }
 }
 
-
 pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> GatewayReport {
     let mut report = GatewayReport::default();
     let mut accepted_classes = Vec::new();
@@ -128,9 +126,7 @@ pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> Gate
 
     let mut routes: Vec<&HTTPRoute> = view.http_routes.iter().collect();
     routes.sort_by(|left, right| {
-        created(&left.metadata)
-            .cmp(&created(&right.metadata))
-            .then_with(|| meta_name(&left.metadata).cmp(&meta_name(&right.metadata)))
+        created(&left.metadata).cmp(&created(&right.metadata)).then_with(|| meta_name(&left.metadata).cmp(&meta_name(&right.metadata)))
     });
 
     let mut route_parents: HashMap<(String, String), Vec<Value>> = HashMap::new();
@@ -167,17 +163,7 @@ pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> Gate
                 listeners.push(listener_status(listener, &outcome, generation));
                 continue;
             }
-            let outcome = program_listener(
-                plan,
-                view,
-                cfg,
-                gateway,
-                listener,
-                &routes,
-                &gw_ns,
-                &gw_name,
-                &mut route_parents,
-            );
+            let outcome = program_listener(plan, view, cfg, gateway, listener, &routes, &gw_ns, &gw_name, &mut route_parents);
             if outcome.accepted {
                 any_accepted = true;
             } else {
@@ -195,11 +181,7 @@ pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> Gate
         } else {
             ("False", "ListenersNotValid")
         };
-        let (programmed_status, programmed_reason) = if all_programmed {
-            ("True", "Programmed")
-        } else {
-            ("False", "Invalid")
-        };
+        let (programmed_status, programmed_reason) = if all_programmed { ("True", "Programmed") } else { ("False", "Invalid") };
         report.gateways.push(StatusUpdate {
             namespace: Some(gw_ns),
             name: gw_name,
@@ -214,11 +196,7 @@ pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> Gate
     }
     note_unmatched_parents(view, cfg, &routes, &accepted_classes, &mut route_parents);
     for ((namespace, name), parents) in route_parents {
-        report.routes.push(StatusUpdate {
-            namespace: Some(namespace),
-            name,
-            status: json!({ "parents": parents }),
-        });
+        report.routes.push(StatusUpdate { namespace: Some(namespace), name, status: json!({ "parents": parents }) });
     }
     report
 }
@@ -340,23 +318,9 @@ fn program_listener(
             generation,
         )];
         if attachment.accepted {
-            let (refs_ok, refs_reason, refs_message) = install_route(
-                plan,
-                view,
-                route,
-                &route_ns,
-                &route_name,
-                &format!("{gw_ns}/{gw_name}"),
-                &attachment.hosts,
-                cert.as_ref(),
-            );
-            conditions.push(condition(
-                "ResolvedRefs",
-                if refs_ok { "True" } else { "False" },
-                &refs_reason,
-                &refs_message,
-                generation,
-            ));
+            let (refs_ok, refs_reason, refs_message) =
+                install_route(plan, view, route, &route_ns, &route_name, &format!("{gw_ns}/{gw_name}"), &attachment.hosts, cert.as_ref());
+            conditions.push(condition("ResolvedRefs", if refs_ok { "True" } else { "False" }, &refs_reason, &refs_message, generation));
             attached += 1;
         } else {
             conditions.push(condition("ResolvedRefs", "True", "ResolvedRefs", "not attached", generation));
@@ -391,13 +355,7 @@ struct Attachment {
     hosts: Vec<String>,
 }
 
-fn attachment_for(
-    view: &ClusterView<'_>,
-    listener: &Listener,
-    route: &HTTPRoute,
-    gw_ns: &str,
-    gw_name: &str,
-) -> Option<Attachment> {
+fn attachment_for(view: &ClusterView<'_>, listener: &Listener, route: &HTTPRoute, gw_ns: &str, gw_name: &str) -> Option<Attachment> {
     let parents = route.spec.parent_refs.as_deref().unwrap_or(&[]);
     let targets_us = parents.iter().any(|parent| parent_targets(parent, route, gw_ns, gw_name));
     if !targets_us {
@@ -424,12 +382,7 @@ fn attachment_for(
             hosts,
         });
     }
-    Some(Attachment {
-        accepted: true,
-        reason: "Accepted".into(),
-        message: "route attached".into(),
-        hosts,
-    })
+    Some(Attachment { accepted: true, reason: "Accepted".into(), message: "route attached".into(), hosts })
 }
 
 pub(crate) fn parent_targets(parent: &ParentRef, route: &HTTPRoute, gw_ns: &str, gw_name: &str) -> bool {
@@ -444,11 +397,7 @@ pub(crate) fn parent_targets(parent: &ParentRef, route: &HTTPRoute, gw_ns: &str,
     if parent.name.as_deref() != Some(gw_name) {
         return false;
     }
-    let ns = parent
-        .namespace
-        .as_deref()
-        .or(route.metadata.namespace.as_deref())
-        .unwrap_or("");
+    let ns = parent.namespace.as_deref().or(route.metadata.namespace.as_deref()).unwrap_or("");
     ns == gw_ns
 }
 
@@ -475,12 +424,7 @@ fn http_route_kind() -> Value {
 }
 
 fn is_http_route_kind(kind: &RouteGroupKind) -> bool {
-    kind.kind.as_deref() == Some("HTTPRoute")
-        && kind
-            .group
-            .as_deref()
-            .map(|group| group.is_empty() || group == GROUP)
-            .unwrap_or(true)
+    kind.kind.as_deref() == Some("HTTPRoute") && kind.group.as_deref().map(|group| group.is_empty() || group == GROUP).unwrap_or(true)
 }
 
 /// Kinds this listener will actually attach, and whether every requested kind is one of them.
@@ -510,12 +454,8 @@ fn supported_route_kinds(listener: &Listener) -> (Vec<Value>, bool) {
 }
 
 fn namespace_allowed(view: &ClusterView<'_>, listener: &Listener, gw_ns: &str, route_ns: &str) -> bool {
-    let from = listener
-        .allowed_routes
-        .as_ref()
-        .and_then(|routes| routes.namespaces.as_ref())
-        .and_then(|ns| ns.from.as_deref())
-        .unwrap_or("Same");
+    let from =
+        listener.allowed_routes.as_ref().and_then(|routes| routes.namespaces.as_ref()).and_then(|ns| ns.from.as_deref()).unwrap_or("Same");
     match from {
         "All" => true,
         "Selector" => {
@@ -530,30 +470,20 @@ fn namespace_allowed(view: &ClusterView<'_>, listener: &Listener, gw_ns: &str, r
             };
             let have = view.namespaces.iter().find(|ns| ns.metadata.name.as_deref() == Some(route_ns));
             let labels = have.and_then(|ns| ns.metadata.labels.as_ref());
-            want.iter()
-                .all(|(key, value)| labels.and_then(|labels| labels.get(key)) == Some(value))
+            want.iter().all(|(key, value)| labels.and_then(|labels| labels.get(key)) == Some(value))
         }
         _ => gw_ns == route_ns,
     }
 }
 
 fn intersect_hosts(listener: Option<&str>, routes: &[String]) -> Vec<String> {
-    let listener = listener
-        .map(|host| host.trim().to_ascii_lowercase())
-        .filter(|host| !host.is_empty());
-    let routes: Vec<String> = routes
-        .iter()
-        .map(|host| host.trim().to_ascii_lowercase())
-        .filter(|host| !host.is_empty())
-        .collect();
+    let listener = listener.map(|host| host.trim().to_ascii_lowercase()).filter(|host| !host.is_empty());
+    let routes: Vec<String> = routes.iter().map(|host| host.trim().to_ascii_lowercase()).filter(|host| !host.is_empty()).collect();
     match (listener, routes.is_empty()) {
         (None, true) => vec![String::new()],
         (None, false) => routes,
         (Some(listener), true) => vec![listener],
-        (Some(listener), false) => routes
-            .into_iter()
-            .filter_map(|host| hostname_intersect(&listener, &host))
-            .collect(),
+        (Some(listener), false) => routes.into_iter().filter_map(|host| hostname_intersect(&listener, &host)).collect(),
     }
 }
 
@@ -606,14 +536,7 @@ fn resolve_rule(view: &ClusterView<'_>, route_ns: &str, rule: &HTTPRouteRule) ->
     let mut message = "backend refs resolved".to_string();
     let refs = rule.backend_refs.as_deref().unwrap_or(&[]);
     if refs.is_empty() {
-        return BackendPlan {
-            resolved: true,
-            reason,
-            message,
-            program: true,
-            groups,
-            service,
-        };
+        return BackendPlan { resolved: true, reason, message, program: true, groups, service };
     }
     for backend in refs {
         match resolve_one(view, route_ns, backend) {
@@ -630,14 +553,7 @@ fn resolve_rule(view: &ClusterView<'_>, route_ns: &str, rule: &HTTPRouteRule) ->
             }
         }
     }
-    BackendPlan {
-        resolved,
-        reason,
-        message,
-        program: true,
-        groups,
-        service,
-    }
+    BackendPlan { resolved, reason, message, program: true, groups, service }
 }
 
 fn resolve_one(
@@ -669,24 +585,17 @@ fn resolve_one(
     Ok((weight, addrs, name))
 }
 
-pub(crate) fn grant_allows(
-    view: &ClusterView<'_>,
-    from_ns: &str,
-    from_kind: &str,
-    to_ns: &str,
-    to_kind: &str,
-    to_name: &str,
-) -> bool {
+pub(crate) fn grant_allows(view: &ClusterView<'_>, from_ns: &str, from_kind: &str, to_ns: &str, to_kind: &str, to_name: &str) -> bool {
     if from_ns == to_ns {
         return true;
     }
     view.grants.iter().any(|grant| {
         grant.metadata.namespace.as_deref() == Some(to_ns)
-            && grant.spec.from.iter().any(|from| {
-                from.kind == from_kind
-                    && from.namespace == from_ns
-                    && (from.group.is_empty() || from.group == GROUP)
-            })
+            && grant
+                .spec
+                .from
+                .iter()
+                .any(|from| from.kind == from_kind && from.namespace == from_ns && (from.group.is_empty() || from.group == GROUP))
             && grant.spec.to.iter().any(|to| {
                 to.kind == to_kind
                     && (to.group.as_deref().unwrap_or("").is_empty() || to.group.as_deref() == Some("core"))
@@ -772,13 +681,7 @@ fn install_route(
                 continue;
             }
             let (kind, label) = path_kind(item);
-            let headers = item
-                .headers
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|header| (header.name.clone(), header.value.clone()))
-                .collect();
+            let headers = item.headers.as_deref().unwrap_or(&[]).iter().map(|header| (header.name.clone(), header.value.clone())).collect();
             built.push(make_rule(
                 kind,
                 &label,
@@ -797,11 +700,7 @@ fn install_route(
     }
     for host in hosts {
         let multi_label = host.starts_with("*.");
-        if let Some(existing) = plan
-            .hosts
-            .iter_mut()
-            .find(|item| item.name == *host && item.gateway == gateway_id)
-        {
+        if let Some(existing) = plan.hosts.iter_mut().find(|item| item.name == *host && item.gateway == gateway_id) {
             existing.multi_label = existing.multi_label || multi_label;
             existing.paths.extend(built.clone());
         } else {
@@ -837,12 +736,7 @@ fn make_rule(
     } else {
         let id = format!("gw/{namespace}/{route_name}/{rule_index}/{match_index}");
         if !plan.backends.contains_key(&id) {
-            let set = BackendSet::from_groups(
-                id.clone(),
-                groups.to_vec(),
-                LbPolicy::RoundRobin,
-                Protocol::Http,
-            );
+            let set = BackendSet::from_groups(id.clone(), groups.to_vec(), LbPolicy::RoundRobin, Protocol::Http);
             plan.backends.insert(id.clone(), BackendHandle::new(set));
         }
         id
@@ -880,11 +774,7 @@ fn make_rule(
 }
 
 fn path_kind(item: &HTTPRouteMatch) -> (PathKind, String) {
-    let value = item
-        .path
-        .as_ref()
-        .and_then(|path| path.value.clone())
-        .unwrap_or_else(|| "/".into());
+    let value = item.path.as_ref().and_then(|path| path.value.clone()).unwrap_or_else(|| "/".into());
     let kind = item.path.as_ref().and_then(|path| path.type_.clone()).unwrap_or_else(|| "PathPrefix".into());
     if kind == "Exact" {
         (PathKind::Exact(value.clone()), value)
@@ -902,13 +792,7 @@ fn match_is_core(item: &HTTPRouteMatch) -> bool {
             return false;
         }
     }
-    item.headers.as_deref().unwrap_or(&[]).iter().all(|header| {
-        header
-            .type_
-            .as_deref()
-            .map(|kind| kind == "Exact")
-            .unwrap_or(true)
-    })
+    item.headers.as_deref().unwrap_or(&[]).iter().all(|header| header.type_.as_deref().map(|kind| kind == "Exact").unwrap_or(true))
 }
 
 fn rule_redirect(rule: &HTTPRouteRule) -> Option<RequestRedirect> {
@@ -969,11 +853,7 @@ fn resolve_listener_cert(
     if listener.protocol.eq_ignore_ascii_case("HTTP") {
         return (true, "ResolvedRefs".into(), None);
     }
-    let mode = listener
-        .tls
-        .as_ref()
-        .and_then(|tls| tls.mode.as_deref())
-        .unwrap_or("Terminate");
+    let mode = listener.tls.as_ref().and_then(|tls| tls.mode.as_deref()).unwrap_or("Terminate");
     if mode != "Terminate" {
         return (false, "Invalid".into(), None);
     }
@@ -994,8 +874,7 @@ fn resolve_listener_cert(
         return (false, "RefNotPermitted".into(), None);
     }
     let Some(secret) = view.secrets.iter().find(|secret| {
-        secret.metadata.namespace.as_deref() == Some(namespace.as_str())
-            && secret.metadata.name.as_deref() == Some(name.as_str())
+        secret.metadata.namespace.as_deref() == Some(namespace.as_str()) && secret.metadata.name.as_deref() == Some(name.as_str())
     }) else {
         return (false, "InvalidCertificateRef".into(), None);
     };
@@ -1052,10 +931,7 @@ fn created(meta: &ObjectMeta) -> i64 {
 }
 
 fn meta_name(meta: &ObjectMeta) -> (String, String) {
-    (
-        meta.namespace.clone().unwrap_or_default(),
-        meta.name.clone().unwrap_or_default(),
-    )
+    (meta.namespace.clone().unwrap_or_default(), meta.name.clone().unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1365,12 +1241,7 @@ mod tests {
     use crate::plan::Plan;
     use k8s_openapi::api::core::v1::Secret;
 
-    fn view<'a>(
-        classes: &'a [GatewayClass],
-        gateways: &'a [Gateway],
-        routes: &'a [HTTPRoute],
-        secrets: &'a [Secret],
-    ) -> ClusterView<'a> {
+    fn view<'a>(classes: &'a [GatewayClass], gateways: &'a [Gateway], routes: &'a [HTTPRoute], secrets: &'a [Secret]) -> ClusterView<'a> {
         ClusterView {
             ingresses: &[],
             services: &[],
@@ -1411,21 +1282,11 @@ mod tests {
     }
 
     fn listener<'a>(report: &'a GatewayReport, name: &str) -> &'a Value {
-        report.gateways[0].status["listeners"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["name"] == name)
-            .unwrap()
+        report.gateways[0].status["listeners"].as_array().unwrap().iter().find(|item| item["name"] == name).unwrap()
     }
 
     fn condition<'a>(listener: &'a Value, kind: &str) -> &'a Value {
-        listener["conditions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["type"] == kind)
-            .unwrap()
+        listener["conditions"].as_array().unwrap().iter().find(|item| item["type"] == kind).unwrap()
     }
 
     #[test]
@@ -1475,10 +1336,7 @@ mod tests {
         let accepted = &mixed.gateways[0].status["conditions"][0];
         assert_eq!(accepted["status"], "True");
         assert_eq!(accepted["reason"], "ListenersNotValid");
-        assert_eq!(
-            listener(&mixed, "http")["supportedKinds"],
-            json!([{"group": GROUP, "kind": "HTTPRoute"}])
-        );
+        assert_eq!(listener(&mixed, "http")["supportedKinds"], json!([{"group": GROUP, "kind": "HTTPRoute"}]));
         assert!(listener(&mixed, "invalid")["supportedKinds"].as_array().unwrap().is_empty());
     }
 
@@ -1586,7 +1444,8 @@ mod tests {
         assert_ne!(left.host_idx, right.host_idx);
         // Shared mode: both Gateways answer on the controller's one address. Provisioned
         // mode gives each its own Service and address.
-        let ips: Vec<_> = output.gateway.gateways.iter().map(|gw| gw.status["addresses"][0]["value"].as_str().unwrap().to_string()).collect();
+        let ips: Vec<_> =
+            output.gateway.gateways.iter().map(|gw| gw.status["addresses"][0]["value"].as_str().unwrap().to_string()).collect();
         assert_eq!(ips, vec!["10.0.0.10".to_string(), "10.0.0.10".to_string()]);
     }
 }

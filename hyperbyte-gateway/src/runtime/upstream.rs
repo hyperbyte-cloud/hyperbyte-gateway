@@ -12,12 +12,7 @@ pub struct PeerChoice {
     pub addr: SocketAddr,
 }
 
-pub fn choose_endpoint(
-    set: &BackendSet,
-    session: &Session,
-    tried: &[SocketAddr],
-    sticky: Option<SocketAddr>,
-) -> Option<PeerChoice> {
+pub fn choose_endpoint(set: &BackendSet, session: &Session, tried: &[SocketAddr], sticky: Option<SocketAddr>) -> Option<PeerChoice> {
     let key = hash_material(set, session);
     let index = set.select(key.as_deref(), tried, sticky)?;
     let addr = set.endpoints[index].addr;
@@ -33,17 +28,8 @@ fn hash_material(set: &BackendSet, session: &Session) -> Option<Vec<u8>> {
     let req = session.req_header();
     let bytes = match key {
         HashKey::RequestUri => req.uri.to_string().into_bytes(),
-        HashKey::Host => req
-            .headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .as_bytes()
-            .to_vec(),
-        HashKey::RemoteAddr => session
-            .client_addr()
-            .map(|a| a.to_string().into_bytes())
-            .unwrap_or_default(),
+        HashKey::Host => req.headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("").as_bytes().to_vec(),
+        HashKey::RemoteAddr => session.client_addr().map(|a| a.to_string().into_bytes()).unwrap_or_default(),
     };
     Some(bytes)
 }

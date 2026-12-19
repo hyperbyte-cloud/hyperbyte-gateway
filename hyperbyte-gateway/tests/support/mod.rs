@@ -38,9 +38,7 @@ pub struct RecordingOrigin {
 impl RecordingOrigin {
     pub fn start(script: Vec<Vec<u8>>) -> Self {
         assert!(!script.is_empty(), "script needs at least one response");
-        Self::with_handler(move |i, _req, sock| {
-            sock.write_all(&script[i.min(script.len() - 1)]).is_ok()
-        })
+        Self::with_handler(move |i, _req, sock| sock.write_all(&script[i.min(script.len() - 1)]).is_ok())
     }
 
     /// `handler(i, request, socket)` answers the i-th complete request (across all
@@ -250,10 +248,8 @@ pub fn read_response(sock: &mut TcpStream, pending: &mut Vec<u8>) -> (String, Ve
                     return (head, dechunk(&raw));
                 }
             } else {
-                let len = lower
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
-                    .unwrap_or(0);
+                let len =
+                    lower.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
                 let len = if head.starts_with("HTTP/1.1 1") || head.contains(" 204 ") || head.contains(" 304 ") { 0 } else { len };
                 if pending.len() >= rest_start + len {
                     let body = pending[rest_start..rest_start + len].to_vec();

@@ -115,10 +115,20 @@ pub fn snapshot_for(view: &ClusterView<'_>, gw: &Gateway) -> Snapshot {
     namespaces.insert(gw_ns.clone());
 
     Snapshot {
-        gateway_classes: view.gateway_classes.iter().filter(|c| c.metadata.name.as_deref() == Some(gw.spec.gateway_class_name.as_str())).map(trimmed).collect(),
+        gateway_classes: view
+            .gateway_classes
+            .iter()
+            .filter(|c| c.metadata.name.as_deref() == Some(gw.spec.gateway_class_name.as_str()))
+            .map(trimmed)
+            .collect(),
         gateways: vec![trimmed(gw)],
         http_routes: routes.into_iter().map(trimmed).collect(),
-        grants: view.grants.iter().filter(|g| ref_namespaces.contains(g.metadata.namespace.as_deref().unwrap_or(""))).map(trimmed).collect(),
+        grants: view
+            .grants
+            .iter()
+            .filter(|g| ref_namespaces.contains(g.metadata.namespace.as_deref().unwrap_or("")))
+            .map(trimmed)
+            .collect(),
         namespaces: view.namespaces.iter().filter(|n| namespaces.contains(n.metadata.name.as_deref().unwrap_or(""))).map(trimmed).collect(),
         services: view.services.iter().filter(|s| services.contains(&key(*s))).map(trimmed).collect(),
         slices: view
@@ -223,7 +233,12 @@ mod tests {
                     "parentRefs": [{"name": "other", "namespace": "gw"}],
                     "rules": [{"backendRefs": [{"name": "unrelated", "port": 80}]}]}})),
             ],
-            services: vec![service("shop", "app"), service("backend", "api"), service("private", "secret-api"), service("shop", "unrelated")],
+            services: vec![
+                service("shop", "app"),
+                service("backend", "api"),
+                service("private", "secret-api"),
+                service("shop", "unrelated"),
+            ],
             slices: vec![slice("shop", "app"), slice("backend", "api"), slice("private", "secret-api"), slice("shop", "unrelated")],
             grants: vec![
                 obj(json!({"metadata": {"name": "to-api", "namespace": "backend"}, "spec": {

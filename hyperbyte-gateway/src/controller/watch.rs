@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -180,9 +180,11 @@ impl Controller {
             };
             let namespace = ing.metadata.namespace.clone().unwrap_or_default();
             let (ns, name) = split_ns(&namespace, &secret_name);
-            if let Some(secret) = secret_list.items.iter().find(|s| {
-                s.metadata.namespace.as_deref() == Some(ns.as_str()) && s.metadata.name.as_deref() == Some(name.as_str())
-            }) {
+            if let Some(secret) = secret_list
+                .items
+                .iter()
+                .find(|s| s.metadata.namespace.as_deref() == Some(ns.as_str()) && s.metadata.name.as_deref() == Some(name.as_str()))
+            {
                 if let Some(auth) = secret_auth(secret) {
                     apply_basic_auth(&mut compiled.plan, ing, auth);
                 }
@@ -264,9 +266,9 @@ async fn provision_dataplanes(
 ) -> std::collections::HashMap<String, Vec<k8s_openapi::api::networking::v1::IngressLoadBalancerIngress>> {
     static APPLIED: std::sync::OnceLock<crate::controller::provision::AppliedCache> = std::sync::OnceLock::new();
     let applied = APPLIED.get_or_init(Default::default);
+    use crate::controller::provision::{self, dataplane_objects, listener_ports};
     use k8s_openapi::api::apps::v1::Deployment;
     use k8s_openapi::api::core::v1::ServiceAccount;
-    use crate::controller::provision::{self, dataplane_objects, listener_ports};
 
     let params = PatchParams::apply("hyperbyte-gateway").force();
     let mut addresses = std::collections::HashMap::new();
@@ -376,10 +378,19 @@ async fn start_config_channel(client: &Client, flags: &Flags) -> PushState {
             let ca = ensure_ca(client, ns).await?;
             let identity = ca.issue_server(&[host.clone(), format!("{host}.cluster.local")])?;
             let listener = tokio::net::TcpListener::bind(("0.0.0.0", flags.config_port)).await?;
-            tokio::spawn(push::serve(listener, identity, store.clone(), Arc::new(push::TokenReviewer::new(client.clone())), push::ServeOptions::default()));
+            tokio::spawn(push::serve(
+                listener,
+                identity,
+                store.clone(),
+                Arc::new(push::TokenReviewer::new(client.clone())),
+                push::ServeOptions::default(),
+            ));
             log::info!("config channel listening on :{} as {host}", flags.config_port);
             let ca_pem = String::from_utf8(ca.cert_pem()?)?;
-            Ok(PushState { store: store.clone(), endpoint: ControllerEndpoint { address: format!("{host}:{}", flags.config_port), ca_pem } })
+            Ok(PushState {
+                store: store.clone(),
+                endpoint: ControllerEndpoint { address: format!("{host}:{}", flags.config_port), ca_pem },
+            })
         }
         .await;
         match result {
@@ -495,10 +506,9 @@ fn keep_foreign_conditions(mut status: serde_json::Value, current: Option<&serde
     let Some(current) = current else {
         return status;
     };
-    if let (Some(existing), Some(ours)) = (
-        current.get("conditions").and_then(|items| items.as_array()),
-        status.get_mut("conditions").and_then(|items| items.as_array_mut()),
-    ) {
+    if let (Some(existing), Some(ours)) =
+        (current.get("conditions").and_then(|items| items.as_array()), status.get_mut("conditions").and_then(|items| items.as_array_mut()))
+    {
         append_foreign(ours, existing, &["Accepted", "Programmed"]);
     }
     let Some(existing_listeners) = current.get("listeners").and_then(|items| items.as_array()) else {
@@ -509,10 +519,7 @@ fn keep_foreign_conditions(mut status: serde_json::Value, current: Option<&serde
     };
     for listener in our_listeners {
         let name = listener.get("name").and_then(|value| value.as_str()).unwrap_or("");
-        let Some(existing) = existing_listeners
-            .iter()
-            .find(|item| item.get("name").and_then(|value| value.as_str()) == Some(name))
-        else {
+        let Some(existing) = existing_listeners.iter().find(|item| item.get("name").and_then(|value| value.as_str()) == Some(name)) else {
             continue;
         };
         let (Some(existing_conditions), Some(our_conditions)) = (
@@ -563,7 +570,8 @@ fn status_to_write(mut new: serde_json::Value, current: Option<&serde_json::Valu
     };
     keep_times(new.get_mut("conditions"), current.get("conditions"));
     for (list, key) in [("listeners", "name"), ("parents", "parentRef")] {
-        let (Some(ours), Some(theirs)) = (new.get_mut(list).and_then(|v| v.as_array_mut()), current.get(list).and_then(|v| v.as_array())) else {
+        let (Some(ours), Some(theirs)) = (new.get_mut(list).and_then(|v| v.as_array_mut()), current.get(list).and_then(|v| v.as_array()))
+        else {
             continue;
         };
         for item in ours {
@@ -630,25 +638,17 @@ async fn load_secret(client: &Client, spec: Option<&str>) -> Result<Option<Secre
 }
 
 fn split_ref(spec: &str) -> Result<(&str, &str), anyhow::Error> {
-    spec.split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("expected namespace/name, got {spec}"))
+    spec.split_once('/').ok_or_else(|| anyhow::anyhow!("expected namespace/name, got {spec}"))
 }
 
 async fn service_addresses(
     client: &Client,
     spec: &str,
 ) -> Result<Vec<k8s_openapi::api::networking::v1::IngressLoadBalancerIngress>, anyhow::Error> {
-    let (ns, name) = spec
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("publish-service expects namespace/name"))?;
+    let (ns, name) = spec.split_once('/').ok_or_else(|| anyhow::anyhow!("publish-service expects namespace/name"))?;
     let api: Api<Service> = Api::namespaced(client.clone(), ns);
     let svc = api.get(name).await?;
-    let ingresses = svc
-        .status
-        .as_ref()
-        .and_then(|s| s.load_balancer.as_ref())
-        .and_then(|lb| lb.ingress.clone())
-        .unwrap_or_default();
+    let ingresses = svc.status.as_ref().and_then(|s| s.load_balancer.as_ref()).and_then(|lb| lb.ingress.clone()).unwrap_or_default();
     Ok(publish_addresses(&ingresses))
 }
 
@@ -663,15 +663,11 @@ async fn update_statuses(
     }
     let status = status_from_addresses(addresses.to_vec());
     for ing in ingresses {
-        let class = ing
-            .spec
-            .as_ref()
-            .and_then(|s| s.ingress_class_name.as_deref());
+        let class = ing.spec.as_ref().and_then(|s| s.ingress_class_name.as_deref());
         let selected = class == Some(cfg.class_name.as_str())
             || (cfg.watch_without_class
                 && class.is_none()
-                && annotation(ing, "kubernetes.io/ingress.class").as_deref()
-                    == Some(cfg.class_name.as_str()));
+                && annotation(ing, "kubernetes.io/ingress.class").as_deref() == Some(cfg.class_name.as_str()));
         if !selected || status_changed(ing.status.as_ref(), addresses) == false {
             continue;
         }
@@ -683,8 +679,7 @@ async fn update_statuses(
         };
         let api: Api<Ingress> = Api::namespaced(client.clone(), ns);
         let patch = serde_json::json!({ "status": status });
-        api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await?;
+        api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
     }
     Ok(())
 }
@@ -694,20 +689,10 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
     let now = k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(jiff::Timestamp::now());
     match api.get(&flags.election_id).await {
         Ok(mut lease) => {
-            let holder = lease
-                .spec
-                .as_ref()
-                .and_then(|s| s.holder_identity.clone())
-                .unwrap_or_default();
+            let holder = lease.spec.as_ref().and_then(|s| s.holder_identity.clone()).unwrap_or_default();
             let renew = lease.spec.as_ref().and_then(|s| s.renew_time.clone());
-            let duration = lease
-                .spec
-                .as_ref()
-                .and_then(|s| s.lease_duration_seconds)
-                .unwrap_or(15) as i64;
-            let expired = renew
-                .map(|t| t.0.as_second() + duration < jiff::Timestamp::now().as_second())
-                .unwrap_or(true);
+            let duration = lease.spec.as_ref().and_then(|s| s.lease_duration_seconds).unwrap_or(15) as i64;
+            let expired = renew.map(|t| t.0.as_second() + duration < jiff::Timestamp::now().as_second()).unwrap_or(true);
             if holder != flags.identity && !expired {
                 return Ok(false);
             }
@@ -716,12 +701,9 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
             spec.lease_duration_seconds = Some(15);
             spec.renew_time = Some(now);
             if spec.acquire_time.is_none() || holder != flags.identity {
-                spec.acquire_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(
-                    jiff::Timestamp::now(),
-                ));
+                spec.acquire_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(jiff::Timestamp::now()));
             }
-            api.replace(&flags.election_id, &PostParams::default(), &lease)
-                .await?;
+            api.replace(&flags.election_id, &PostParams::default(), &lease).await?;
             Ok(true)
         }
         Err(kube::Error::Api(err)) if err.code == 404 => {
@@ -747,11 +729,7 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
 }
 
 fn annotation(ing: &Ingress, key: &str) -> Option<String> {
-    ing.metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(key))
-        .cloned()
+    ing.metadata.annotations.as_ref().and_then(|a| a.get(key)).cloned()
 }
 
 #[cfg(test)]

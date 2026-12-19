@@ -135,10 +135,7 @@ fn rejects_snippets_and_applies_annotations() {
     assert!(rule.cors.is_some());
     assert_eq!(rule.whitelist.len(), 1);
     assert!(rule.affinity.is_some());
-    assert_eq!(
-        backend_policy(&out.plan, "shop/web/80"),
-        Some(LbPolicy::LeastConn)
-    );
+    assert_eq!(backend_policy(&out.plan, "shop/web/80"), Some(LbPolicy::LeastConn));
     let set = out.plan.backends["shop/web/80"].set.load();
     assert!(set.protocol.tls());
     let _secret: Secret = obj(serde_json::json!({
@@ -324,8 +321,8 @@ fn proxy_ssl_verify_annotation_is_compiled() {
         )
         .plan
         .hosts[0]
-        .paths[0]
-        .proxy_ssl_verify
+            .paths[0]
+            .proxy_ssl_verify
     };
     assert!(verify_of(mk(serde_json::json!({"nginx.ingress.kubernetes.io/proxy-ssl-verify": "on"}))));
     assert!(!verify_of(mk(serde_json::json!({"nginx.ingress.kubernetes.io/proxy-ssl-verify": "off"}))));

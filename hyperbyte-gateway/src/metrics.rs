@@ -3,10 +3,7 @@ use prometheus::{IntCounterVec, Opts};
 
 static REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     let counter = IntCounterVec::new(
-        Opts::new(
-            "nginx_ingress_controller_requests",
-            "Requests served by hyperbyte-gateway, labeled like ingress-nginx",
-        ),
+        Opts::new("nginx_ingress_controller_requests", "Requests served by hyperbyte-gateway, labeled like ingress-nginx"),
         &["ingress", "namespace", "service", "status", "path"],
     )
     .expect("request metric");

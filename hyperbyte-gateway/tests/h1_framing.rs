@@ -25,11 +25,7 @@ fn proxies_simple_get() {
 fn chunked_request_body_reaches_upstream() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
     let port = start_fast(static_plan("a", "/", vec![origin.addr()], 443));
-    let resp = text(&exchange(
-        port,
-        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
-        WAIT,
-    ));
+    let resp = text(&exchange(port, b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", WAIT));
     let seen = origin.received_text();
     assert!(seen.contains("hello"), "upstream saw: {seen}");
     assert_eq!(seen.matches("HTTP/1.1\r\n").count(), 1, "upstream saw: {seen}");
@@ -104,7 +100,8 @@ fn streams_close_delimited_response_without_buffering() {
 
 #[test]
 fn chunked_response_is_relayed_and_connection_reused() {
-    let origin = RecordingOrigin::start(vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n".to_vec()]);
+    let origin =
+        RecordingOrigin::start(vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n".to_vec()]);
     let port = plain(&origin);
     let mut sock = connect(port);
     let mut pending = Vec::new();
@@ -348,7 +345,11 @@ fn handoff_strips_spoofed_client_addr() {
 fn pingora_ignores_client_addr_header_on_tcp() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
     let port = start_pingora(static_plan("a", "/", vec![origin.addr()], 443));
-    let resp = text(&exchange(port, b"GET / HTTP/1.1\r\nHost: a\r\nX-Hb-Client-Addr: 6.6.6.6\r\nConnection: close\r\n\r\n", Duration::from_secs(3)));
+    let resp = text(&exchange(
+        port,
+        b"GET / HTTP/1.1\r\nHost: a\r\nX-Hb-Client-Addr: 6.6.6.6\r\nConnection: close\r\n\r\n",
+        Duration::from_secs(3),
+    ));
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     let seen = origin.received_text().to_ascii_lowercase();
     assert!(seen.contains("x-real-ip: 127.0.0.1\r\n"), "{seen}");
@@ -504,7 +505,11 @@ fn basic_auth_plan(origin: &RecordingOrigin) -> hyperbyte_gateway::plan::Plan {
 fn authorization_is_not_forwarded_after_basic_auth() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
     for port in [start_fast(basic_auth_plan(&origin)), start_pingora(basic_auth_plan(&origin))] {
-        let resp = text(&exchange(port, b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic Ym9iOnNlY3JldA==\r\nConnection: close\r\n\r\n", Duration::from_secs(2)));
+        let resp = text(&exchange(
+            port,
+            b"GET / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic Ym9iOnNlY3JldA==\r\nConnection: close\r\n\r\n",
+            Duration::from_secs(2),
+        ));
         assert!(resp.starts_with("HTTP/1.1 200"), "port {port}: {resp}");
     }
     let seen = origin.received_text().to_ascii_lowercase();
@@ -513,7 +518,8 @@ fn authorization_is_not_forwarded_after_basic_auth() {
 }
 
 fn affinity_plan(origin: &RecordingOrigin, extra: serde_json::Value) -> hyperbyte_gateway::plan::Plan {
-    let mut ann = serde_json::json!({"nginx.ingress.kubernetes.io/affinity": "cookie", "nginx.ingress.kubernetes.io/session-cookie-name": "STICKY"});
+    let mut ann =
+        serde_json::json!({"nginx.ingress.kubernetes.io/affinity": "cookie", "nginx.ingress.kubernetes.io/session-cookie-name": "STICKY"});
     ann.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let path = serde_json::json!({"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}});
     plan_for_ingresses(
@@ -528,12 +534,16 @@ fn affinity_cookie_has_max_age_only_when_set() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
     let cookie = |port: u16| {
         let resp = text(&exchange(port, b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", Duration::from_secs(5)));
-        resp.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).map(str::to_string).unwrap_or_else(|| format!("<no set-cookie> {resp:?}"))
+        resp.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("<no set-cookie> {resp:?}"))
     };
     for start in [start_fast as fn(hyperbyte_gateway::plan::Plan) -> u16, start_pingora] {
         let session = cookie(start(affinity_plan(&origin, serde_json::json!({}))));
         assert!(session.contains("STICKY=") && !session.contains("Max-Age"), "session cookie: {session}");
-        let lasting = cookie(start(affinity_plan(&origin, serde_json::json!({"nginx.ingress.kubernetes.io/session-cookie-max-age": "60"}))));
+        let lasting =
+            cookie(start(affinity_plan(&origin, serde_json::json!({"nginx.ingress.kubernetes.io/session-cookie-max-age": "60"}))));
         assert!(lasting.contains("Max-Age=60"), "{lasting}");
     }
 }

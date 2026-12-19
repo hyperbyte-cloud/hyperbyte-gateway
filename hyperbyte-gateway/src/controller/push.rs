@@ -155,13 +155,20 @@ pub async fn serve(listener: TcpListener, identity: (Vec<u8>, Vec<u8>), store: S
 
 async fn respond(tls: &mut SslStream<TcpStream>, status: &str) -> anyhow::Result<()> {
     let body = format!("{status}\n");
-    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    let head =
+        format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     tls.write_all(head.as_bytes()).await?;
     tls.shutdown().await.ok();
     Ok(())
 }
 
-async fn connection(sock: TcpStream, acceptor: &SslAcceptor, store: &Store, auth: &dyn Authenticator, opts: ServeOptions) -> anyhow::Result<()> {
+async fn connection(
+    sock: TcpStream,
+    acceptor: &SslAcceptor,
+    store: &Store,
+    auth: &dyn Authenticator,
+    opts: ServeOptions,
+) -> anyhow::Result<()> {
     let ssl = openssl::ssl::Ssl::new(acceptor.context())?;
     let mut tls = SslStream::new(ssl, sock)?;
     tokio::time::timeout(Duration::from_secs(10), Pin::new(&mut tls).accept()).await??;
@@ -393,12 +400,8 @@ impl ReviewCache {
             if answer.is_none() {
                 return;
             }
-            let oldest_refusal = self
-                .entries
-                .iter()
-                .filter(|(_, (a, _))| a.is_none())
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(k, _)| k.clone());
+            let oldest_refusal =
+                self.entries.iter().filter(|(_, (a, _))| a.is_none()).min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
             match oldest_refusal {
                 Some(key) => {
                     self.entries.remove(&key);

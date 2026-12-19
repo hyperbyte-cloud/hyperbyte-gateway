@@ -55,9 +55,7 @@ pub fn h2_handoff(plan: Arc<ArcSwap<Plan>>, access: Option<AccessLog>, conf: &Ar
     let (tx, rx) = unbounded_channel();
     let app = Arc::new(pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access }));
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
-    b.set_alpn_select_callback(|_, offered| {
-        pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK)
-    });
+    b.set_alpn_select_callback(|_, offered| pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK));
     let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }) };
     Ok((H2Sender(tx), service))
 }

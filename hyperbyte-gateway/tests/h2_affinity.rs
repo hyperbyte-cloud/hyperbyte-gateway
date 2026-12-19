@@ -28,7 +28,8 @@ fn thread_ticks(pid: u32, prefix: &str) -> std::collections::HashMap<String, u64
         }
         let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
         let fields: Vec<&str> = stat.rsplit_once(") ").map(|(_, rest)| rest).unwrap_or("").split(' ').collect();
-        let ticks = fields.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + fields.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let ticks = fields.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+            + fields.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         out.insert(task.file_name().to_string_lossy().into_owned(), ticks);
     }
     out

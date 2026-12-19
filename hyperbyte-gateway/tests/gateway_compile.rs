@@ -1,5 +1,5 @@
-use hyperbyte_gateway::controller::{compile, ClusterView, WatchConfig};
 use hyperbyte_gateway::controller::gateway::{Gateway, GatewayClass, HTTPRoute, ReferenceGrant};
+use hyperbyte_gateway::controller::{compile, ClusterView, WatchConfig};
 use hyperbyte_gateway::plan::{match_http, match_request};
 use k8s_openapi::api::core::v1::{Namespace, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
@@ -248,7 +248,9 @@ fn host_gateway(listener_host: Option<&str>) -> Gateway {
     if let Some(h) = listener_host {
         listener["hostname"] = serde_json::json!(h);
     }
-    obj(serde_json::json!({"metadata": {"name": "edge", "namespace": "gw"}, "spec": {"gatewayClassName": "hyperbyte", "listeners": [listener]}}))
+    obj(
+        serde_json::json!({"metadata": {"name": "edge", "namespace": "gw"}, "spec": {"gatewayClassName": "hyperbyte", "listeners": [listener]}}),
+    )
 }
 
 fn host_route(name: &str, hostnames: serde_json::Value, backend: &str) -> HTTPRoute {
@@ -290,7 +292,10 @@ fn listener_wildcard_route_exact() {
 fn exact_host_beats_wildcard_across_routes() {
     let out = compile_hosts(
         host_gateway(None),
-        vec![host_route("wild", serde_json::json!(["*.example.com"]), "web"), host_route("exact", serde_json::json!(["foo.example.com"]), "api")],
+        vec![
+            host_route("wild", serde_json::json!(["*.example.com"]), "web"),
+            host_route("exact", serde_json::json!(["foo.example.com"]), "api"),
+        ],
     );
     // Gateway backends are named after the route rule: <ns>/<route ns>/<route>/<rule>/<ref>.
     let foo = match_request(&out.plan, "foo.example.com", "/").unwrap().backend_id;
@@ -314,4 +319,3 @@ fn wildcard_matches_multiple_labels() {
     assert!(match_request(&out.plan, "a.b.example.com", "/").is_some());
     assert!(match_request(&out.plan, "example.com", "/").is_none(), "the wildcard needs at least one label");
 }
-

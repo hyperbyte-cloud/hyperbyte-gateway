@@ -25,10 +25,7 @@ fn origin() -> u16 {
             let n = sock.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
             let body = format!("from-{port}\n{req}");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let resp = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes());
         }
     });
@@ -50,9 +47,7 @@ impl TcpStreamWait {
         let addr = format!("127.0.0.1:{port}");
         for _ in 0..50 {
             if let Ok(stream) = std::net::TcpStream::connect(&addr) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 return stream;
             }
             thread::sleep(Duration::from_millis(50));
@@ -129,7 +124,8 @@ fn proxies_round_robin_and_forwards_client_headers() {
 mod support;
 
 fn admin_and_public(origin: std::net::SocketAddr) -> hyperbyte_gateway::plan::Plan {
-    let path = |p: &str| serde_json::json!({"path": p, "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}});
+    let path =
+        |p: &str| serde_json::json!({"path": p, "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}});
     support::plan_for_ingresses(
         serde_json::json!([
             {
@@ -168,7 +164,6 @@ fn dot_segments_cannot_skip_a_protected_path() {
         assert!(status_line(port, "/..").contains(" 400"), "{engine}: above root");
     }
 }
-
 
 #[test]
 fn binary_listens_on_the_handoff_socket() {
@@ -228,7 +223,8 @@ fn sigterm_drains_and_exits_promptly() {
         .args(["--static-mode", "--threads", "1"])
         .args(["--http-port", &http_port.to_string(), "--https-port", &https_port.to_string(), "--healthz-port", &health.to_string()])
         .stdout(Stdio::null())
-        .env("RUST_LOG", "debug").stderr(std::fs::File::create(&log).unwrap())
+        .env("RUST_LOG", "debug")
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
     thread::sleep(Duration::from_secs(2));
@@ -288,7 +284,13 @@ fn data_plane_serves_what_the_controller_pushes_without_api_access() {
     let store = push::Store::default();
     store.publish(std::collections::HashMap::from([("gw/web-hyperbyte".to_string(), snapshot)]));
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", config_port))).unwrap();
-    rt.spawn(push::serve(listener, ca.issue_server(&["localhost".into()]).unwrap(), store, std::sync::Arc::new(OneDataPlane), Default::default()));
+    rt.spawn(push::serve(
+        listener,
+        ca.issue_server(&["localhost".into()]).unwrap(),
+        store,
+        std::sync::Arc::new(OneDataPlane),
+        Default::default(),
+    ));
 
     let dir = support::temp_dir("dp-push");
     let token = dir.join(format!("token-{config_port}"));

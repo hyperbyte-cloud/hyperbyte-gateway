@@ -12,18 +12,13 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use crate::plan::{BackendHandle, BackendSet, HostRoute, LbPolicy, Limits, PathKind, PathRule, Plan, Protocol};
 use crate::plan::LimitState;
+use crate::plan::{BackendHandle, BackendSet, HostRoute, LbPolicy, Limits, PathKind, PathRule, Plan, Protocol};
 
 /// One host, one prefix, round-robin backends. Used by the static CLI and the benchmark.
 pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_port: u16) -> Plan {
     let id = "static/upstream".to_string();
-    let set = BackendSet::new(
-        id.clone(),
-        upstreams,
-        LbPolicy::RoundRobin,
-        Protocol::Http,
-    );
+    let set = BackendSet::new(id.clone(), upstreams, LbPolicy::RoundRobin, Protocol::Http);
     let mut plan = Plan::empty();
     plan.https_port = https_port;
     plan.ssl_redirect = false;
@@ -35,11 +30,7 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
         tls: false,
         multi_label: false,
         paths: vec![PathRule {
-            kind: if path == "/" {
-                PathKind::Prefix("/".into())
-            } else {
-                PathKind::Prefix(path.to_string())
-            },
+            kind: if path == "/" { PathKind::Prefix("/".into()) } else { PathKind::Prefix(path.to_string()) },
             path_label: path.to_string(),
             backend: id,
             rewrite: None,
