@@ -21,10 +21,22 @@ pub fn free_port() -> u16 {
     let offset = (std::process::id() as usize % 53) * 240;
     loop {
         let port = (20_000 + (offset + NEXT.fetch_add(1, Ordering::SeqCst)) % 12_700) as u16;
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        if port_probe(port).is_some() {
             return port;
         }
     }
+}
+
+/// Claims `port` briefly to check it is free: bound with SO_REUSEADDR and never
+/// listening. A process spawned by another test thread at that instant inherits a copy
+/// until it execs; a listening copy would take the server's connections and block its
+/// bind, while a bound-only copy does neither (see tests/port_probe.rs).
+pub fn port_probe(port: u16) -> Option<socket2::Socket> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).ok()?;
+    socket.set_reuse_address(true).ok()?;
+    socket.bind(&SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into()).ok()?;
+    Some(socket)
 }
 
 /// An origin that records every byte it receives and answers the i-th request
