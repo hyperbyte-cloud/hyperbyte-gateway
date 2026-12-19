@@ -28,7 +28,8 @@ fn thread_ticks(pid: u32, prefix: &str) -> std::collections::HashMap<String, u64
         }
         let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
         let fields: Vec<&str> = stat.rsplit_once(") ").map(|(_, rest)| rest).unwrap_or("").split(' ').collect();
-        let ticks = fields.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + fields.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let ticks = fields.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+            + fields.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         out.insert(task.file_name().to_string_lossy().into_owned(), ticks);
     }
     out
@@ -106,6 +107,17 @@ async fn h1_over_tls(port: u16, sni: bool) -> String {
     let mut out = String::new();
     s.read_to_string(&mut out).await.ok();
     out
+}
+
+/// One GET over a new HTTP/2 connection that sits idle for `idle` after the handshake.
+async fn h2_request_after_idle(port: u16, idle: Duration) -> u16 {
+    let stream = tls(port, b"\x02h2").await;
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+    tokio::time::sleep(idle).await;
+    let mut client = client.ready().await.expect("connection still open after idling");
+    let (resp, _) = client.send_request(http::Request::get("https://example.com/").body(()).unwrap(), true).unwrap();
+    resp.await.expect("request answered").status().as_u16()
 }
 
 /// `total` GET requests over one HTTP/2 connection, `concurrent` streams at a time.
@@ -217,6 +229,18 @@ fn a_handed_off_http2_connection_is_served_by_one_thread() {
     let busiest = used.iter().copied().max().unwrap_or(0);
     assert!(total >= 20, "enough CPU to measure: {total} ticks");
     assert!(busiest * 10 >= total * 9, "per-thread ticks {used:?}");
+}
+
+#[test]
+fn a_connection_opened_after_sigterm_is_not_told_to_go_away() {
+    // The handoff gave each new connection the already-signalled shutdown watch, so
+    // Pingora sent GOAWAY at once; quick requests slipped in before the final GOAWAY,
+    // which hid the bug on fast machines. An idle second makes it deterministic.
+    let gw = gateway_with(2, "fast");
+    let rt = runtime();
+    Command::new("kill").args(["-TERM", &gw.pid.to_string()]).status().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rt.block_on(h2_request_after_idle(gw.https, Duration::from_secs(1))), 200);
 }
 
 #[test]

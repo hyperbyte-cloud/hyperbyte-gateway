@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use bytes::Bytes;
 use http::StatusCode;
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -111,11 +111,8 @@ impl ProxyHttp for IngressProxy {
             {
                 ctx.remote = ip.to_string();
             }
-            ctx.handoff_https = session
-                .req_header()
-                .headers
-                .get("x-hb-forwarded-proto")
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+            ctx.handoff_https =
+                session.req_header().headers.get("x-hb-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
         }
         session.req_header_mut().remove_header("x-hb-client-addr");
         session.req_header_mut().remove_header("x-hb-forwarded-proto");
@@ -181,11 +178,7 @@ impl ProxyHttp for IngressProxy {
                 }
             }
             if !rule.whitelist.is_empty() {
-                let ok = ctx
-                    .remote
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-                    .is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
+                let ok = ctx.remote.parse::<std::net::IpAddr>().ok().is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
                 if !ok {
                     return respond(session, 403, "forbidden\n").await.map(|_| true);
                 }
@@ -199,23 +192,12 @@ impl ProxyHttp for IngressProxy {
                 return redirect(session, status, &loc).await.map(|_| true);
             }
             if let Some(auth) = &rule.auth {
-                let header = session
-                    .req_header()
-                    .headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok());
+                let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
                 if !auth.check(header) {
                     let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
-                    resp.insert_header(
-                        "WWW-Authenticate",
-                        format!("Basic realm=\"{}\"", auth.realm),
-                    )?;
-                    session
-                        .write_response_header(Box::new(resp), false)
-                        .await?;
-                    session
-                        .write_response_body(Some(Bytes::from_static(b"unauthorized\n")), true)
-                        .await?;
+                    resp.insert_header("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))?;
+                    session.write_response_header(Box::new(resp), false).await?;
+                    session.write_response_body(Some(Bytes::from_static(b"unauthorized\n")), true).await?;
                     return Ok(true);
                 }
             }
@@ -269,31 +251,22 @@ impl ProxyHttp for IngressProxy {
         if let Some(chunk) = body {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len());
             if ctx.body_bytes > ctx.body_limit {
-                return Err(Error::explain(
-                    pingora::ErrorType::InvalidHTTPHeader,
-                    "request body exceeds proxy-body-size",
-                ));
+                return Err(Error::explain(pingora::ErrorType::InvalidHTTPHeader, "request body exceeds proxy-body-size"));
             }
         }
         Ok(())
     }
 
-    async fn upstream_peer(
-        &self,
-        session: &mut Session,
-        ctx: &mut Self::CTX,
-    ) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
         let plan = self.plan.load();
-        let handle = plan.backends.get(&ctx.backend_id).cloned().ok_or_else(|| {
-            Error::explain(
-                pingora::ErrorType::InternalError,
-                format!("unknown backend {}", ctx.backend_id),
-            )
-        })?;
+        let handle = plan
+            .backends
+            .get(&ctx.backend_id)
+            .cloned()
+            .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, format!("unknown backend {}", ctx.backend_id)))?;
         let set = handle.set.load();
-        let choice = choose_endpoint(&set, session, &ctx.tried, ctx.sticky).ok_or_else(|| {
-            Error::explain(pingora::ErrorType::InternalError, "no healthy endpoint")
-        })?;
+        let choice = choose_endpoint(&set, session, &ctx.tried, ctx.sticky)
+            .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, "no healthy endpoint"))?;
         ctx.endpoint = Some(choice.index);
         ctx.addr = Some(choice.addr);
         if let Some(rule) = path_rule(&plan, ctx) {
@@ -304,14 +277,7 @@ impl ProxyHttp for IngressProxy {
             }
         }
         let verify = path_rule(&plan, ctx).is_some_and(|rule| rule.proxy_ssl_verify);
-        build_peer(
-            choice.addr,
-            set.protocol,
-            ctx.connect_timeout,
-            ctx.read_timeout,
-            ctx.send_timeout,
-            verify,
-        )
+        build_peer(choice.addr, set.protocol, ctx.connect_timeout, ctx.read_timeout, ctx.send_timeout, verify)
     }
 
     async fn upstream_request_filter(
@@ -321,16 +287,8 @@ impl ProxyHttp for IngressProxy {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let plan = self.plan.load();
-        let scheme = if is_https(session, ctx) {
-            "https"
-        } else {
-            "http"
-        };
-        let port = if is_https(session, ctx) {
-            plan.https_port.to_string()
-        } else {
-            "80".into()
-        };
+        let scheme = if is_https(session, ctx) { "https" } else { "http" };
+        let port = if is_https(session, ctx) { plan.https_port.to_string() } else { "80".into() };
         let host = ctx.host.clone();
         header(upstream_request, "Host", &host)?;
         header(upstream_request, "X-Real-IP", &ctx.remote)?;
@@ -356,40 +314,29 @@ impl ProxyHttp for IngressProxy {
             }
             for (name, value) in &rule.request_headers.set {
                 let name = name.clone();
-                upstream_request.insert_header(name.clone(), value.as_str()).map_err(|err| {
-                    Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {err}"))
-                })?;
+                upstream_request
+                    .insert_header(name.clone(), value.as_str())
+                    .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {err}")))?;
             }
             for (name, value) in &rule.request_headers.add {
                 let name = name.clone();
-                upstream_request.append_header(name.clone(), value.as_str()).map_err(|err| {
-                    Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {err}"))
-                })?;
+                upstream_request
+                    .append_header(name.clone(), value.as_str())
+                    .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {err}")))?;
             }
         }
         if let Some(rule) = path_rule(&plan, ctx) {
             if let Some(target) = &rule.rewrite {
                 let path = apply_rewrite(target, &ctx.captures);
-                let raw = if ctx.query.is_empty() {
-                    path
-                } else {
-                    format!("{path}?{}", ctx.query)
-                };
-                let uri: http::Uri = raw
-                    .parse()
-                    .map_err(|_| Error::explain(pingora::ErrorType::InvalidHTTPHeader, "bad rewrite uri"))?;
+                let raw = if ctx.query.is_empty() { path } else { format!("{path}?{}", ctx.query) };
+                let uri: http::Uri = raw.parse().map_err(|_| Error::explain(pingora::ErrorType::InvalidHTTPHeader, "bad rewrite uri"))?;
                 upstream_request.set_uri(uri);
             }
         }
         Ok(())
     }
 
-    async fn response_filter(
-        &self,
-        _session: &mut Session,
-        upstream_response: &mut ResponseHeader,
-        ctx: &mut Self::CTX,
-    ) -> Result<()> {
+    async fn response_filter(&self, _session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
         let plan = self.plan.load();
         if let Some(rule) = path_rule(&plan, ctx) {
             if let Some(cors) = &rule.cors {
@@ -402,13 +349,7 @@ impl ProxyHttp for IngressProxy {
         Ok(())
     }
 
-    fn fail_to_connect(
-        &self,
-        session: &mut Session,
-        _peer: &HttpPeer,
-        ctx: &mut Self::CTX,
-        mut e: Box<Error>,
-    ) -> Box<Error> {
+    fn fail_to_connect(&self, session: &mut Session, _peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
         self.note_attempt(ctx, true);
         if self.should_retry(session, ctx, true) {
             e.set_retry(true);
@@ -459,24 +400,10 @@ impl ProxyHttp for IngressProxy {
                 rule.requests_ok.inc();
             }
         } else {
-            crate::metrics::record(
-                &ctx.ingress,
-                &ctx.namespace,
-                &ctx.service,
-                status,
-                &ctx.path_label,
-            );
+            crate::metrics::record(&ctx.ingress, &ctx.namespace, &ctx.service, status, &ctx.path_label);
         }
         if let Some(access) = &self.access {
-            access.record(format!(
-                "{} [{}] {} {} {} {}",
-                ctx.remote,
-                ctx.host,
-                session.req_header().method,
-                ctx.path,
-                status,
-                mono_ms()
-            ));
+            access.record(format!("{} [{}] {} {} {} {}", ctx.remote, ctx.host, session.req_header().method, ctx.path, status, mono_ms()));
         }
     }
 }
@@ -504,9 +431,7 @@ impl IngressProxy {
 
     fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool) -> bool {
         let plan = self.plan.load();
-        let next = path_rule(&plan, ctx)
-            .map(|r| r.next_upstream)
-            .unwrap_or_default();
+        let next = path_rule(&plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
         let reason_ok = if timeout { next.timeout } else { next.error };
         if !reason_ok {
             return false;
@@ -539,9 +464,7 @@ fn fill_request(session: &Session, ctx: &mut Ctx) {
         .unwrap_or_default();
     ctx.path = req.uri.path().to_string();
     ctx.query = req.uri.query().unwrap_or("").to_string();
-    ctx.remote = client_ip(session)
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "0.0.0.0".into());
+    ctx.remote = client_ip(session).map(|ip| ip.to_string()).unwrap_or_else(|| "0.0.0.0".into());
 }
 
 fn client_ip(session: &Session) -> Option<std::net::IpAddr> {
@@ -549,15 +472,11 @@ fn client_ip(session: &Session) -> Option<std::net::IpAddr> {
 }
 
 fn header(req: &mut RequestHeader, name: &'static str, value: &str) -> Result<()> {
-    req.insert_header(name, value)
-        .map_err(|e| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {e}")))
+    req.insert_header(name, value).map_err(|e| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {e}")))
 }
 
 fn connection_is_tls(session: &Session) -> bool {
-    session
-        .digest()
-        .and_then(|d| d.ssl_digest.as_ref())
-        .is_some()
+    session.digest().and_then(|d| d.ssl_digest.as_ref()).is_some()
 }
 
 /// The client's connection is HTTPS: TLS to Pingora, or TLS to the fast engine that handed
@@ -584,11 +503,7 @@ fn wants_redirect(plan: &Plan, session: &Session, ctx: &Ctx) -> bool {
 
 fn https_location(plan: &Plan, host: &str, path: &str, query: &str) -> String {
     let name = host.split(':').next().unwrap_or(host);
-    let authority = if plan.https_port == 443 {
-        name.to_string()
-    } else {
-        format!("{name}:{}", plan.https_port)
-    };
+    let authority = if plan.https_port == 443 { name.to_string() } else { format!("{name}:{}", plan.https_port) };
     if query.is_empty() {
         format!("https://{authority}{path}")
     } else {
@@ -597,10 +512,7 @@ fn https_location(plan: &Plan, host: &str, path: &str, query: &str) -> String {
 }
 
 fn content_length(req: &RequestHeader) -> Option<usize> {
-    req.headers
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
+    req.headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok())
 }
 
 async fn respond(session: &mut Session, status: u16, body: &'static str) -> Result<()> {
@@ -608,9 +520,7 @@ async fn respond(session: &mut Session, status: u16, body: &'static str) -> Resu
     let mut resp = ResponseHeader::build(code, None)?;
     resp.insert_header("content-type", "text/plain")?;
     session.write_response_header(Box::new(resp), false).await?;
-    session
-        .write_response_body(Some(Bytes::from_static(body.as_bytes())), true)
-        .await?;
+    session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
     Ok(())
 }
 
@@ -637,21 +547,12 @@ fn apply_cors(resp: &mut ResponseHeader, cors: &crate::plan::Cors) -> Result<()>
 }
 
 fn canary_selected(session: &Session, canary: &crate::plan::Canary) -> bool {
-    let header = canary
-        .header
-        .as_deref()
-        .and_then(|name| session.req_header().headers.get(name))
-        .and_then(|v| v.to_str().ok());
+    let header = canary.header.as_deref().and_then(|name| session.req_header().headers.get(name)).and_then(|v| v.to_str().ok());
     canary.pick(header, crate::plan::Canary::roll)
 }
 
 fn cookie_addr(session: &Session, name: &str) -> Option<SocketAddr> {
-    let raw = session
-        .req_header()
-        .headers
-        .get("cookie")?
-        .to_str()
-        .ok()?;
+    let raw = session.req_header().headers.get("cookie")?.to_str().ok()?;
     for part in raw.split(';') {
         let part = part.trim();
         let Some((k, v)) = part.split_once('=') else {
@@ -665,18 +566,11 @@ fn cookie_addr(session: &Session, name: &str) -> Option<SocketAddr> {
 }
 
 fn response_status(session: &Session) -> Option<u16> {
-    session
-        .response_written()
-        .map(|resp| resp.status.as_u16())
+    session.response_written().map(|resp| resp.status.as_u16())
 }
 
 fn is_timeout(err: &Error) -> bool {
-    matches!(
-        err.etype(),
-        pingora::ErrorType::ConnectTimedout
-            | pingora::ErrorType::ReadTimedout
-            | pingora::ErrorType::WriteTimedout
-    )
+    matches!(err.etype(), pingora::ErrorType::ConnectTimedout | pingora::ErrorType::ReadTimedout | pingora::ErrorType::WriteTimedout)
 }
 
 fn is_connect_error(err: &Error) -> bool {
@@ -707,10 +601,7 @@ pub fn reuse_handles(previous: &Plan, next: &mut Plan) {
 
 fn same_addrs(a: &crate::plan::BackendSet, b: &crate::plan::BackendSet) -> bool {
     a.endpoints.len() == b.endpoints.len()
-        && a.endpoints
-            .iter()
-            .zip(b.endpoints.iter())
-            .all(|(l, r)| l.addr == r.addr && l.weight == r.weight)
+        && a.endpoints.iter().zip(b.endpoints.iter()).all(|(l, r)| l.addr == r.addr && l.weight == r.weight)
         && a.policy == b.policy
         && a.protocol == b.protocol
 }
@@ -718,11 +609,8 @@ fn same_addrs(a: &crate::plan::BackendSet, b: &crate::plan::BackendSet) -> bool 
 fn copy_health(old: &crate::plan::BackendSet, new: &crate::plan::BackendSet) {
     for ep in &new.endpoints {
         if let Some(prev) = old.endpoints.iter().find(|p| p.addr == ep.addr) {
-            ep.fails
-                .store(prev.fails.load(Ordering::Relaxed), Ordering::Relaxed);
-            ep.down_until
-                .store(prev.down_until.load(Ordering::Relaxed), Ordering::Relaxed);
+            ep.fails.store(prev.fails.load(Ordering::Relaxed), Ordering::Relaxed);
+            ep.down_until.store(prev.down_until.load(Ordering::Relaxed), Ordering::Relaxed);
         }
     }
 }
-

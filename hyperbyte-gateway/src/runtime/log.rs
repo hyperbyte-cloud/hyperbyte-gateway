@@ -10,10 +10,7 @@ pub struct AccessLog {
 
 impl AccessLog {
     pub fn open(path: &str) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         let (tx, rx) = sync_channel::<String>(1024);
         thread::Builder::new()
             .name("access-log".into())

@@ -1,6 +1,6 @@
 //! Warning Events on Ingresses that use annotations hyperbyte-gateway does not honour.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use k8s_openapi::api::core::v1::ObjectReference;
@@ -59,18 +59,40 @@ pub fn event_for(ing: &Ingress, f: &Finding, reporting_instance: &str) -> Event 
     }
 }
 
-/// Remembers what was reported, so each Ingress revision is reported once per annotation.
+/// Remembers what was reported: each annotation value on each Ingress is reported once.
+/// Status updates change an Ingress's resourceVersion but not its annotations, so they
+/// report nothing new. Entries for deleted Ingresses are dropped by [`EventLog::forget_missing`].
 #[derive(Default)]
 pub struct EventLog {
-    seen: Mutex<HashSet<(String, String, String)>>,
+    /// Ingress uid to the (annotation, value) pairs already reported.
+    seen: Mutex<HashMap<String, HashSet<(String, String)>>>,
 }
 
 impl EventLog {
     pub fn unreported(&self, ing: &Ingress, findings: &[Finding]) -> Vec<Finding> {
         let uid = ing.metadata.uid.clone().unwrap_or_default();
-        let rv = ing.metadata.resource_version.clone().unwrap_or_default();
+        let annotations = ing.metadata.annotations.as_ref();
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        findings.iter().filter(|f| seen.insert((uid.clone(), rv.clone(), f.annotation.clone()))).cloned().collect()
+        let reported = seen.entry(uid).or_default();
+        findings
+            .iter()
+            .filter(|f| {
+                let value = annotations.and_then(|a| a.get(&f.annotation)).cloned().unwrap_or_default();
+                reported.insert((f.annotation.clone(), value))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Forget every Ingress whose uid is not in `live_uids`.
+    pub fn forget_missing<'a>(&self, live_uids: impl IntoIterator<Item = &'a str>) {
+        let live: HashSet<&str> = live_uids.into_iter().collect();
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|uid, _| live.contains(uid.as_str()));
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -131,14 +153,36 @@ mod tests {
     }
 
     #[test]
-    fn each_revision_is_reported_once() {
+    fn a_status_update_is_not_reported_again() {
         let log = EventLog::default();
-        let ing = ingress(Some("nginx"), serde_json::json!({}));
+        let ing = ingress(Some("nginx"), serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "http://a"}));
         let f = vec![finding("nginx.ingress.kubernetes.io/auth-url", Support::Unsupported)];
         assert_eq!(log.unreported(&ing, &f).len(), 1);
         assert!(log.unreported(&ing, &f).is_empty());
         let mut newer = ing.clone();
         newer.metadata.resource_version = Some("8".into());
-        assert_eq!(log.unreported(&newer, &f).len(), 1);
+        assert!(log.unreported(&newer, &f).is_empty());
+    }
+
+    #[test]
+    fn a_changed_value_is_reported_again() {
+        let log = EventLog::default();
+        let f = vec![finding("nginx.ingress.kubernetes.io/auth-url", Support::Unsupported)];
+        let a = ingress(Some("nginx"), serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "http://a"}));
+        let b = ingress(Some("nginx"), serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "http://b"}));
+        assert_eq!(log.unreported(&a, &f).len(), 1);
+        assert_eq!(log.unreported(&b, &f).len(), 1);
+    }
+
+    #[test]
+    fn deleted_ingresses_are_forgotten() {
+        let log = EventLog::default();
+        let ing = ingress(Some("nginx"), serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "http://a"}));
+        let f = vec![finding("nginx.ingress.kubernetes.io/auth-url", Support::Unsupported)];
+        log.unreported(&ing, &f);
+        log.forget_missing(["u-1"]);
+        assert_eq!(log.tracked(), 1);
+        log.forget_missing(std::iter::empty());
+        assert_eq!(log.tracked(), 0);
     }
 }

@@ -15,7 +15,9 @@ pub(crate) enum Action {
     },
     Proxy(ProxyTarget),
     /// The backend speaks HTTPS or gRPC: send `head` to the local Pingora listener.
-    Handoff { head: Vec<u8> },
+    Handoff {
+        head: Vec<u8>,
+    },
 }
 
 pub(crate) struct ProxyTarget {
@@ -57,11 +59,8 @@ pub(crate) fn dispatch(
         return reply(400, "bad request\n");
     };
     let path: &str = &path;
-    let header_refs: Vec<(&str, &str)> = req
-        .headers
-        .iter()
-        .filter_map(|(name, value)| Some((*name, std::str::from_utf8(value).ok()?)))
-        .collect();
+    let header_refs: Vec<(&str, &str)> =
+        req.headers.iter().filter_map(|(name, value)| Some((*name, std::str::from_utf8(value).ok()?))).collect();
     let gateway = local_ip.and_then(|ip| plan.gateway_for(ip));
     let Some(found) = match_on(plan, gateway, req.host, path, &header_refs) else {
         return reply(404, "not found\n");
@@ -152,9 +151,7 @@ pub(crate) fn dispatch(
         let head = build_head(req, &target, rule, &client, Some(&client), plan, secure);
         return Action::Handoff { head };
     }
-    let sticky = rule
-        .and_then(|r| r.affinity.as_ref())
-        .and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
+    let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
     let hash = hash_material(set.policy, req, &client);
     let addr = pinned
         .filter(|addr| !tried.contains(addr) && set.endpoints.iter().any(|ep| ep.addr == *addr))
@@ -164,10 +161,7 @@ pub(crate) fn dispatch(
     };
     if let Some(affinity) = rule.and_then(|r| r.affinity.as_ref()) {
         if sticky.is_none() {
-            response_headers.push((
-                "set-cookie".into(),
-                affinity.set_cookie(&addr.to_string()),
-            ));
+            response_headers.push(("set-cookie".into(), affinity.set_cookie(&addr.to_string())));
         }
     }
     let limit = rule.filter(|r| r.limits.try_acquire(client_ip)).map(|r| Arc::clone(&r.limits));
@@ -248,11 +242,7 @@ fn build_head(
     let mods = rule.map(|r| &r.request_headers).filter(|m| !(m.set.is_empty() && m.add.is_empty() && m.remove.is_empty()));
     match mods {
         None => {
-            let headers: Vec<(&str, &[u8])> = host
-                .iter()
-                .copied()
-                .chain(req.headers.iter().copied().filter(|(n, _)| keep(n)))
-                .collect();
+            let headers: Vec<(&str, &[u8])> = host.iter().copied().chain(req.headers.iter().copied().filter(|(n, _)| keep(n))).collect();
             write_request_head(&mut head, req.method, target, &headers, &extra);
         }
         Some(mods) => {
@@ -263,8 +253,7 @@ fn build_head(
                 .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v).into_owned()))
                 .collect();
             mods.apply(&mut owned);
-            let headers: Vec<(&str, &[u8])> =
-                host.iter().copied().chain(owned.iter().map(|(n, v)| (n.as_str(), v.as_bytes()))).collect();
+            let headers: Vec<(&str, &[u8])> = host.iter().copied().chain(owned.iter().map(|(n, v)| (n.as_str(), v.as_bytes()))).collect();
             write_request_head(&mut head, req.method, target, &headers, &extra);
         }
     }

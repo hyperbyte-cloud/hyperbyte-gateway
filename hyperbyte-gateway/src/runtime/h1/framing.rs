@@ -4,7 +4,6 @@
 //! with ingress-nginx defaults. Heads and chunks are always re-serialized before
 //! they are forwarded, so leniency here never reaches an upstream.
 
-
 use std::mem::MaybeUninit;
 
 /// nginx `large_client_header_buffers 4 8k`: one line must fit in 8 KiB, the block in 32 KiB.
@@ -245,12 +244,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
     let upgrade = connection_upgrade && has_upgrade;
     let keep_alive = if version == 1 { !connection_close } else { connection_keep_alive && !connection_close };
 
-    let headers = req
-        .headers
-        .iter()
-        .filter(|h| !dropped_request_header(h.name, upgrade))
-        .map(|h| (h.name, h.value))
-        .collect();
+    let headers = req.headers.iter().filter(|h| !dropped_request_header(h.name, upgrade)).map(|h| (h.name, h.value)).collect();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     Ok(Some(RequestHead {
         method,
@@ -290,11 +284,7 @@ fn split_absolute(target: &str) -> (Option<&str>, &str) {
 }
 
 /// `head_limit` is `proxy-buffer-size`: the whole response head must fit in it (nginx answers 502).
-pub fn parse_response<'a>(
-    buf: &'a [u8],
-    request_method: &str,
-    head_limit: usize,
-) -> Result<Option<ResponseHead<'a>>, FramingError> {
+pub fn parse_response<'a>(buf: &'a [u8], request_method: &str, head_limit: usize) -> Result<Option<ResponseHead<'a>>, FramingError> {
     let mut slots = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
     let mut resp = httparse::Response::new(&mut slots);
     let head_len = match resp.parse(buf) {
@@ -344,10 +334,7 @@ pub fn parse_response<'a>(
         .headers
         .iter()
         .filter(|h| {
-            !(eq(h.name, "connection")
-                || eq(h.name, "keep-alive")
-                || eq(h.name, "transfer-encoding")
-                || eq(h.name, "content-length"))
+            !(eq(h.name, "connection") || eq(h.name, "keep-alive") || eq(h.name, "transfer-encoding") || eq(h.name, "content-length"))
         })
         .map(|h| (h.name, h.value))
         .collect();
@@ -366,9 +353,13 @@ pub fn parse_response<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
     /// Reading hex digits; `digits` counts how many.
-    Size { digits: u32 },
+    Size {
+        digits: u32,
+    },
     /// After `;`, a space or a tab: skip to the end of the line.
-    Ext { seen: usize },
+    Ext {
+        seen: usize,
+    },
     /// Saw CR after the size line; LF must follow.
     SizeLf,
     Data,
@@ -376,8 +367,12 @@ enum ChunkState {
     DataEnd,
     DataLf,
     /// Trailer section. `line` is the length of the current line so far.
-    Trailer { line: usize },
-    TrailerLf { line: usize },
+    Trailer {
+        line: usize,
+    },
+    TrailerLf {
+        line: usize,
+    },
     Done,
 }
 
@@ -435,7 +430,7 @@ impl ChunkedDecoder {
                             return bad;
                         }
                         self.size = self.size * 16 + u64::from((b as char).to_digit(16).unwrap());
-                        Size { digits: digits + 1 }
+                        Size { digits: digits.saturating_add(1) }
                     }
                     _ if digits == 0 => return bad,
                     b'\r' => SizeLf,
@@ -548,10 +543,7 @@ pub fn normalize_path(raw: &str) -> Result<std::borrow::Cow<'_, str>, FramingErr
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = |b: u8| (b as char).to_digit(16);
-            let (Some(hi), Some(lo)) = (
-                bytes.get(i + 1).copied().and_then(hex),
-                bytes.get(i + 2).copied().and_then(hex),
-            ) else {
+            let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) else {
                 return Err(FramingError::BadRequest);
             };
             decoded.push((hi * 16 + lo) as u8);
@@ -682,7 +674,8 @@ mod tests {
 
     #[test]
     fn upgrade_and_expect_are_detected() {
-        let ws = parse_request(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap().unwrap();
+        let ws =
+            parse_request(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap().unwrap();
         assert!(ws.upgrade);
         assert!(ws.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("upgrade")));
         let plain = parse_request(b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n").unwrap().unwrap();
@@ -742,6 +735,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn leading_zeros_in_a_chunk_size_are_accepted() {
+        // Leading zeros do not count against the size limit; the digit counter must
+        // survive any number of them.
+        let input = b"0000000000000000000000000005\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(decode_all(input, 64).unwrap(), (b"hello".to_vec(), input.len()));
     }
 
     #[test]
@@ -813,12 +814,15 @@ mod tests {
 
     #[test]
     fn response_head_keeps_end_to_end_headers_only() {
-        let r = resp(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 2\r\nSet-Cookie: a=b\r\n\r\n", "GET").unwrap();
+        let r = resp(
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 2\r\nSet-Cookie: a=b\r\n\r\n",
+            "GET",
+        )
+        .unwrap();
         let names: Vec<&str> = r.headers.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["Set-Cookie"]);
         assert_eq!(r.reason, "OK");
     }
-
 
     #[test]
     fn normalize_path_like_nginx() {

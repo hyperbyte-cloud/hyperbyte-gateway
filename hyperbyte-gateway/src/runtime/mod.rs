@@ -1,8 +1,8 @@
 #[doc(hidden)]
 pub mod h1;
+pub mod h2_handoff;
 pub(crate) mod log;
 pub(crate) mod proxy;
-pub mod h2_handoff;
 pub(crate) mod tls;
 pub(crate) mod upstream;
 

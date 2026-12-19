@@ -45,7 +45,11 @@ fn server() -> Server {
     let store = Store::default();
     let port = support::free_port();
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port))).unwrap();
-    let opts = ServeOptions { wait_for_entry: Duration::from_millis(300), heartbeat: Duration::from_millis(200), max_stream: Duration::from_secs(60) };
+    let opts = ServeOptions {
+        wait_for_entry: Duration::from_millis(300),
+        heartbeat: Duration::from_millis(200),
+        max_stream: Duration::from_secs(60),
+    };
     rt.spawn(push::serve(listener, identity, store.clone(), Arc::new(Fixed), opts));
     Server { port, ca: ca.cert_pem().unwrap(), store, _rt: rt }
 }

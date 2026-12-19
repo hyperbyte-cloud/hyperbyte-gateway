@@ -59,11 +59,7 @@ fn run_audit(yaml: &str) -> (i32, String) {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("ingress.yaml");
     std::fs::write(&file, yaml).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hyperbyte-gateway"))
-        .args(["audit", "-f"])
-        .arg(&file)
-        .output()
-        .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hyperbyte-gateway")).args(["audit", "-f"]).arg(&file).output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 

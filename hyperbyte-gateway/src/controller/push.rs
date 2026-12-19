@@ -155,13 +155,20 @@ pub async fn serve(listener: TcpListener, identity: (Vec<u8>, Vec<u8>), store: S
 
 async fn respond(tls: &mut SslStream<TcpStream>, status: &str) -> anyhow::Result<()> {
     let body = format!("{status}\n");
-    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    let head =
+        format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     tls.write_all(head.as_bytes()).await?;
     tls.shutdown().await.ok();
     Ok(())
 }
 
-async fn connection(sock: TcpStream, acceptor: &SslAcceptor, store: &Store, auth: &dyn Authenticator, opts: ServeOptions) -> anyhow::Result<()> {
+async fn connection(
+    sock: TcpStream,
+    acceptor: &SslAcceptor,
+    store: &Store,
+    auth: &dyn Authenticator,
+    opts: ServeOptions,
+) -> anyhow::Result<()> {
     let ssl = openssl::ssl::Ssl::new(acceptor.context())?;
     let mut tls = SslStream::new(ssl, sock)?;
     tokio::time::timeout(Duration::from_secs(10), Pin::new(&mut tls).accept()).await??;
@@ -273,7 +280,7 @@ pub async fn stream_once(sub: &Subscription, mut on_snapshot: impl FnMut(Snapsho
         .await?
         .map_err(|e| anyhow::anyhow!("TLS to {}: {e} (certificate not signed by the controller CA?)", sub.address))?;
     // Read the token only after the server proved it holds a certificate from our CA.
-    let token = std::fs::read_to_string(&sub.token_path).map_err(|e| anyhow::anyhow!("{}: {e}", sub.token_path.display()))?;
+    let token = tokio::fs::read_to_string(&sub.token_path).await.map_err(|e| anyhow::anyhow!("{}: {e}", sub.token_path.display()))?;
     let request = format!("GET /v1/stream HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\n\r\n", sub.server_name, token.trim());
     tls.write_all(request.as_bytes()).await?;
 
@@ -341,12 +348,73 @@ type Reviewed = (Option<(String, String)>, Instant);
 /// Validates tokens with the TokenReview API, caching answers briefly.
 pub struct TokenReviewer {
     client: kube::Client,
-    cache: Mutex<HashMap<u64, Reviewed>>,
+    cache: Mutex<ReviewCache>,
+    /// Caps TokenReview calls in flight, so a flood of made-up tokens cannot turn
+    /// into a flood of API requests.
+    reviews: tokio::sync::Semaphore,
 }
+
+/// Most TokenReview requests in flight at once.
+const REVIEWS_IN_FLIGHT: usize = 8;
+/// Most cached answers.
+const REVIEW_CACHE_CAPACITY: usize = 10_000;
 
 impl TokenReviewer {
     pub fn new(client: kube::Client) -> TokenReviewer {
-        TokenReviewer { client, cache: Mutex::new(HashMap::new()) }
+        TokenReviewer {
+            client,
+            cache: Mutex::new(ReviewCache::new(REVIEW_CACHE_CAPACITY)),
+            reviews: tokio::sync::Semaphore::new(REVIEWS_IN_FLIGHT),
+        }
+    }
+}
+
+/// TokenReview answers keyed by the SHA-256 of the token: no other token can match an
+/// entry, and every key is 32 bytes however long the token. Valid identities live 60 s
+/// and refusals 5 s. When full, expired entries go first, then refusals; a refusal never
+/// pushes out a valid identity.
+struct ReviewCache {
+    entries: HashMap<[u8; 32], Reviewed>,
+    capacity: usize,
+}
+
+impl ReviewCache {
+    fn new(capacity: usize) -> Self {
+        ReviewCache { entries: HashMap::new(), capacity }
+    }
+
+    fn key(token: &str) -> [u8; 32] {
+        openssl::sha::sha256(token.as_bytes())
+    }
+
+    fn ttl(answer: &Option<(String, String)>) -> Duration {
+        Duration::from_secs(if answer.is_some() { 60 } else { 5 })
+    }
+
+    /// The cached answer for `token`; `None` when there is none or it has expired.
+    fn get(&self, token: &str, now: Instant) -> Option<Option<(String, String)>> {
+        let (answer, at) = self.entries.get(&Self::key(token))?;
+        (now.duration_since(*at) < Self::ttl(answer)).then(|| answer.clone())
+    }
+
+    fn put(&mut self, token: &str, answer: Option<(String, String)>, now: Instant) {
+        let key = Self::key(token);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, (a, at)| now.duration_since(*at) < Self::ttl(a));
+        }
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            if answer.is_none() {
+                return;
+            }
+            let oldest_refusal = self.entries.iter().filter(|(_, (a, _))| a.is_none()).min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k);
+            match oldest_refusal {
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
+                }
+                None => return,
+            }
+        }
+        self.entries.insert(key, (answer, now));
     }
 }
 
@@ -361,13 +429,13 @@ pub fn parse_service_account(username: &str) -> Option<(String, String)> {
 impl Authenticator for TokenReviewer {
     async fn service_account(&self, token: &str) -> Option<(String, String)> {
         use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
-        let key = fnv(token.as_bytes());
-        if let Some((answer, at)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
-            let ttl = if answer.is_some() { 60 } else { 5 };
-            if at.elapsed() < Duration::from_secs(ttl) {
-                return answer;
-            }
+        let cached = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(token, Instant::now());
+        if let Some(answer) = cached {
+            return answer;
         }
+        let Ok(_permit) = self.reviews.acquire().await else {
+            return None;
+        };
         let review = TokenReview {
             spec: TokenReviewSpec { token: token.to_string(), audiences: Some(vec![AUDIENCE.to_string()]) },
             ..Default::default()
@@ -387,18 +455,67 @@ impl Authenticator for TokenReviewer {
                 return None;
             }
         };
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() > 10_000 {
-            cache.clear();
-        }
-        cache.insert(key, (answer.clone(), Instant::now()));
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(token, answer.clone(), Instant::now());
         answer
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_service_account;
+    use super::{parse_service_account, ReviewCache};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cache_keys_are_fixed_size_whatever_the_token_length() {
+        // Request heads allow 8 KiB, so a token can be that long; 10,000 cached
+        // refusals keyed by the token itself could hold ~80 MB.
+        assert_eq!(ReviewCache::key(&"x".repeat(8 * 1024)).len(), 32);
+        assert_ne!(ReviewCache::key("token-a"), ReviewCache::key("token-b"));
+    }
+
+    #[test]
+    fn the_cache_matches_only_the_exact_token() {
+        let t0 = Instant::now();
+        let mut c = ReviewCache::new(10);
+        c.put("token-a", Some(("gw".into(), "web".into())), t0);
+        assert_eq!(c.get("token-a", t0), Some(Some(("gw".into(), "web".into()))));
+        assert_eq!(c.get("token-b", t0), None);
+    }
+
+    #[test]
+    fn answers_expire_after_their_ttl() {
+        let t0 = Instant::now();
+        let mut c = ReviewCache::new(10);
+        c.put("good", Some(("gw".into(), "web".into())), t0);
+        c.put("bad", None, t0);
+        assert_eq!(c.get("bad", t0 + Duration::from_secs(4)), Some(None));
+        assert_eq!(c.get("bad", t0 + Duration::from_secs(6)), None);
+        assert!(c.get("good", t0 + Duration::from_secs(59)).is_some());
+        assert_eq!(c.get("good", t0 + Duration::from_secs(61)), None);
+    }
+
+    #[test]
+    fn a_full_cache_keeps_valid_identities() {
+        let t0 = Instant::now();
+        let mut c = ReviewCache::new(2);
+        c.put("good-1", Some(("gw".into(), "a".into())), t0);
+        c.put("good-2", Some(("gw".into(), "b".into())), t0);
+        for i in 0..100 {
+            c.put(&format!("forged-{i}"), None, t0);
+        }
+        assert!(c.get("good-1", t0).is_some() && c.get("good-2", t0).is_some());
+    }
+
+    #[test]
+    fn expired_entries_make_room_first() {
+        let t0 = Instant::now();
+        let mut c = ReviewCache::new(2);
+        c.put("bad-1", None, t0);
+        c.put("bad-2", None, t0);
+        let later = t0 + Duration::from_secs(10);
+        c.put("good", Some(("gw".into(), "web".into())), later);
+        assert!(c.get("good", later).is_some());
+    }
 
     #[test]
     fn only_service_account_usernames_are_identities() {

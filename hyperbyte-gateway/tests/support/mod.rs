@@ -21,10 +21,22 @@ pub fn free_port() -> u16 {
     let offset = (std::process::id() as usize % 53) * 240;
     loop {
         let port = (20_000 + (offset + NEXT.fetch_add(1, Ordering::SeqCst)) % 12_700) as u16;
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        if port_probe(port).is_some() {
             return port;
         }
     }
+}
+
+/// Claims `port` briefly to check it is free: bound with SO_REUSEADDR and never
+/// listening. A process spawned by another test thread at that instant inherits a copy
+/// until it execs; a listening copy would take the server's connections and block its
+/// bind, while a bound-only copy does neither (see tests/port_probe.rs).
+pub fn port_probe(port: u16) -> Option<socket2::Socket> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).ok()?;
+    socket.set_reuse_address(true).ok()?;
+    socket.bind(&SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into()).ok()?;
+    Some(socket)
 }
 
 /// An origin that records every byte it receives and answers the i-th request
@@ -38,9 +50,7 @@ pub struct RecordingOrigin {
 impl RecordingOrigin {
     pub fn start(script: Vec<Vec<u8>>) -> Self {
         assert!(!script.is_empty(), "script needs at least one response");
-        Self::with_handler(move |i, _req, sock| {
-            sock.write_all(&script[i.min(script.len() - 1)]).is_ok()
-        })
+        Self::with_handler(move |i, _req, sock| sock.write_all(&script[i.min(script.len() - 1)]).is_ok())
     }
 
     /// `handler(i, request, socket)` answers the i-th complete request (across all
@@ -250,10 +260,8 @@ pub fn read_response(sock: &mut TcpStream, pending: &mut Vec<u8>) -> (String, Ve
                     return (head, dechunk(&raw));
                 }
             } else {
-                let len = lower
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
-                    .unwrap_or(0);
+                let len =
+                    lower.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
                 let len = if head.starts_with("HTTP/1.1 1") || head.contains(" 204 ") || head.contains(" 304 ") { 0 } else { len };
                 if pending.len() >= rest_start + len {
                     let body = pending[rest_start..rest_start + len].to_vec();
@@ -407,9 +415,9 @@ impl TlsOrigin {
 
 /// A one-route plan whose backend speaks HTTPS.
 pub fn https_plan(host: &str, origin: SocketAddr) -> Plan {
-    use hyperbyte_gateway::plan::{BackendHandle, BackendSet, LbPolicy, Limits, Protocol};
+    use hyperbyte_gateway::plan::{BackendHandle, BackendSet, LbPolicy, Protocol};
     let mut plan = hyperbyte_gateway::static_plan(host, "/", vec![origin], 443);
-    let set = BackendSet::new("static/upstream".to_string(), vec![origin], LbPolicy::RoundRobin, Protocol::Https, Limits::default());
+    let set = BackendSet::new("static/upstream".to_string(), vec![origin], LbPolicy::RoundRobin, Protocol::Https);
     plan.backends.insert("static/upstream".into(), BackendHandle::new(set));
     plan
 }

@@ -88,4 +88,3 @@ pub fn render_json(results: &[(String, Vec<Finding>)]) -> String {
         results.iter().map(|(ingress, findings)| IngressReport { ingress: ingress.clone(), findings: findings.clone() }).collect();
     serde_json::to_string_pretty(&reports).unwrap_or_else(|_| "[]".into())
 }
-

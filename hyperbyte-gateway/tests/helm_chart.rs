@@ -50,8 +50,10 @@ fn install_yaml_is_the_charts_default_render() {
     let out = Command::new("bash").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/render-install.sh")).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let committed = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/install.yaml")).unwrap();
+    // Helm 3 and 4 differ only in the blank lines between documents.
+    let content = |text: &str| text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
     assert!(
-        String::from_utf8(out.stdout).unwrap() == committed,
+        content(&String::from_utf8(out.stdout).unwrap()) == content(&committed),
         "deploy/install.yaml is out of date: run deploy/render-install.sh > deploy/install.yaml"
     );
 }
@@ -179,7 +181,16 @@ fn every_controller_flag_value_reaches_the_args() {
     }
     // Defaults leave optional flags out entirely.
     let a = args(&render(NAME, NAME, &[]), NAME);
-    for absent in ["--threads", "--status-address", "--default-ssl-certificate", "--gateway-mode", "--http-engine", "--https-engine", "--configmap", "--watch-ingress-without-class"] {
+    for absent in [
+        "--threads",
+        "--status-address",
+        "--default-ssl-certificate",
+        "--gateway-mode",
+        "--http-engine",
+        "--https-engine",
+        "--configmap",
+        "--watch-ingress-without-class",
+    ] {
         assert!(!a.iter().any(|x| x.starts_with(absent)), "{absent} is not set by default: {a:?}");
     }
     let off = args(&render(NAME, NAME, &["publishService.enabled=false"]), NAME);
@@ -231,12 +242,15 @@ fn pod_level_values_reach_the_pod() {
     let c = container(&docs, NAME);
     assert_eq!(c["lifecycle"]["preStop"]["exec"]["command"], serde_json::json!(["sleep", "12"]));
     assert_eq!(c["resources"]["limits"]["memory"], "512Mi");
-    let env: Vec<(String, String)> = c["env"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().into(), e["value"].as_str().unwrap().into())).collect();
+    let env: Vec<(String, String)> =
+        c["env"].as_array().unwrap().iter().map(|e| (e["name"].as_str().unwrap().into(), e["value"].as_str().unwrap().into())).collect();
     assert!(env.contains(&("RUST_LOG".into(), "debug".into())), "{env:?}");
     assert!(env.contains(&("EXTRA".into(), "1".into())), "{env:?}");
     // And by default none of these are present.
     let plain = pod_spec(&render(NAME, NAME, &[]), NAME);
-    for key in ["nodeSelector", "tolerations", "affinity", "topologySpreadConstraints", "priorityClassName", "imagePullSecrets", "securityContext"] {
+    for key in
+        ["nodeSelector", "tolerations", "affinity", "topologySpreadConstraints", "priorityClassName", "imagePullSecrets", "securityContext"]
+    {
         assert!(plain[key].is_null(), "{key} is unset by default");
     }
     assert!(container(&render(NAME, NAME, &[]), NAME)["env"].is_null());
@@ -280,7 +294,11 @@ fn container_ports_stay_consistent_across_args_ports_and_services() {
     if !helm() {
         return;
     }
-    let docs = render(NAME, NAME, &["containerPorts.http=8080", "containerPorts.https=8443", "containerPorts.health=9254", "containerPorts.config=19000"]);
+    let docs = render(
+        NAME,
+        NAME,
+        &["containerPorts.http=8080", "containerPorts.https=8443", "containerPorts.health=9254", "containerPorts.config=19000"],
+    );
     let a = args(&docs, NAME);
     for want in ["--http-port=8080", "--https-port=8443", "--healthz-port=9254", "--config-port=19000"] {
         assert!(a.iter().any(|x| x == want), "missing {want}: {a:?}");
@@ -312,7 +330,10 @@ fn objects_can_be_turned_off() {
     assert_eq!(pod_spec(&own_sa, NAME)["serviceAccountName"], "ingress-sa");
     assert_eq!(find(&own_sa, "ClusterRoleBinding", NAME).unwrap()["subjects"][0]["name"], "ingress-sa");
     let sa = render(NAME, NAME, &["serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn=arn:aws:iam::1:role/x"]);
-    assert_eq!(find(&sa, "ServiceAccount", NAME).unwrap()["metadata"]["annotations"]["eks.amazonaws.com/role-arn"], "arn:aws:iam::1:role/x");
+    assert_eq!(
+        find(&sa, "ServiceAccount", NAME).unwrap()["metadata"]["annotations"]["eks.amazonaws.com/role-arn"],
+        "arn:aws:iam::1:role/x"
+    );
     // A ServiceMonitor needs the metrics Service it selects.
     let only_monitor = render(NAME, NAME, &["metrics.serviceMonitor.enabled=true"]);
     assert!(!kinds(&only_monitor).contains(&"ServiceMonitor".to_string()));
@@ -331,7 +352,13 @@ fn values_never_change_the_selector() {
     }
     let selector = |set: &[&str]| find(&render(NAME, NAME, set), "Deployment", NAME).unwrap()["spec"]["selector"].clone();
     let base = selector(&[]);
-    for set in [&["podLabels.tier=ingress"][..], &["image.tag=9.9.9"], &["replicaCount=3"], &["service.labels.a=b"], &["config.ssl-redirect=false"]] {
+    for set in [
+        &["podLabels.tier=ingress"][..],
+        &["image.tag=9.9.9"],
+        &["replicaCount=3"],
+        &["service.labels.a=b"],
+        &["config.ssl-redirect=false"],
+    ] {
         assert_eq!(selector(set), base, "{set:?} changed the selector");
     }
 }
@@ -349,7 +376,10 @@ fn names_fit_kubernetes_limits_with_long_release_names() {
     }
     let full = docs.iter().find(|d| d["kind"] == "Deployment").unwrap()["metadata"]["name"].as_str().unwrap().to_string();
     let a = args(&docs, &full);
-    let config_svc = docs.iter().find(|d| d["kind"] == "Service" && d["metadata"]["name"].as_str().unwrap().ends_with("config")).expect("config Service");
+    let config_svc = docs
+        .iter()
+        .find(|d| d["kind"] == "Service" && d["metadata"]["name"].as_str().unwrap().ends_with("config"))
+        .expect("config Service");
     let want = format!("--config-service={NAME}/{}", config_svc["metadata"]["name"].as_str().unwrap());
     assert!(a.contains(&want), "the flag names the Service that exists: {want} in {a:?}");
     assert_ne!(config_svc["metadata"]["name"], full, "config Service and main Service stay distinct");

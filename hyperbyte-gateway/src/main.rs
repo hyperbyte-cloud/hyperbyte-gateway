@@ -7,10 +7,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use clap::Parser;
+use pingora::listeners::tls::TlsSettings;
 use pingora::server::configuration::Opt;
 use pingora::server::Server;
 use pingora::services::background::background_service;
-use pingora::listeners::tls::TlsSettings;
 
 use hyperbyte_gateway::controller::{Controller, Flags, GatewayMode};
 use hyperbyte_gateway::health::Health;
@@ -220,8 +220,7 @@ fn disable_transparent_huge_pages() {
 
 fn main() {
     disable_transparent_huge_pages();
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).try_init();
     let args = Args::parse();
     if let Some(Command::Audit(audit)) = &args.command {
         match run_audit(audit) {
@@ -241,10 +240,7 @@ fn main() {
 fn run(args: Args) -> anyhow::Result<()> {
     let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     let conf = write_server_conf(threads)?;
-    let opt = Opt {
-        conf: Some(conf.clone()),
-        ..Opt::default()
-    };
+    let opt = Opt { conf: Some(conf.clone()), ..Opt::default() };
     let mut server = Server::new(Some(opt)).map_err(|e| anyhow::anyhow!("{e}"))?;
     server.bootstrap();
 
@@ -254,8 +250,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         if let (Some(cert), Some(key)) = (&args.tls_cert, &args.tls_key) {
             let cert_pem = std::fs::read(cert)?;
             let key_pem = std::fs::read(key)?;
-            let certified = hyperbyte_gateway::plan::CertifiedKey::from_pem(&cert_pem, &key_pem)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let certified = hyperbyte_gateway::plan::CertifiedKey::from_pem(&cert_pem, &key_pem).map_err(|e| anyhow::anyhow!(e))?;
             let host = args.host.split(':').next().unwrap_or(&args.host).to_ascii_lowercase();
             if let Some(route) = plan.hosts.first_mut() {
                 route.tls = true;
@@ -271,15 +266,8 @@ fn run(args: Args) -> anyhow::Result<()> {
     } else {
         share(hyperbyte_gateway::plan::Plan::empty())
     };
-    let access = args
-        .access_log
-        .as_deref()
-        .map(AccessLog::open)
-        .transpose()?;
-    let proxy = IngressProxy {
-        plan: Arc::clone(&plan),
-        access: access.clone(),
-    };
+    let access = args.access_log.as_deref().map(AccessLog::open).transpose()?;
+    let proxy = IngressProxy { plan: Arc::clone(&plan), access: access.clone() };
     // Cleartext HTTP/1 bypasses Pingora's phase machine. TLS and HTTP/2 stay on it.
     let mut service = pingora::proxy::http_proxy_service(&server.configuration, proxy);
     match args.http_engine {
@@ -320,10 +308,8 @@ fn run(args: Args) -> anyhow::Result<()> {
             serve_http_with(Arc::clone(&plan), args.https_port, threads, opts);
         }
         HttpsEngine::Pingora => {
-            let mut tls = TlsSettings::with_callbacks(Box::new(DynamicCerts {
-                plan: Arc::clone(&plan),
-            }))
-            .map_err(|e| anyhow::anyhow!("tls: {e}"))?;
+            let mut tls =
+                TlsSettings::with_callbacks(Box::new(DynamicCerts { plan: Arc::clone(&plan) })).map_err(|e| anyhow::anyhow!("tls: {e}"))?;
             tls.enable_h2();
             service.add_tls_with_settings(&format!("0.0.0.0:{}", args.https_port), None, tls);
         }
@@ -331,13 +317,7 @@ fn run(args: Args) -> anyhow::Result<()> {
 
     // A data plane is ready only once the controller has sent its config.
     let ready = Arc::new(AtomicBool::new(args.static_mode || args.gateway.is_none()));
-    let health = background_service(
-        "health",
-        Health {
-            port: args.healthz_port,
-            ready: Arc::clone(&ready),
-        },
-    );
+    let health = background_service("health", Health { port: args.healthz_port, ready: Arc::clone(&ready) });
     server.add_service(service);
     server.add_service(health);
     if !args.static_mode {

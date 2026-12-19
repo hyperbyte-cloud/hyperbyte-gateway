@@ -12,8 +12,7 @@ use mio::{Interest, Registry, Token};
 
 use super::dispatch::{dispatch, Action, ProxyTarget, Timeouts};
 use super::framing::{
-    encode_chunk, parse_request, parse_response, BodyKind, Chunk, ChunkedDecoder, ResponseHead, CHUNK_END, MAX_HEADER_BLOCK,
-    MAX_LINE,
+    encode_chunk, parse_request, parse_response, BodyKind, Chunk, ChunkedDecoder, ResponseHead, CHUNK_END, MAX_HEADER_BLOCK, MAX_LINE,
 };
 use super::ServeOptions;
 use crate::plan::{LimitState, NextUpstream, Plan};
@@ -159,7 +158,9 @@ enum State {
     /// Waiting for the next request head.
     Head,
     /// Writing a locally generated response; `close` decides what follows.
-    Local { close: bool },
+    Local {
+        close: bool,
+    },
     Proxy(Box<Exchange>),
     Tunnel(Box<Exchange>),
     /// Placeholder while an exchange is taken out of `state`.
@@ -673,14 +674,7 @@ impl Conn {
         Ok(true)
     }
 
-    fn step_exchange(
-        &mut self,
-        mut ex: Box<Exchange>,
-        registry: &Registry,
-        now: Instant,
-        plan: &Plan,
-        scratch: &mut [u8],
-    ) -> Alive {
+    fn step_exchange(&mut self, mut ex: Box<Exchange>, registry: &Registry, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
         let mut progress = match self.move_request_body(&mut ex) {
             Ok(p) => p,
             Err(status) => {
@@ -1050,14 +1044,7 @@ impl Conn {
     /// The upstream could not be reached, broke, or timed out before the response started.
     /// Replays on a fresh connection when a cached one was stale, then tries the next
     /// endpoint as `proxy-next-upstream` allows, then answers 502 or 504.
-    fn upstream_failed(
-        &mut self,
-        mut ex: Box<Exchange>,
-        registry: &Registry,
-        now: Instant,
-        plan: &Plan,
-        why: Failure,
-    ) -> Alive {
+    fn upstream_failed(&mut self, mut ex: Box<Exchange>, registry: &Registry, now: Instant, plan: &Plan, why: Failure) -> Alive {
         if ex.started {
             return Err(());
         }

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use once_cell::sync::OnceCell;
-use pingora::lb::Backend;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::x509::X509;
 use regex::Regex;
@@ -19,11 +18,7 @@ use regex::Regex;
 /// Process-wide clock origin so health windows stay comparable across threads.
 pub fn mono_ms() -> u64 {
     static START: OnceCell<Instant> = OnceCell::new();
-    START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    START.get_or_init(Instant::now).elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 #[derive(Clone)]
@@ -116,18 +111,9 @@ pub struct RequestRedirect {
     pub status: u16,
 }
 
-pub fn redirect_location(
-    redir: &RequestRedirect,
-    host: &str,
-    path: &str,
-    query: &str,
-    matched_prefix: &str,
-) -> (u16, String) {
+pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query: &str, matched_prefix: &str) -> (u16, String) {
     let scheme = redir.scheme.as_deref().unwrap_or("http");
-    let name = redir
-        .hostname
-        .as_deref()
-        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    let name = redir.hostname.as_deref().unwrap_or_else(|| host.split(':').next().unwrap_or(host));
     let new_path = match &redir.path {
         Some(RedirectPath::Full(full)) => ensure_slash(full),
         Some(RedirectPath::Prefix(repl)) => replace_prefix(path, matched_prefix, repl),
@@ -135,16 +121,9 @@ pub fn redirect_location(
     };
     let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
     let port = redir.port.unwrap_or(default_port);
-    let authority = if port == default_port {
-        name.to_string()
-    } else {
-        format!("{name}:{port}")
-    };
-    let loc = if query.is_empty() {
-        format!("{scheme}://{authority}{new_path}")
-    } else {
-        format!("{scheme}://{authority}{new_path}?{query}")
-    };
+    let authority = if port == default_port { name.to_string() } else { format!("{name}:{port}") };
+    let loc =
+        if query.is_empty() { format!("{scheme}://{authority}{new_path}") } else { format!("{scheme}://{authority}{new_path}?{query}") };
     (redir.status, loc)
 }
 
@@ -159,16 +138,8 @@ fn ensure_slash(path: &str) -> String {
 }
 
 fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
-    let prefix = if prefix.is_empty() || prefix == "/" {
-        ""
-    } else {
-        prefix.trim_end_matches('/')
-    };
-    let rest = if prefix.is_empty() {
-        path
-    } else {
-        path.strip_prefix(prefix).unwrap_or(path)
-    };
+    let prefix = if prefix.is_empty() || prefix == "/" { "" } else { prefix.trim_end_matches('/') };
+    let rest = if prefix.is_empty() { path } else { path.strip_prefix(prefix).unwrap_or(path) };
     let repl = ensure_slash(repl);
     if rest.is_empty() || rest == "/" {
         if repl != "/" && repl.ends_with('/') {
@@ -183,11 +154,7 @@ fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
             format!("/{rest}")
         }
     } else {
-        let rest = if rest.starts_with('/') {
-            rest.to_string()
-        } else {
-            format!("/{rest}")
-        };
+        let rest = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
         format!("{}{rest}", repl.trim_end_matches('/'))
     }
 }
@@ -239,23 +206,13 @@ impl NextUpstream {
 
 impl Default for NextUpstream {
     fn default() -> Self {
-        Self {
-            error: true,
-            timeout: true,
-            non_idempotent: false,
-            tries: DEFAULT_NEXT_UPSTREAM_TRIES,
-        }
+        Self { error: true, timeout: true, non_idempotent: false, tries: DEFAULT_NEXT_UPSTREAM_TRIES }
     }
 }
 
 impl NextUpstream {
     pub fn parse(value: &str) -> Self {
-        let mut out = Self {
-            error: false,
-            timeout: false,
-            non_idempotent: false,
-            tries: DEFAULT_NEXT_UPSTREAM_TRIES,
-        };
+        let mut out = Self { error: false, timeout: false, non_idempotent: false, tries: DEFAULT_NEXT_UPSTREAM_TRIES };
         for part in value.split(|c: char| c.is_whitespace() || c == ',') {
             match part.trim() {
                 "error" => out.error = true,
@@ -337,7 +294,8 @@ impl Default for Cors {
         Self {
             allow_origin: "*".into(),
             allow_methods: "GET, PUT, POST, DELETE, PATCH, OPTIONS".into(),
-            allow_headers: "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization".into(),
+            allow_headers: "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"
+                .into(),
             expose_headers: String::new(),
             max_age: "1728000".into(),
             allow_credentials: false,
@@ -350,7 +308,10 @@ pub enum Password {
     Plain(String),
     Bcrypt(String),
     /// `$apr1$` MD5-crypt, the default of Apache `htpasswd`.
-    Apr1 { salt: String, digest: String },
+    Apr1 {
+        salt: String,
+        digest: String,
+    },
     /// `{SHA}` base64 SHA-1.
     Sha1(String),
 }
@@ -453,10 +414,7 @@ impl BasicAuth {
             };
             users.push((user.to_string(), password));
         }
-        Self {
-            realm: "ingress".into(),
-            users,
-        }
+        Self { realm: "ingress".into(), users }
     }
 
     pub fn check(&self, header: Option<&str>) -> bool {
@@ -466,10 +424,7 @@ impl BasicAuth {
         let Some(encoded) = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic ")) else {
             return false;
         };
-        let Ok(decoded) = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            encoded.trim(),
-        ) else {
+        let Ok(decoded) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()) else {
             return false;
         };
         let Ok(text) = std::str::from_utf8(&decoded) else {
@@ -653,17 +608,10 @@ pub struct BackendSet {
     pub fail_timeout: Duration,
     pub cursor: AtomicUsize,
     pub protocol: Protocol,
-    pub limits: LimitState,
 }
 
 impl BackendSet {
-    pub fn new(
-        id: impl Into<String>,
-        addrs: Vec<SocketAddr>,
-        policy: LbPolicy,
-        protocol: Protocol,
-        limits: Limits,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, addrs: Vec<SocketAddr>, policy: LbPolicy, protocol: Protocol) -> Self {
         let endpoints: Vec<Endpoint> = addrs
             .into_iter()
             .map(|addr| Endpoint {
@@ -684,19 +632,12 @@ impl BackendSet {
             fail_timeout: Duration::from_secs(10),
             cursor: AtomicUsize::new(0),
             protocol,
-            limits: LimitState::from_limits(limits),
         }
     }
 
     /// Weighted groups. Each `(weight, addrs)` is one backend. Weight 0 sends no traffic.
     /// Slots are split across that backend's addresses so the group keeps its weight.
-    pub fn from_groups(
-        id: impl Into<String>,
-        groups: Vec<(u32, Vec<SocketAddr>)>,
-        policy: LbPolicy,
-        protocol: Protocol,
-        limits: Limits,
-    ) -> Self {
+    pub fn from_groups(id: impl Into<String>, groups: Vec<(u32, Vec<SocketAddr>)>, policy: LbPolicy, protocol: Protocol) -> Self {
         let scaled = scale_weights(&groups);
         let mut endpoints = Vec::new();
         let mut ring = Vec::new();
@@ -734,7 +675,6 @@ impl BackendSet {
             fail_timeout: Duration::from_secs(10),
             cursor: AtomicUsize::new(0),
             protocol,
-            limits: LimitState::from_limits(limits),
         }
     }
 
@@ -782,13 +722,10 @@ impl BackendSet {
                 }
             }
         }
-        let healthy: Vec<usize> = (0..self.endpoints.len())
-            .filter(|i| self.healthy(*i) && !tried.contains(&self.endpoints[*i].addr))
-            .collect();
+        let healthy: Vec<usize> =
+            (0..self.endpoints.len()).filter(|i| self.healthy(*i) && !tried.contains(&self.endpoints[*i].addr)).collect();
         let pool = if healthy.is_empty() {
-            (0..self.endpoints.len())
-                .filter(|i| !tried.contains(&self.endpoints[*i].addr))
-                .collect::<Vec<_>>()
+            (0..self.endpoints.len()).filter(|i| !tried.contains(&self.endpoints[*i].addr)).collect::<Vec<_>>()
         } else {
             healthy
         };
@@ -796,9 +733,7 @@ impl BackendSet {
             return None;
         }
         let index = match self.policy {
-            LbPolicy::LeastConn => pool
-                .into_iter()
-                .min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?,
+            LbPolicy::LeastConn => pool.into_iter().min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?,
             LbPolicy::Hash(_) => {
                 let key = hash_key.unwrap_or(b"");
                 let h = fnv1a(key);
@@ -815,16 +750,7 @@ fn scale_weights(groups: &[(u32, Vec<SocketAddr>)]) -> Vec<u32> {
     if max <= 10_000 {
         return groups.iter().map(|(weight, _)| *weight).collect();
     }
-    groups
-        .iter()
-        .map(|(weight, _)| {
-            if *weight == 0 {
-                0
-            } else {
-                ((*weight as u64 * 1000) / max as u64).max(1) as u32
-            }
-        })
-        .collect()
+    groups.iter().map(|(weight, _)| if *weight == 0 { 0 } else { ((*weight as u64 * 1000) / max as u64).max(1) as u32 }).collect()
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -843,9 +769,7 @@ pub struct BackendHandle {
 
 impl BackendHandle {
     pub fn new(set: BackendSet) -> Arc<Self> {
-        Arc::new(Self {
-            set: ArcSwap::from_pointee(set),
-        })
+        Arc::new(Self { set: ArcSwap::from_pointee(set) })
     }
 }
 
@@ -1037,36 +961,19 @@ pub fn match_http(plan: &Plan, host: &str, path: &str, headers: &[(&str, &str)])
     match_on(plan, None, host, path, headers)
 }
 
-pub fn match_on(
-    plan: &Plan,
-    gateway: Option<&str>,
-    host: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-) -> Option<RouteMatch> {
+pub fn match_on(plan: &Plan, gateway: Option<&str>, host: &str, path: &str, headers: &[(&str, &str)]) -> Option<RouteMatch> {
     let host_idx = plan.find_host_on(gateway, host)?;
     let route = &plan.hosts[host_idx];
     if let Some((path_idx, captures)) = best_path(&route.paths, path, headers) {
         let backend_id = route.paths[path_idx].backend.clone();
-        return Some(RouteMatch {
-            host_idx,
-            path_idx: Some(path_idx),
-            backend_id,
-            captures,
-        });
+        return Some(RouteMatch { host_idx, path_idx: Some(path_idx), backend_id, captures });
     }
-    route.default_backend.clone().map(|backend_id| RouteMatch {
-        host_idx,
-        path_idx: None,
-        backend_id,
-        captures: Vec::new(),
-    })
+    route.default_backend.clone().map(|backend_id| RouteMatch { host_idx, path_idx: None, backend_id, captures: Vec::new() })
 }
 
 fn headers_match(want: &[(String, String)], have: &[(&str, &str)]) -> bool {
     want.iter().all(|(name, value)| {
-        have.iter()
-            .any(|(have_name, have_value)| have_name.eq_ignore_ascii_case(name) && *have_value == value.as_str())
+        have.iter().any(|(have_name, have_value)| have_name.eq_ignore_ascii_case(name) && *have_value == value.as_str())
     })
 }
 
@@ -1082,21 +989,12 @@ fn best_path(paths: &[PathRule], path: &str, headers: &[(&str, &str)]) -> Option
                 let Some(caps) = re.captures(path) else {
                     continue;
                 };
-                let captures = (0..caps.len())
-                    .map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
-                    .collect();
+                let captures = (0..caps.len()).map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect();
                 (2_000_000_000 + rule.headers.len() as i64, captures)
             }
             PathKind::Prefix(prefix) if prefix_match(path, prefix) => {
-                let len = if prefix == "/" {
-                    0
-                } else {
-                    prefix.trim_end_matches('/').len()
-                };
-                (
-                    1_000_000_000 + (len as i64) * 1_000 + rule.headers.len() as i64,
-                    Vec::new(),
-                )
+                let len = if prefix == "/" { 0 } else { prefix.trim_end_matches('/').len() };
+                (1_000_000_000 + (len as i64) * 1_000 + rule.headers.len() as i64, Vec::new())
             }
             _ => continue,
         };
@@ -1140,13 +1038,6 @@ pub fn apply_rewrite(target: &str, captures: &[String]) -> String {
     } else {
         out
     }
-}
-
-/// Keeps a `Backend` value live so the pingora load-balancing types stay part of the build.
-pub fn pingora_backend(addr: SocketAddr) -> Backend {
-    Backend::new(&addr.to_string()).unwrap_or_else(|_| {
-        Backend::new("0.0.0.0:0").expect("placeholder backend")
-    })
 }
 
 #[cfg(test)]
@@ -1307,10 +1198,7 @@ mod tests {
                 rule(PathKind::Prefix("/".into()), "root"),
                 rule(PathKind::Prefix("/api".into()), "api"),
                 rule(PathKind::Exact("/api".into()), "exact"),
-                rule(
-                    PathKind::Regex(Regex::new(r"^/api/v(?<n>\d+)$").unwrap()),
-                    "re",
-                ),
+                rule(PathKind::Regex(Regex::new(r"^/api/v(?<n>\d+)$").unwrap()), "re"),
             ],
             default_backend: None,
         });
@@ -1381,13 +1269,7 @@ mod tests {
     fn weighted_groups_keep_their_share() {
         let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        let set = BackendSet::from_groups(
-            "g",
-            vec![(1, vec![addr1]), (3, vec![addr2])],
-            LbPolicy::RoundRobin,
-            Protocol::Http,
-            Limits::default(),
-        );
+        let set = BackendSet::from_groups("g", vec![(1, vec![addr1]), (3, vec![addr2])], LbPolicy::RoundRobin, Protocol::Http);
         assert_eq!(set.ring.iter().filter(|idx| **idx == 0).count(), 1);
         assert_eq!(set.ring.iter().filter(|idx| **idx == 1).count(), 3);
     }
@@ -1402,7 +1284,7 @@ mod tests {
     fn round_robin_skips_a_down_endpoint() {
         let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        let set = BackendSet::new("b", vec![addr1, addr2], LbPolicy::RoundRobin, Protocol::Http, Limits::default());
+        let set = BackendSet::new("b", vec![addr1, addr2], LbPolicy::RoundRobin, Protocol::Http);
         set.note_failure(0);
         let pick = set.select(None, &[], None).unwrap();
         assert_eq!(set.endpoints[pick].addr, addr2);

@@ -12,10 +12,9 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use regex::Regex;
 
 use crate::plan::{
-    Affinity, BasicAuth, BackendHandle, BackendSet, Canary, CertifiedKey, Cors, HashKey, HostRoute,
-    LbPolicy, Limits, NextUpstream, PathKind, PathRule, Plan, Protocol,
+    Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HashKey, HostRoute, LbPolicy, Limits, NextUpstream,
+    PathKind, PathRule, Plan, Protocol,
 };
-use crate::runtime::upstream::peer_label;
 
 const SNIPPET_ANNOTATIONS: &[&str] = &[
     "nginx.ingress.kubernetes.io/configuration-snippet",
@@ -89,13 +88,9 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     let ingresses: &[Ingress] = if cfg.only_gateway.is_some() { &[] } else { view.ingresses };
     for ing in ingresses {
         let name = object_name(&ing.metadata);
-        if snippet_present(&ing) {
-            rejected.push(format!(
-                "{name}: snippet annotations are rejected (configuration-snippet, server-snippet)"
-            ));
-            log::error!(
-                "rejecting ingress {name}: snippet annotations inject raw nginx and are not supported"
-            );
+        if snippet_present(ing) {
+            rejected.push(format!("{name}: snippet annotations are rejected (configuration-snippet, server-snippet)"));
+            log::error!("rejecting ingress {name}: snippet annotations inject raw nginx and are not supported");
             continue;
         }
         if !ingress_selected(ing, cfg) {
@@ -106,17 +101,13 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     // ingress-nginx order: oldest first, then namespace/name. The first rule wins a tie.
     selected.sort_by(|a, b| {
         let created = |ing: &Ingress| ing.metadata.creation_timestamp.as_ref().map(|t| t.0);
-        created(a)
-            .cmp(&created(b))
-            .then_with(|| object_name(&a.metadata).cmp(&object_name(&b.metadata)))
+        created(a).cmp(&created(b)).then_with(|| object_name(&a.metadata).cmp(&object_name(&b.metadata)))
     });
 
     let mut canaries: Vec<&Ingress> = Vec::new();
     let mut primaries: Vec<&Ingress> = Vec::new();
     for ing in selected {
-        if annotation(ing, "nginx.ingress.kubernetes.io/canary")
-            .is_some_and(|v| truthy(&v))
-        {
+        if annotation(ing, "nginx.ingress.kubernetes.io/canary").is_some_and(|v| truthy(&v)) {
             canaries.push(ing);
         } else {
             primaries.push(ing);
@@ -124,9 +115,9 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     }
 
     for ing in primaries {
-        push_ingress(&mut plan, cfg, view, ing, &mut rejected);
+        push_ingress(&mut plan, view, ing, &mut rejected);
     }
-    attach_canaries(&mut plan, cfg, view, &canaries);
+    attach_canaries(&mut plan, view, &canaries);
     let only: Vec<crate::controller::gateway::Gateway> = match &cfg.only_gateway {
         Some(id) => view
             .gateways
@@ -192,13 +183,7 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
     }
 }
 
-fn push_ingress(
-    plan: &mut Plan,
-    cfg: &WatchConfig,
-    view: &ClusterView<'_>,
-    ing: &Ingress,
-    rejected: &mut Vec<String>,
-) {
+fn push_ingress(plan: &mut Plan, view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) {
     let ingress_name = ing.metadata.name.clone().unwrap_or_default();
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let spec = match ing.spec.as_ref() {
@@ -211,7 +196,7 @@ fn push_ingress(
     let rules = spec.rules.as_deref().unwrap_or(&[]);
     if rules.is_empty() {
         if let Some(backend) = spec.default_backend.as_ref() {
-            let id = ensure_backend(plan, view, &namespace, backend, ing, "");
+            let id = ensure_backend(plan, view, &namespace, backend, ing);
             plan.hosts.push(HostRoute {
                 name: String::new(),
                 gateway: String::new(),
@@ -229,26 +214,12 @@ fn push_ingress(
         if let Some(http) = rule.http.as_ref() {
             for path in http.paths.iter() {
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
-                let path_type = if path.path_type.is_empty() {
-                    "Prefix"
-                } else {
-                    path.path_type.as_str()
-                };
-                let id = ensure_backend(plan, view, &namespace, &path.backend, ing, &path_str);
-                paths.push(build_path_rule(
-                    ing,
-                    &namespace,
-                    &ingress_name,
-                    &path_str,
-                    path_type,
-                    id,
-                    rejected,
-                ));
+                let path_type = if path.path_type.is_empty() { "Prefix" } else { path.path_type.as_str() };
+                let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
+                paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, rejected));
             }
         }
-        let default_backend = spec.default_backend.as_ref().map(|backend| {
-            ensure_backend(plan, view, &namespace, backend, ing, "")
-        });
+        let default_backend = spec.default_backend.as_ref().map(|backend| ensure_backend(plan, view, &namespace, backend, ing));
         let tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
         // Every Ingress for one host shares one server, as in ingress-nginx.
         if let Some(existing) = plan.hosts.iter_mut().find(|h| h.gateway.is_empty() && h.name == host) {
@@ -259,15 +230,7 @@ fn push_ingress(
             }
             continue;
         }
-        plan.hosts.push(HostRoute {
-            name: host.clone(),
-            gateway: String::new(),
-            tls,
-            multi_label: false,
-            paths,
-            default_backend,
-        });
-        let _ = cfg;
+        plan.hosts.push(HostRoute { name: host.clone(), gateway: String::new(), tls, multi_label: false, paths, default_backend });
     }
 }
 
@@ -281,8 +244,7 @@ fn build_path_rule(
     rejected: &mut Vec<String>,
 ) -> PathRule {
     let use_regex = annotation(ing, "nginx.ingress.kubernetes.io/use-regex").is_some_and(|v| truthy(&v));
-    let kind = if use_regex || path_type == "ImplementationSpecific" && path_looks_regex(path) && use_regex
-    {
+    let kind = if use_regex || path_type == "ImplementationSpecific" && path_looks_regex(path) && use_regex {
         match Regex::new(path) {
             Ok(re) => PathKind::Regex(re),
             Err(err) => {
@@ -314,64 +276,37 @@ fn build_path_rule(
     finish_rule(ing, namespace, ingress_name, path, kind, backend)
 }
 
-fn finish_rule(
-    ing: &Ingress,
-    namespace: &str,
-    ingress_name: &str,
-    path: &str,
-    kind: PathKind,
-    backend: String,
-) -> PathRule {
+fn finish_rule(ing: &Ingress, namespace: &str, ingress_name: &str, path: &str, kind: PathKind, backend: String) -> PathRule {
     let service = backend.clone();
     let limits = Limits {
         rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
         rpm: annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm").and_then(|v| v.parse().ok()),
-        connections: annotation(ing, "nginx.ingress.kubernetes.io/limit-connections")
-            .and_then(|v| v.parse().ok()),
+        connections: annotation(ing, "nginx.ingress.kubernetes.io/limit-connections").and_then(|v| v.parse().ok()),
         burst_multiplier: annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier").and_then(|v| v.parse().ok()),
     };
-    let policy = if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {
-        HashKey::parse(&expr)
-            .map(LbPolicy::Hash)
-            .unwrap_or(LbPolicy::RoundRobin)
-    } else if annotation(ing, "nginx.ingress.kubernetes.io/load-balance")
-        .is_some_and(|v| v == "least_conn")
-    {
-        LbPolicy::LeastConn
-    } else {
-        LbPolicy::RoundRobin
-    };
-    let _ = policy;
     PathRule {
         kind,
         path_label: path.to_string(),
         backend,
         rewrite: annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target"),
         app_root: annotation(ing, "nginx.ingress.kubernetes.io/app-root"),
-        force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect")
-            .is_some_and(|v| truthy(&v)),
+        force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect").is_some_and(|v| truthy(&v)),
         ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/ssl-redirect").map(|v| truthy(&v)),
-        connect_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-connect-timeout")
-            .and_then(|v| parse_seconds(&v)),
-        read_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-read-timeout")
-            .and_then(|v| parse_seconds(&v)),
-        send_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-send-timeout")
-            .and_then(|v| parse_seconds(&v)),
+        connect_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-connect-timeout").and_then(|v| parse_seconds(&v)),
+        read_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-read-timeout").and_then(|v| parse_seconds(&v)),
+        send_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-send-timeout").and_then(|v| parse_seconds(&v)),
         body_limit: annotation(ing, "nginx.ingress.kubernetes.io/proxy-body-size").and_then(|v| parse_body_size(&v)),
         next_upstream: {
-            let mut next = annotation(ing, "nginx.ingress.kubernetes.io/proxy-next-upstream")
-                .map(|v| NextUpstream::parse(&v))
-                .unwrap_or_default();
-            if let Some(tries) = annotation(ing, "nginx.ingress.kubernetes.io/proxy-next-upstream-tries")
-                .and_then(|v| v.trim().parse::<u32>().ok())
+            let mut next =
+                annotation(ing, "nginx.ingress.kubernetes.io/proxy-next-upstream").map(|v| NextUpstream::parse(&v)).unwrap_or_default();
+            if let Some(tries) =
+                annotation(ing, "nginx.ingress.kubernetes.io/proxy-next-upstream-tries").and_then(|v| v.trim().parse::<u32>().ok())
             {
                 next.tries = tries;
             }
             next
         },
-        proxy_buffer_size: annotation(ing, "nginx.ingress.kubernetes.io/proxy-buffer-size")
-            .and_then(|v| parse_size(&v))
-            .filter(|n| *n > 0),
+        proxy_buffer_size: annotation(ing, "nginx.ingress.kubernetes.io/proxy-buffer-size").and_then(|v| parse_size(&v)).filter(|n| *n > 0),
         proxy_ssl_verify: annotation(ing, "nginx.ingress.kubernetes.io/proxy-ssl-verify")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true")),
         canary: None,
@@ -390,20 +325,13 @@ fn finish_rule(
     }
 }
 
-fn attach_canaries(
-    plan: &mut Plan,
-    cfg: &WatchConfig,
-    view: &ClusterView<'_>,
-    canaries: &[&Ingress],
-) {
+fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress]) {
     for ing in canaries {
         let namespace = ing.metadata.namespace.clone().unwrap_or_default();
         let Some(spec) = ing.spec.as_ref() else {
             continue;
         };
-        let weight = annotation(ing, "nginx.ingress.kubernetes.io/canary-weight")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0u32);
+        let weight = annotation(ing, "nginx.ingress.kubernetes.io/canary-weight").and_then(|v| v.parse().ok()).unwrap_or(0u32);
         let header = annotation(ing, "nginx.ingress.kubernetes.io/canary-by-header");
         let header_value = annotation(ing, "nginx.ingress.kubernetes.io/canary-by-header-value");
         let Some(rules) = spec.rules.as_ref() else {
@@ -416,18 +344,12 @@ fn attach_canaries(
             };
             for path in &http.paths {
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
-                let id = ensure_backend(plan, view, &namespace, &path.backend, ing, &path_str);
+                let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
                 if let Some(slot) = find_path_mut(plan, &host, &path_str) {
-                    slot.canary = Some(Canary {
-                        backend: id,
-                        weight,
-                        header: header.clone(),
-                        header_value: header_value.clone(),
-                    });
+                    slot.canary = Some(Canary { backend: id, weight, header: header.clone(), header_value: header_value.clone() });
                 }
             }
         }
-        let _ = cfg;
     }
 }
 
@@ -442,7 +364,6 @@ fn ensure_backend(
     namespace: &str,
     backend: &k8s_openapi::api::networking::v1::IngressBackend,
     ing: &Ingress,
-    path: &str,
 ) -> String {
     let Some(svc) = backend.service.as_ref() else {
         return format!("{namespace}/unknown");
@@ -461,29 +382,12 @@ fn ensure_backend(
         return id;
     }
     let addrs = resolve_endpoints(view, namespace, &svc.name, svc.port.as_ref());
-    for addr in &addrs {
-        let _ = peer_label(*addr);
-    }
-    let protocol = annotation(ing, "nginx.ingress.kubernetes.io/backend-protocol")
-        .and_then(|v| Protocol::parse(&v))
-        .unwrap_or(Protocol::Http);
-    let policy = lb_policy(ing);
-    let limits = Limits {
-        rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
-        rpm: annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm").and_then(|v| v.parse().ok()),
-        connections: annotation(ing, "nginx.ingress.kubernetes.io/limit-connections")
-            .and_then(|v| v.parse().ok()),
-        burst_multiplier: annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier").and_then(|v| v.parse().ok()),
-    };
-    let set = BackendSet::new(id.clone(), addrs, policy, protocol, limits);
-    let _ = path;
+    let protocol =
+        annotation(ing, "nginx.ingress.kubernetes.io/backend-protocol").and_then(|v| Protocol::parse(&v)).unwrap_or(Protocol::Http);
+    let set = BackendSet::new(id.clone(), addrs, lb_policy(ing), protocol);
     plan.backends.insert(id.clone(), BackendHandle::new(set));
-    // auth is stored on the path, not the backend. Re-read below if needed.
-    let _ = set_auth_placeholder();
     id
 }
-
-fn set_auth_placeholder() {}
 
 fn lb_policy(ing: &Ingress) -> LbPolicy {
     if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {
@@ -491,23 +395,14 @@ fn lb_policy(ing: &Ingress) -> LbPolicy {
             return LbPolicy::Hash(key);
         }
     }
-    if annotation(ing, "nginx.ingress.kubernetes.io/load-balance").is_some_and(|v| v == "least_conn")
-    {
+    if annotation(ing, "nginx.ingress.kubernetes.io/load-balance").is_some_and(|v| v == "least_conn") {
         return LbPolicy::LeastConn;
     }
     LbPolicy::RoundRobin
 }
 
-pub(crate) fn service_endpoints(
-    view: &ClusterView<'_>,
-    namespace: &str,
-    service: &str,
-    port: Option<i32>,
-) -> Vec<SocketAddr> {
-    let backend = port.map(|number| k8s_openapi::api::networking::v1::ServiceBackendPort {
-        name: None,
-        number: Some(number),
-    });
+pub(crate) fn service_endpoints(view: &ClusterView<'_>, namespace: &str, service: &str, port: Option<i32>) -> Vec<SocketAddr> {
+    let backend = port.map(|number| k8s_openapi::api::networking::v1::ServiceBackendPort { name: None, number: Some(number) });
     resolve_endpoints(view, namespace, service, backend.as_ref())
 }
 
@@ -515,15 +410,12 @@ pub(crate) fn service_has_port(view: &ClusterView<'_>, namespace: &str, service:
     let Some(port) = port else {
         return false;
     };
-    let Some(svc) = view.services.iter().find(|s| {
-        s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service)
-    }) else {
+    let Some(svc) =
+        view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service))
+    else {
         return false;
     };
-    svc.spec
-        .as_ref()
-        .and_then(|spec| spec.ports.as_ref())
-        .is_some_and(|ports| ports.iter().any(|item| item.port == port))
+    svc.spec.as_ref().and_then(|spec| spec.ports.as_ref()).is_some_and(|ports| ports.iter().any(|item| item.port == port))
 }
 
 fn resolve_endpoints(
@@ -532,21 +424,15 @@ fn resolve_endpoints(
     service: &str,
     port: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>,
 ) -> Vec<SocketAddr> {
-    let svc = view.services.iter().find(|s| {
-        s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service)
-    });
+    let svc =
+        view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service));
     let (port_name, port_number) = service_port(svc, port);
     let mut out = Vec::new();
     for slice in view.slices {
         if slice.metadata.namespace.as_deref() != Some(namespace) {
             continue;
         }
-        let svc_label = slice
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get("kubernetes.io/service-name"))
-            .map(String::as_str);
+        let svc_label = slice.metadata.labels.as_ref().and_then(|l| l.get("kubernetes.io/service-name")).map(String::as_str);
         if svc_label != Some(service) {
             continue;
         }
@@ -607,12 +493,7 @@ fn service_port(
     (found.name.clone(), number)
 }
 
-fn install_certs(
-    plan: &mut Plan,
-    view: &ClusterView<'_>,
-    namespace: &str,
-    spec: &k8s_openapi::api::networking::v1::IngressSpec,
-) {
+fn install_certs(plan: &mut Plan, view: &ClusterView<'_>, namespace: &str, spec: &k8s_openapi::api::networking::v1::IngressSpec) {
     let Some(tls_list) = spec.tls.as_ref() else {
         return;
     };
@@ -620,10 +501,11 @@ fn install_certs(
         let Some(secret_name) = tls.secret_name.as_ref() else {
             continue;
         };
-        let Some(secret) = view.secrets.iter().find(|s| {
-            s.metadata.namespace.as_deref() == Some(namespace)
-                && s.metadata.name.as_deref() == Some(secret_name.as_str())
-        }) else {
+        let Some(secret) = view
+            .secrets
+            .iter()
+            .find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(secret_name.as_str()))
+        else {
             continue;
         };
         let Some(cert) = secret_cert(secret) else {
@@ -673,7 +555,7 @@ fn index_hosts(plan: &mut Plan) {
             plan.exact_hosts.entry(host.name.clone()).or_default().push(idx);
         }
     }
-    plan.wildcards.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    plan.wildcards.sort_by_key(|w| std::cmp::Reverse(w.0.len()));
 }
 
 fn affinity_of(ing: &Ingress) -> Option<Affinity> {
@@ -682,10 +564,8 @@ fn affinity_of(ing: &Ingress) -> Option<Affinity> {
         return None;
     }
     Some(Affinity {
-        cookie: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-name")
-            .unwrap_or_else(|| "INGRESSCOOKIE".into()),
-        max_age: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-max-age")
-            .and_then(|v| v.parse().ok()),
+        cookie: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-name").unwrap_or_else(|| "INGRESSCOOKIE".into()),
+        max_age: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-max-age").and_then(|v| v.parse().ok()),
     })
 }
 
@@ -713,8 +593,7 @@ fn cors_of(ing: &Ingress) -> Option<Cors> {
     if let Some(v) = annotation(ing, "nginx.ingress.kubernetes.io/cors-max-age") {
         cors.max_age = v;
     }
-    if annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-credentials").is_some_and(|v| truthy(&v))
-    {
+    if annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-credentials").is_some_and(|v| truthy(&v)) {
         cors.allow_credentials = true;
     }
     Some(cors)
@@ -724,16 +603,11 @@ fn whitelist_of(ing: &Ingress) -> Vec<ipnet::IpNet> {
     let Some(raw) = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range") else {
         return Vec::new();
     };
-    raw.split(',')
-        .filter_map(|part| part.trim().parse().ok())
-        .collect()
+    raw.split(',').filter_map(|part| part.trim().parse().ok()).collect()
 }
 
 pub(crate) fn ingress_selected(ing: &Ingress, cfg: &WatchConfig) -> bool {
-    let class = ing
-        .spec
-        .as_ref()
-        .and_then(|s| s.ingress_class_name.clone());
+    let class = ing.spec.as_ref().and_then(|s| s.ingress_class_name.clone());
     if class.as_deref() == Some(cfg.class_name.as_str()) {
         return true;
     }
@@ -744,32 +618,19 @@ pub(crate) fn ingress_selected(ing: &Ingress, cfg: &WatchConfig) -> bool {
 }
 
 fn snippet_present(ing: &Ingress) -> bool {
-    SNIPPET_ANNOTATIONS
-        .iter()
-        .any(|key| annotation(ing, key).is_some())
+    SNIPPET_ANNOTATIONS.iter().any(|key| annotation(ing, key).is_some())
 }
 
 fn annotation(ing: &Ingress, key: &str) -> Option<String> {
-    ing.metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(key))
-        .cloned()
+    ing.metadata.annotations.as_ref().and_then(|a| a.get(key)).cloned()
 }
 
 fn object_name(meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta) -> String {
-    format!(
-        "{}/{}",
-        meta.namespace.as_deref().unwrap_or(""),
-        meta.name.as_deref().unwrap_or("")
-    )
+    format!("{}/{}", meta.namespace.as_deref().unwrap_or(""), meta.name.as_deref().unwrap_or(""))
 }
 
 fn truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "true" | "1" | "yes" | "on"
-    )
+    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
 }
 
 fn parse_seconds(value: &str) -> Option<Duration> {
@@ -807,11 +668,7 @@ fn path_looks_regex(path: &str) -> bool {
 
 /// Attach htpasswd auth from a secret onto every path of an ingress that asks for basic auth.
 pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
-    if annotation(ing, "nginx.ingress.kubernetes.io/auth-type")
-        .map(|v| v.to_ascii_lowercase())
-        .as_deref()
-        != Some("basic")
-    {
+    if annotation(ing, "nginx.ingress.kubernetes.io/auth-type").map(|v| v.to_ascii_lowercase()).as_deref() != Some("basic") {
         return;
     }
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();

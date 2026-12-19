@@ -55,9 +55,7 @@ pub fn h2_handoff(plan: Arc<ArcSwap<Plan>>, access: Option<AccessLog>, conf: &Ar
     let (tx, rx) = unbounded_channel();
     let app = Arc::new(pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access }));
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
-    b.set_alpn_select_callback(|_, offered| {
-        pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK)
-    });
+    b.set_alpn_select_callback(|_, offered| pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK));
     let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }) };
     Ok((H2Sender(tx), service))
 }
@@ -75,8 +73,13 @@ impl BackgroundService for H2Service {
         // new connections until the endpoint removal propagates. Sessions get the
         // shutdown signal and close gracefully.
         while let Some((socket, peer)) = rx.recv().await {
-            let (app, acceptor, certs, shutdown) =
-                (Arc::clone(&self.app), Arc::clone(&self.acceptor), Arc::clone(&self.certs), shutdown.clone());
+            let (app, acceptor, certs) = (Arc::clone(&self.app), Arc::clone(&self.acceptor), Arc::clone(&self.certs));
+            // A connection handed over after SIGTERM must not see the signal as new:
+            // Pingora would send it GOAWAY at once. Marking it seen serves the connection
+            // until the process exits, as the HTTP/1 engine does; connections from before
+            // SIGTERM still get the change and close gracefully.
+            let mut shutdown = shutdown.clone();
+            shutdown.borrow_and_update();
             // The task registers the socket with the runtime it runs on, so every read
             // and write of this connection happens on that one thread.
             handles[next % handles.len()].spawn(async move {
