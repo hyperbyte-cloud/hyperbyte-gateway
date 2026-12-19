@@ -421,7 +421,7 @@ async fn ensure_ca(client: &Client, ns: &str) -> anyhow::Result<crate::controlle
 }
 
 /// Warning Events for annotations that will not behave as on ingress-nginx, once per
-/// Ingress revision. Failures are logged; they never stop reconciliation.
+/// annotation value on each Ingress. Failures are logged; they never stop reconciliation.
 async fn report_annotations(client: &Client, ingresses: &[Ingress], cfg: &WatchConfig, identity: &str) {
     static LOG: std::sync::OnceLock<events::EventLog> = std::sync::OnceLock::new();
     let log = LOG.get_or_init(events::EventLog::default);
@@ -438,6 +438,7 @@ async fn report_annotations(client: &Client, ingresses: &[Ingress], cfg: &WatchC
             }
         }
     }
+    log.forget_missing(ingresses.iter().filter_map(|i| i.metadata.uid.as_deref()));
 }
 
 async fn list_optional<T>(api: Api<T>) -> Result<Vec<T>, anyhow::Error>
