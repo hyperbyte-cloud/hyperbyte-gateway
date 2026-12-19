@@ -435,7 +435,7 @@ impl ChunkedDecoder {
                             return bad;
                         }
                         self.size = self.size * 16 + u64::from((b as char).to_digit(16).unwrap());
-                        Size { digits: digits + 1 }
+                        Size { digits: digits.saturating_add(1) }
                     }
                     _ if digits == 0 => return bad,
                     b'\r' => SizeLf,
@@ -742,6 +742,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn leading_zeros_in_a_chunk_size_are_accepted() {
+        // Leading zeros do not count against the size limit; the digit counter must
+        // survive any number of them.
+        let input = b"0000000000000000000000000005\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(decode_all(input, 64).unwrap(), (b"hello".to_vec(), input.len()));
     }
 
     #[test]

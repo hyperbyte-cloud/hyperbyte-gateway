@@ -273,7 +273,7 @@ pub async fn stream_once(sub: &Subscription, mut on_snapshot: impl FnMut(Snapsho
         .await?
         .map_err(|e| anyhow::anyhow!("TLS to {}: {e} (certificate not signed by the controller CA?)", sub.address))?;
     // Read the token only after the server proved it holds a certificate from our CA.
-    let token = std::fs::read_to_string(&sub.token_path).map_err(|e| anyhow::anyhow!("{}: {e}", sub.token_path.display()))?;
+    let token = tokio::fs::read_to_string(&sub.token_path).await.map_err(|e| anyhow::anyhow!("{}: {e}", sub.token_path.display()))?;
     let request = format!("GET /v1/stream HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\n\r\n", sub.server_name, token.trim());
     tls.write_all(request.as_bytes()).await?;
 
