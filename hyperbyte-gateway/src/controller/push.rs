@@ -369,11 +369,12 @@ impl TokenReviewer {
     }
 }
 
-/// TokenReview answers keyed by the token itself, so no other token can ever match an
-/// entry. Valid identities live 60 s and refusals 5 s. When full, expired entries go
-/// first, then refusals; a refusal never pushes out a valid identity.
+/// TokenReview answers keyed by the SHA-256 of the token: no other token can match an
+/// entry, and every key is 32 bytes however long the token. Valid identities live 60 s
+/// and refusals 5 s. When full, expired entries go first, then refusals; a refusal never
+/// pushes out a valid identity.
 struct ReviewCache {
-    entries: HashMap<String, Reviewed>,
+    entries: HashMap<[u8; 32], Reviewed>,
     capacity: usize,
 }
 
@@ -382,34 +383,38 @@ impl ReviewCache {
         ReviewCache { entries: HashMap::new(), capacity }
     }
 
+    fn key(token: &str) -> [u8; 32] {
+        openssl::sha::sha256(token.as_bytes())
+    }
+
     fn ttl(answer: &Option<(String, String)>) -> Duration {
         Duration::from_secs(if answer.is_some() { 60 } else { 5 })
     }
 
     /// The cached answer for `token`; `None` when there is none or it has expired.
     fn get(&self, token: &str, now: Instant) -> Option<Option<(String, String)>> {
-        let (answer, at) = self.entries.get(token)?;
+        let (answer, at) = self.entries.get(&Self::key(token))?;
         (now.duration_since(*at) < Self::ttl(answer)).then(|| answer.clone())
     }
 
     fn put(&mut self, token: &str, answer: Option<(String, String)>, now: Instant) {
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(token) {
+        let key = Self::key(token);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
             self.entries.retain(|_, (a, at)| now.duration_since(*at) < Self::ttl(a));
         }
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(token) {
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
             if answer.is_none() {
                 return;
             }
-            let oldest_refusal =
-                self.entries.iter().filter(|(_, (a, _))| a.is_none()).min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone());
+            let oldest_refusal = self.entries.iter().filter(|(_, (a, _))| a.is_none()).min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k);
             match oldest_refusal {
-                Some(key) => {
-                    self.entries.remove(&key);
+                Some(oldest) => {
+                    self.entries.remove(&oldest);
                 }
                 None => return,
             }
         }
-        self.entries.insert(token.to_string(), (answer, now));
+        self.entries.insert(key, (answer, now));
     }
 }
 
@@ -459,6 +464,14 @@ impl Authenticator for TokenReviewer {
 mod tests {
     use super::{parse_service_account, ReviewCache};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cache_keys_are_fixed_size_whatever_the_token_length() {
+        // Request heads allow 8 KiB, so a token can be that long; 10,000 cached
+        // refusals keyed by the token itself could hold ~80 MB.
+        assert_eq!(ReviewCache::key(&"x".repeat(8 * 1024)).len(), 32);
+        assert_ne!(ReviewCache::key("token-a"), ReviewCache::key("token-b"));
+    }
 
     #[test]
     fn the_cache_matches_only_the_exact_token() {
