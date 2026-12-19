@@ -11,7 +11,7 @@ publish = false
 anyhow = "1"
 async-trait = "0.1"
 arc-swap = "1"
-base64 = "0.22"
+base64 = "0.23"
 bcrypt = "0.17"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
