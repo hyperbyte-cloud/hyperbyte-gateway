@@ -249,11 +249,10 @@
         <thead><tr><th scope="col">Proxy</th><th scope="col">vCPUs given</th><th scope="col">Rate held</th><th scope="col">CPU at 120k/s</th><th scope="col">p99 latency</th><th scope="col">Memory</th></tr></thead>
         <tbody>
           <tr><th scope="row">hyperbyte-gateway</th><td>16</td><td>120,000</td><td>7.1 vCPUs</td><td>4.7 ms</td><td>58 MB</td></tr>
-          <tr><th scope="row">Traefik 3.7, tuned pool</th><td>28</td><td>104,843</td><td>28 vCPUs<span>*</span></td><td>7.5 s <span>(queued)</span></td><td>254 MB</td></tr>
-          <tr><th scope="row">Traefik 3.7, defaults</th><td>28</td><td>97,319</td><td>29.5 vCPUs<span>*</span></td><td>11 s <span>(queued)</span></td><td>220 MB</td></tr>
+          <tr><th scope="row">Traefik 3.7, tuned pool</th><td>28</td><td>104,843</td><td>28 vCPUs</td><td>7.5 s <span>(queued)</span></td><td>254 MB</td></tr>
+          <tr><th scope="row">Traefik 3.7, defaults</th><td>28</td><td>97,319</td><td>29.5 vCPUs</td><td>11 s <span>(queued)</span></td><td>220 MB</td></tr>
         </tbody>
       </table></div>
-      <p class="caption">Fig. 2 — Each write is one Telegraf flush of the default host inputs: 6.2 KB of line protocol, gzipped to 2.1 KB, POSTed to <code>/api/v2/write</code> as Telegraf's <code>influxdb_v2</code> output sends it. 512 keep-alive connections, the rate held open-loop by <a href="https://github.com/hatoo/oha">oha</a> with latency correction, nginx returning 204 as the backend. Each proxy ran alone on the same CPUs of a 48-core node, one thread per vCPU, Traefik with Prometheus metrics on as in our production. * Traefik used every vCPU it was given and fell behind, so its figure is its CPU per request at 120,000 requests a second: a lower bound, since its cost per request rose with more cores. Savings: 21 vCPUs (Traefik tuned, the closer of the two, minus hyperbyte-gateway) × $0.0486 per vCPU-hour × 730 hours. $0.0486 is Google's on-demand n2-standard-8 list price in us-central1 ($0.388472 an hour for 8 vCPUs and 32 GB) per vCPU; a 3-year committed use discount brings the saving to about $335 a month.</p>
     </section>
 
     <section class="wrap section" id="benchmark">
@@ -284,7 +283,7 @@
         <div class="panels" id="bench-panels"></div>
         <p class="bench-lead" id="bench-lead" aria-live="polite">Highest throughput: hyperbyte-gateway at 1 client (15,351), hyperbyte-gateway at 32 clients (172,641), and nginx at 128 clients (183,129).</p>
       </div>
-      <p class="caption">Fig. 3 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
+      <p class="caption">Fig. 2 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
       <details class="numbers">
         <summary>All benchmark numbers (requests per second, p50 latency, and CPU)</summary>
         <div class="table-wrap"><table class="bench-table">
