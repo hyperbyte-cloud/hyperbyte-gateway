@@ -204,7 +204,22 @@ fn run_audit(args: &AuditArgs) -> anyhow::Result<i32> {
     Ok(audit::exit_code(&results))
 }
 
+/// Opt this process out of transparent huge pages, before any thread starts.
+///
+/// With THP set to `always`, each touched 2 MiB region of anonymous memory is backed by
+/// a resident huge page, so every thread stack and allocator extent costs 2 MiB however
+/// little of it is used. With several threads per core that was about 1 GiB on an idle
+/// 48-core node. A proxy gains nothing measurable from huge pages; nginx does not use them.
+fn disable_transparent_huge_pages() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_THP_DISABLE takes integer arguments only and changes no memory we hold.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
 fn main() {
+    disable_transparent_huge_pages();
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
     let args = Args::parse();
