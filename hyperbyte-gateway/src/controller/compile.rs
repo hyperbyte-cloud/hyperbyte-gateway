@@ -15,7 +15,6 @@ use crate::plan::{
     Affinity, BasicAuth, BackendHandle, BackendSet, Canary, CertifiedKey, Cors, HashKey, HostRoute,
     LbPolicy, Limits, NextUpstream, PathKind, PathRule, Plan, Protocol,
 };
-use crate::runtime::upstream::peer_label;
 
 const SNIPPET_ANNOTATIONS: &[&str] = &[
     "nginx.ingress.kubernetes.io/configuration-snippet",
@@ -124,9 +123,9 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     }
 
     for ing in primaries {
-        push_ingress(&mut plan, cfg, view, ing, &mut rejected);
+        push_ingress(&mut plan, view, ing, &mut rejected);
     }
-    attach_canaries(&mut plan, cfg, view, &canaries);
+    attach_canaries(&mut plan, view, &canaries);
     let only: Vec<crate::controller::gateway::Gateway> = match &cfg.only_gateway {
         Some(id) => view
             .gateways
@@ -194,7 +193,6 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
 
 fn push_ingress(
     plan: &mut Plan,
-    cfg: &WatchConfig,
     view: &ClusterView<'_>,
     ing: &Ingress,
     rejected: &mut Vec<String>,
@@ -211,7 +209,7 @@ fn push_ingress(
     let rules = spec.rules.as_deref().unwrap_or(&[]);
     if rules.is_empty() {
         if let Some(backend) = spec.default_backend.as_ref() {
-            let id = ensure_backend(plan, view, &namespace, backend, ing, "");
+            let id = ensure_backend(plan, view, &namespace, backend, ing);
             plan.hosts.push(HostRoute {
                 name: String::new(),
                 gateway: String::new(),
@@ -234,7 +232,7 @@ fn push_ingress(
                 } else {
                     path.path_type.as_str()
                 };
-                let id = ensure_backend(plan, view, &namespace, &path.backend, ing, &path_str);
+                let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
                 paths.push(build_path_rule(
                     ing,
                     &namespace,
@@ -247,7 +245,7 @@ fn push_ingress(
             }
         }
         let default_backend = spec.default_backend.as_ref().map(|backend| {
-            ensure_backend(plan, view, &namespace, backend, ing, "")
+            ensure_backend(plan, view, &namespace, backend, ing)
         });
         let tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
         // Every Ingress for one host shares one server, as in ingress-nginx.
@@ -267,7 +265,6 @@ fn push_ingress(
             paths,
             default_backend,
         });
-        let _ = cfg;
     }
 }
 
@@ -330,18 +327,6 @@ fn finish_rule(
             .and_then(|v| v.parse().ok()),
         burst_multiplier: annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier").and_then(|v| v.parse().ok()),
     };
-    let policy = if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {
-        HashKey::parse(&expr)
-            .map(LbPolicy::Hash)
-            .unwrap_or(LbPolicy::RoundRobin)
-    } else if annotation(ing, "nginx.ingress.kubernetes.io/load-balance")
-        .is_some_and(|v| v == "least_conn")
-    {
-        LbPolicy::LeastConn
-    } else {
-        LbPolicy::RoundRobin
-    };
-    let _ = policy;
     PathRule {
         kind,
         path_label: path.to_string(),
@@ -392,7 +377,6 @@ fn finish_rule(
 
 fn attach_canaries(
     plan: &mut Plan,
-    cfg: &WatchConfig,
     view: &ClusterView<'_>,
     canaries: &[&Ingress],
 ) {
@@ -416,7 +400,7 @@ fn attach_canaries(
             };
             for path in &http.paths {
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
-                let id = ensure_backend(plan, view, &namespace, &path.backend, ing, &path_str);
+                let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
                 if let Some(slot) = find_path_mut(plan, &host, &path_str) {
                     slot.canary = Some(Canary {
                         backend: id,
@@ -427,7 +411,6 @@ fn attach_canaries(
                 }
             }
         }
-        let _ = cfg;
     }
 }
 
@@ -442,7 +425,6 @@ fn ensure_backend(
     namespace: &str,
     backend: &k8s_openapi::api::networking::v1::IngressBackend,
     ing: &Ingress,
-    path: &str,
 ) -> String {
     let Some(svc) = backend.service.as_ref() else {
         return format!("{namespace}/unknown");
@@ -461,29 +443,13 @@ fn ensure_backend(
         return id;
     }
     let addrs = resolve_endpoints(view, namespace, &svc.name, svc.port.as_ref());
-    for addr in &addrs {
-        let _ = peer_label(*addr);
-    }
     let protocol = annotation(ing, "nginx.ingress.kubernetes.io/backend-protocol")
         .and_then(|v| Protocol::parse(&v))
         .unwrap_or(Protocol::Http);
-    let policy = lb_policy(ing);
-    let limits = Limits {
-        rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
-        rpm: annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm").and_then(|v| v.parse().ok()),
-        connections: annotation(ing, "nginx.ingress.kubernetes.io/limit-connections")
-            .and_then(|v| v.parse().ok()),
-        burst_multiplier: annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier").and_then(|v| v.parse().ok()),
-    };
-    let set = BackendSet::new(id.clone(), addrs, policy, protocol, limits);
-    let _ = path;
+    let set = BackendSet::new(id.clone(), addrs, lb_policy(ing), protocol);
     plan.backends.insert(id.clone(), BackendHandle::new(set));
-    // auth is stored on the path, not the backend. Re-read below if needed.
-    let _ = set_auth_placeholder();
     id
 }
-
-fn set_auth_placeholder() {}
 
 fn lb_policy(ing: &Ingress) -> LbPolicy {
     if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {

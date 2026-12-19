@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
 use once_cell::sync::OnceCell;
-use pingora::lb::Backend;
 use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::x509::X509;
 use regex::Regex;
@@ -653,7 +652,6 @@ pub struct BackendSet {
     pub fail_timeout: Duration,
     pub cursor: AtomicUsize,
     pub protocol: Protocol,
-    pub limits: LimitState,
 }
 
 impl BackendSet {
@@ -662,7 +660,6 @@ impl BackendSet {
         addrs: Vec<SocketAddr>,
         policy: LbPolicy,
         protocol: Protocol,
-        limits: Limits,
     ) -> Self {
         let endpoints: Vec<Endpoint> = addrs
             .into_iter()
@@ -684,7 +681,6 @@ impl BackendSet {
             fail_timeout: Duration::from_secs(10),
             cursor: AtomicUsize::new(0),
             protocol,
-            limits: LimitState::from_limits(limits),
         }
     }
 
@@ -695,7 +691,6 @@ impl BackendSet {
         groups: Vec<(u32, Vec<SocketAddr>)>,
         policy: LbPolicy,
         protocol: Protocol,
-        limits: Limits,
     ) -> Self {
         let scaled = scale_weights(&groups);
         let mut endpoints = Vec::new();
@@ -734,7 +729,6 @@ impl BackendSet {
             fail_timeout: Duration::from_secs(10),
             cursor: AtomicUsize::new(0),
             protocol,
-            limits: LimitState::from_limits(limits),
         }
     }
 
@@ -1142,13 +1136,6 @@ pub fn apply_rewrite(target: &str, captures: &[String]) -> String {
     }
 }
 
-/// Keeps a `Backend` value live so the pingora load-balancing types stay part of the build.
-pub fn pingora_backend(addr: SocketAddr) -> Backend {
-    Backend::new(&addr.to_string()).unwrap_or_else(|_| {
-        Backend::new("0.0.0.0:0").expect("placeholder backend")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,7 +1373,6 @@ mod tests {
             vec![(1, vec![addr1]), (3, vec![addr2])],
             LbPolicy::RoundRobin,
             Protocol::Http,
-            Limits::default(),
         );
         assert_eq!(set.ring.iter().filter(|idx| **idx == 0).count(), 1);
         assert_eq!(set.ring.iter().filter(|idx| **idx == 1).count(), 3);
@@ -1402,7 +1388,7 @@ mod tests {
     fn round_robin_skips_a_down_endpoint() {
         let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        let set = BackendSet::new("b", vec![addr1, addr2], LbPolicy::RoundRobin, Protocol::Http, Limits::default());
+        let set = BackendSet::new("b", vec![addr1, addr2], LbPolicy::RoundRobin, Protocol::Http);
         set.note_failure(0);
         let pick = set.select(None, &[], None).unwrap();
         assert_eq!(set.endpoints[pick].addr, addr2);

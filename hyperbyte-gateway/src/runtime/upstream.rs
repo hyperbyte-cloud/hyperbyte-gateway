@@ -82,12 +82,6 @@ fn worker_index() -> u64 {
     INDEX.with(|i| *i)
 }
 
-/// Used by the compiler when it records a pingora [`pingora::lb::Backend`] alongside an address.
-pub fn peer_label(addr: SocketAddr) -> String {
-    let _ = crate::plan::pingora_backend(addr);
-    addr.to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

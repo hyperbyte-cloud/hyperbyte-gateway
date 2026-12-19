@@ -343,7 +343,6 @@ fn program_listener(
             let (refs_ok, refs_reason, refs_message) = install_route(
                 plan,
                 view,
-                listener,
                 route,
                 &route_ns,
                 &route_name,
@@ -699,7 +698,6 @@ pub(crate) fn grant_allows(
 fn install_route(
     plan: &mut Plan,
     view: &ClusterView<'_>,
-    listener: &Listener,
     route: &HTTPRoute,
     route_ns: &str,
     route_name: &str,
@@ -817,7 +815,6 @@ fn install_route(
             });
         }
     }
-    let _ = listener;
     (resolved, reason, message)
 }
 
@@ -845,7 +842,6 @@ fn make_rule(
                 groups.to_vec(),
                 LbPolicy::RoundRobin,
                 Protocol::Http,
-                Limits::default(),
             );
             plan.backends.insert(id.clone(), BackendHandle::new(set));
         }

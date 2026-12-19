@@ -407,9 +407,9 @@ impl TlsOrigin {
 
 /// A one-route plan whose backend speaks HTTPS.
 pub fn https_plan(host: &str, origin: SocketAddr) -> Plan {
-    use hyperbyte_gateway::plan::{BackendHandle, BackendSet, LbPolicy, Limits, Protocol};
+    use hyperbyte_gateway::plan::{BackendHandle, BackendSet, LbPolicy, Protocol};
     let mut plan = hyperbyte_gateway::static_plan(host, "/", vec![origin], 443);
-    let set = BackendSet::new("static/upstream".to_string(), vec![origin], LbPolicy::RoundRobin, Protocol::Https, Limits::default());
+    let set = BackendSet::new("static/upstream".to_string(), vec![origin], LbPolicy::RoundRobin, Protocol::Https);
     plan.backends.insert("static/upstream".into(), BackendHandle::new(set));
     plan
 }

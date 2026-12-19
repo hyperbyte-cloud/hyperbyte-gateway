@@ -23,7 +23,6 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
         upstreams,
         LbPolicy::RoundRobin,
         Protocol::Http,
-        Limits::default(),
     );
     let mut plan = Plan::empty();
     plan.https_port = https_port;
