@@ -154,6 +154,17 @@ impl AppliedCache {
     pub fn forget(&self, key: &str) {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
+
+    /// Drop every Gateway not in `live` (keys are `namespace/name`), so deleted Gateways
+    /// do not stay cached and a recreated one is applied at once.
+    pub fn retain_keys(&self, live: &std::collections::HashSet<String>) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|key, _| live.contains(key));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 pub fn dataplane_objects(gw: &Gateway, class_name: &str, image: &str, ports: &ListenerPorts, controller: &ControllerEndpoint) -> DataPlane {
@@ -298,6 +309,16 @@ pub fn dataplane_objects(gw: &Gateway, class_name: &str, image: &str, ports: &Li
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deleted_gateway_is_forgotten() {
+        let cache = AppliedCache::default();
+        let t0 = std::time::Instant::now();
+        assert!(cache.needs_apply("shop/web", 1, t0));
+        cache.retain_keys(&std::collections::HashSet::new());
+        assert_eq!(cache.len(), 0);
+        assert!(cache.needs_apply("shop/web", 1, t0 + std::time::Duration::from_secs(1)), "recreated Gateway is applied at once");
+    }
+
     use super::*;
     use crate::controller::gateway::Gateway;
 

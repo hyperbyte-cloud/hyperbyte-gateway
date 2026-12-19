@@ -270,6 +270,7 @@ async fn provision_dataplanes(
 
     let params = PatchParams::apply("hyperbyte-gateway").force();
     let mut addresses = std::collections::HashMap::new();
+    let mut live = std::collections::HashSet::new();
     for gw in provision::gateways_to_provision(classes, gateways, &cfg.controller_name) {
         let (Some(ns), Some(name)) = (gw.metadata.namespace.clone(), gw.metadata.name.clone()) else {
             continue;
@@ -277,6 +278,7 @@ async fn provision_dataplanes(
         let dp = dataplane_objects(gw, &gw.spec.gateway_class_name, image, &listener_ports(gw), endpoint);
         let dp_name = provision::dataplane_name(&name, &gw.spec.gateway_class_name);
         let key = format!("{ns}/{name}");
+        live.insert(key.clone());
         // The Service is already in the reconcile's list; no extra request for the address.
         let lb = services
             .iter()
@@ -301,6 +303,7 @@ async fn provision_dataplanes(
             log::warn!("data plane for {ns}/{name}: {err}");
         }
     }
+    applied.retain_keys(&live);
     addresses
 }
 
