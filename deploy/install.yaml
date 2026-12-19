@@ -23,6 +23,7 @@ metadata:
     app.kubernetes.io/instance: hyperbyte-gateway
     app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
+
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -75,6 +76,7 @@ rules:
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
     verbs: ["create"]
+
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -95,6 +97,7 @@ subjects:
   - kind: ServiceAccount
     name: hyperbyte-gateway
     namespace: hyperbyte-gateway
+
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 # The config channel's CA lives in this namespace only.
@@ -113,6 +116,7 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
+
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -134,6 +138,7 @@ subjects:
   - kind: ServiceAccount
     name: hyperbyte-gateway
     namespace: hyperbyte-gateway
+
 ---
 # Source: hyperbyte-gateway/templates/service.yaml
 apiVersion: v1
@@ -159,6 +164,7 @@ spec:
     - name: https
       port: 443
       targetPort: https
+
 ---
 # Source: hyperbyte-gateway/templates/service.yaml
 # Data planes dial the controller here for their config (TLS, token-authenticated).
@@ -182,6 +188,7 @@ spec:
     - name: config
       port: 18000
       targetPort: config
+
 ---
 # Source: hyperbyte-gateway/templates/deployment.yaml
 apiVersion: apps/v1
@@ -271,6 +278,7 @@ spec:
               drop:
               - ALL
             readOnlyRootFilesystem: true
+
 ---
 # Source: hyperbyte-gateway/templates/classes.yaml
 apiVersion: networking.k8s.io/v1
@@ -285,6 +293,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
 spec:
   controller: hyperbyte.cloud/ingress
+
 ---
 # Source: hyperbyte-gateway/templates/classes.yaml
 apiVersion: gateway.networking.k8s.io/v1

@@ -50,8 +50,10 @@ fn install_yaml_is_the_charts_default_render() {
     let out = Command::new("bash").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/render-install.sh")).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let committed = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/install.yaml")).unwrap();
+    // Helm 3 and 4 differ only in the blank lines between documents.
+    let content = |text: &str| text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
     assert!(
-        String::from_utf8(out.stdout).unwrap() == committed,
+        content(&String::from_utf8(out.stdout).unwrap()) == content(&committed),
         "deploy/install.yaml is out of date: run deploy/render-install.sh > deploy/install.yaml"
     );
 }
