@@ -34,10 +34,16 @@ Throughput, latency and every number behind these charts: [gateway.hyperbyte.clo
 
 ### Audit before you migrate
 
-From the next release, `hyperbyte-gateway audit` lists every Ingress whose annotations will not behave as on ingress-nginx. Point it at your manifests, or run it without `-f` to read the current cluster:
+`hyperbyte-gateway audit` lists every Ingress whose annotations will not behave as on ingress-nginx. Point it at your manifests, or run it without `-f` to read the current cluster:
 
 ```sh
 hyperbyte-gateway audit -f k8s/manifests/          # or: hyperbyte-gateway audit --format json
+```
+
+Without installing anything, run it from the image:
+
+```sh
+docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0 audit -f /manifests
 ```
 
 Exit status 0 means everything carries over, 1 means some annotations are unsupported and will be ignored, and 2 means a snippet annotation would stop an Ingress from being served. The controller also reports these as Warning Events on each Ingress.
