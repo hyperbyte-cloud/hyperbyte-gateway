@@ -439,7 +439,8 @@ mod tests {
         .unwrap();
         let live = gateway("shop", "live", http_https(), None);
         let mut leaving = gateway("shop", "leaving", http_https(), None);
-        leaving.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(jiff::Timestamp::now()));
+        leaving.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(k8s_openapi::jiff::Timestamp::now()));
         let mut foreign = gateway("shop", "foreign", http_https(), None);
         foreign.spec.gateway_class_name = "istio".into();
         let all = [live, leaving, foreign];
