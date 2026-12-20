@@ -29,7 +29,7 @@ md-5 = "0.11"
 mio = { version = "1", features = ["os-poll", "net"] }
 once_cell = "1"
 openssl = "0.10"
-pingora = { version = "0.9.1", features = ["proxy", "lb", "openssl"] }
+pingora = { version = "0.9.1", features = ["proxy", "openssl"] }
 pingora-runtime = "0.9.1"
 prometheus = "0.14"
 regex = "1"
