@@ -7,9 +7,8 @@ on:
       - "docs/**"
       - "deploy/install.yaml"
       - ".github/workflows/pages.yml"
+  # Also started by release.yml after a release adds a chart.
   workflow_dispatch:
-  # Called by release.yml after a release adds a chart.
-  workflow_call:
 
 permissions:
   contents: read

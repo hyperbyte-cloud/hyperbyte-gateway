@@ -133,11 +133,16 @@ jobs:
           fi
 
   # Rebuild the site so <site>/charts/index.yaml lists the new chart and
-  # <site>/install.yaml is this release's.
+  # <site>/install.yaml is this release's. The site is built and deployed from main:
+  # Pages does not serve a deployment made from a tag (since deploy-pages v5), and a
+  # build from main also cannot be overtaken by the one the release merge started.
   helm-repository:
     needs: chart
+    runs-on: ubuntu-24.04
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/pages.yml
+      actions: write
+    steps:
+      - name: Rebuild the site from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
