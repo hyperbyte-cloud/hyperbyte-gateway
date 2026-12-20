@@ -12,6 +12,14 @@ updates:
       # Patched in hyperbyte-gateway/vendor through [patch.crates-io]; a version bump
       # would bypass the patch. Update the vendored copy by hand.
       - dependency-name: "pingora*"
+      # OpenSSL 4 breaks the fast HTTPS engine's HTTP/1.1 path (empty responses);
+      # held at OpenSSL 3.6 until the engine supports it.
+      - dependency-name: "openssl-src"
+        versions: [">= 400"]
+      - dependency-name: "openssl-sys"
+        versions: [">= 0.9.119"]
+      - dependency-name: "openssl"
+        versions: [">= 0.10.83"]
 
   - package-ecosystem: github-actions
     directory: /

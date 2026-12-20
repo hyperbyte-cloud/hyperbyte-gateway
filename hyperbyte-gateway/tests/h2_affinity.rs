@@ -238,6 +238,9 @@ fn a_connection_opened_after_sigterm_is_not_told_to_go_away() {
     // which hid the bug on fast machines. An idle second makes it deterministic.
     let gw = gateway_with(2, "fast");
     let rt = runtime();
+    // One request first: the HTTPS port can accept before Pingora has installed its
+    // SIGTERM handler, and a signal in that window ends the process outright.
+    assert_eq!(rt.block_on(h2_requests(gw.https, 1, 1)), 1);
     Command::new("kill").args(["-TERM", &gw.pid.to_string()]).status().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(rt.block_on(h2_request_after_idle(gw.https, Duration::from_secs(1))), 200);

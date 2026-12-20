@@ -1181,7 +1181,7 @@ fn http_date() -> String {
     thread_local! {
         static CACHE: std::cell::RefCell<(i64, String)> = const { std::cell::RefCell::new((i64::MIN, String::new())) };
     }
-    let now = jiff::Timestamp::now();
+    let now = k8s_openapi::jiff::Timestamp::now();
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.0 != now.as_second() {
