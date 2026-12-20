@@ -358,6 +358,14 @@ pub struct TokenReviewer {
 const REVIEWS_IN_FLIGHT: usize = 8;
 /// Most cached answers.
 const REVIEW_CACHE_CAPACITY: usize = 10_000;
+/// Longest a connection waits for a TokenReview slot; the data plane retries.
+const REVIEW_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// A TokenReview slot, or `None` if none frees up within `wait`, so a slow API server
+/// does not leave connections queueing without bound.
+async fn review_slot(reviews: &tokio::sync::Semaphore, wait: Duration) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    tokio::time::timeout(wait, reviews.acquire()).await.ok()?.ok()
+}
 
 impl TokenReviewer {
     pub fn new(client: kube::Client) -> TokenReviewer {
@@ -376,11 +384,16 @@ impl TokenReviewer {
 struct ReviewCache {
     entries: HashMap<[u8; 32], Reviewed>,
     capacity: usize,
+    /// When expired entries were last swept out; sweeping is O(n), so it runs at most
+    /// once a second and a flood of refusals against a full cache stays O(1) each.
+    last_sweep: Option<Instant>,
+    /// How many sweeps ran (for tests).
+    sweeps: usize,
 }
 
 impl ReviewCache {
     fn new(capacity: usize) -> Self {
-        ReviewCache { entries: HashMap::new(), capacity }
+        ReviewCache { entries: HashMap::new(), capacity, last_sweep: None, sweeps: 0 }
     }
 
     fn key(token: &str) -> [u8; 32] {
@@ -399,8 +412,11 @@ impl ReviewCache {
 
     fn put(&mut self, token: &str, answer: Option<(String, String)>, now: Instant) {
         let key = Self::key(token);
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+        let due = self.last_sweep.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+        if due && self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
             self.entries.retain(|_, (a, at)| now.duration_since(*at) < Self::ttl(a));
+            self.last_sweep = Some(now);
+            self.sweeps += 1;
         }
         if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
             if answer.is_none() {
@@ -433,7 +449,8 @@ impl Authenticator for TokenReviewer {
         if let Some(answer) = cached {
             return answer;
         }
-        let Ok(_permit) = self.reviews.acquire().await else {
+        let Some(_permit) = review_slot(&self.reviews, REVIEW_SLOT_WAIT).await else {
+            log::warn!("token review: {REVIEWS_IN_FLIGHT} reviews already in flight; refusing for now");
             return None;
         };
         let review = TokenReview {
@@ -462,7 +479,7 @@ impl Authenticator for TokenReviewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_service_account, ReviewCache};
+    use super::{parse_service_account, review_slot, ReviewCache};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -471,6 +488,32 @@ mod tests {
         // refusals keyed by the token itself could hold ~80 MB.
         assert_eq!(ReviewCache::key(&"x".repeat(8 * 1024)).len(), 32);
         assert_ne!(ReviewCache::key("token-a"), ReviewCache::key("token-b"));
+    }
+
+    #[test]
+    fn a_full_cache_does_not_rescan_for_every_refusal() {
+        // A flood of made-up tokens against a full cache must cost O(1) each, not a
+        // scan of every entry; expired entries are swept at most once a second.
+        let t0 = Instant::now();
+        let mut c = ReviewCache::new(2);
+        c.put("good-1", Some(("gw".into(), "a".into())), t0);
+        c.put("good-2", Some(("gw".into(), "b".into())), t0);
+        for i in 0..100 {
+            c.put(&format!("forged-{i}"), None, t0);
+        }
+        assert_eq!(c.sweeps, 1);
+        c.put("forged-late", None, t0 + Duration::from_secs(2));
+        assert_eq!(c.sweeps, 2);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_review_slot_gives_up() {
+        let full = tokio::sync::Semaphore::new(0);
+        let started = Instant::now();
+        assert!(review_slot(&full, Duration::from_millis(50)).await.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        let free = tokio::sync::Semaphore::new(1);
+        assert!(review_slot(&free, Duration::from_millis(50)).await.is_some());
     }
 
     #[test]
