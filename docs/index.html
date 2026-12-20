@@ -37,7 +37,7 @@
     "applicationCategory": "DeveloperApplication",
     "applicationSubCategory": "Kubernetes ingress controller",
     "operatingSystem": "Kubernetes",
-    "softwareVersion": "0.1.0",
+    "softwareVersion": "0.1.1",
     "programmingLanguage": "Rust",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "url": "https://gateway.hyperbyte.cloud/",
@@ -112,7 +112,7 @@
         "name": "Is it ready for production?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "It is an early release, version 0.1.0. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory."
+          "text": "It is an early release, version 0.1.1. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory."
         }
       },
       {
@@ -171,7 +171,7 @@
           <code id="hero-cmd">curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh</code>
           <button type="button" data-copy="hero-cmd" aria-label="Copy install commands">Copy</button>
         </div>
-        <p class="cmd-note">Adds the Gateway API CRDs if they're missing, then installs the Helm chart (<code>install.yaml</code> without Helm). <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> or run the <a href="#install">steps by hand</a>. Version 0.1.0.</p>
+        <p class="cmd-note">Adds the Gateway API CRDs if they're missing, then installs the Helm chart (<code>install.yaml</code> without Helm). <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> or run the <a href="#install">steps by hand</a>. Version 0.1.1.</p>
       </div>
       <figure class="face">
         <svg class="flow" viewBox="0 0 520 320" role="img" aria-labelledby="face-title face-desc">
@@ -422,7 +422,7 @@
     <section class="wrap section" id="install">
       <p class="kicker">06 — Install</p>
       <h2>Install on Kubernetes</h2>
-      <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.0</code>. It listens on 80, 443, and 10254.</p>
+      <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.1</code>. It listens on 80, 443, and 10254.</p>
       <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before installing, or try hyperbyte-gateway first on a staging cluster.</p>
       <div class="codebox">
         <div class="codehead">
@@ -559,7 +559,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
         </div>
         <div class="qa">
           <h3>Is it ready for production?</h3>
-          <p>It is an early release, version 0.1.0. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory.</p>
+          <p>It is an early release, version 0.1.1. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory.</p>
         </div>
         <div class="qa">
           <h3>Why Rust and Pingora instead of nginx?</h3>
@@ -619,7 +619,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
       </nav>
     </div>
     <div class="wrap legal">
-      <span>hyperbyte-gateway 0.1.0</span>
+      <span>hyperbyte-gateway 0.1.1</span>
       <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>
     </div>
   </footer>
