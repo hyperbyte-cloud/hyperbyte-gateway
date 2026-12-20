@@ -919,7 +919,7 @@ fn condition(kind: &str, status: &str, reason: &str, message: &str, generation: 
         "status": status,
         "reason": reason,
         "message": message,
-        "lastTransitionTime": jiff::Timestamp::now().to_string(),
+        "lastTransitionTime": k8s_openapi::jiff::Timestamp::now().to_string(),
         "observedGeneration": generation,
     })
 }

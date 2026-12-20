@@ -686,13 +686,13 @@ async fn update_statuses(
 
 async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Error> {
     let api: Api<Lease> = Api::namespaced(client.clone(), &flags.election_namespace);
-    let now = k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(jiff::Timestamp::now());
+    let now = k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(k8s_openapi::jiff::Timestamp::now());
     match api.get(&flags.election_id).await {
         Ok(mut lease) => {
             let holder = lease.spec.as_ref().and_then(|s| s.holder_identity.clone()).unwrap_or_default();
             let renew = lease.spec.as_ref().and_then(|s| s.renew_time.clone());
             let duration = lease.spec.as_ref().and_then(|s| s.lease_duration_seconds).unwrap_or(15) as i64;
-            let expired = renew.map(|t| t.0.as_second() + duration < jiff::Timestamp::now().as_second()).unwrap_or(true);
+            let expired = renew.map(|t| t.0.as_second() + duration < k8s_openapi::jiff::Timestamp::now().as_second()).unwrap_or(true);
             if holder != flags.identity && !expired {
                 return Ok(false);
             }
@@ -701,7 +701,7 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
             spec.lease_duration_seconds = Some(15);
             spec.renew_time = Some(now);
             if spec.acquire_time.is_none() || holder != flags.identity {
-                spec.acquire_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(jiff::Timestamp::now()));
+                spec.acquire_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(k8s_openapi::jiff::Timestamp::now()));
             }
             api.replace(&flags.election_id, &PostParams::default(), &lease).await?;
             Ok(true)

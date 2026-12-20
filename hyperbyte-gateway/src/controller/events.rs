@@ -39,7 +39,7 @@ pub fn event_for(ing: &Ingress, f: &Finding, reporting_instance: &str) -> Event 
             namespace: ing.metadata.namespace.clone(),
             ..ObjectMeta::default()
         },
-        event_time: Some(MicroTime(jiff::Timestamp::now())),
+        event_time: Some(MicroTime(k8s_openapi::jiff::Timestamp::now())),
         type_: Some("Warning".into()),
         reason: Some(reason.into()),
         action: Some("Compile".into()),
