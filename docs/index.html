@@ -37,7 +37,7 @@
     "applicationCategory": "DeveloperApplication",
     "applicationSubCategory": "Kubernetes ingress controller",
     "operatingSystem": "Kubernetes",
-    "softwareVersion": "0.1.1",
+    "softwareVersion": "0.1.2",
     "programmingLanguage": "Rust",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "url": "https://gateway.hyperbyte.cloud/",
@@ -112,7 +112,7 @@
         "name": "Is it ready for production?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "It is an early release, version 0.1.1. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory."
+          "text": "It is an early release, version 0.1.2. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory."
         }
       },
       {
@@ -171,7 +171,7 @@
           <code id="hero-cmd">curl -sSfL https://gateway.hyperbyte.cloud/install.sh | sh</code>
           <button type="button" data-copy="hero-cmd" aria-label="Copy install commands">Copy</button>
         </div>
-        <p class="cmd-note">Adds the Gateway API CRDs if they're missing, then installs the Helm chart (<code>install.yaml</code> without Helm). <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> or run the <a href="#install">steps by hand</a>. Version 0.1.1.</p>
+        <p class="cmd-note">Adds the Gateway API CRDs if they're missing, then installs the Helm chart (<code>install.yaml</code> without Helm). <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/docs/install.sh">Read the script</a> or run the <a href="#install">steps by hand</a>. Version 0.1.2.</p>
       </div>
       <figure class="face">
         <svg class="flow" viewBox="0 0 520 320" role="img" aria-labelledby="face-title face-desc">
@@ -281,28 +281,28 @@
         </ul>
         <p class="bench-unit" id="bench-unit">Requests per second. Longer is more.</p>
         <div class="panels" id="bench-panels"></div>
-        <p class="bench-lead" id="bench-lead" aria-live="polite">Highest throughput: hyperbyte-gateway at 1 client (15,351), hyperbyte-gateway at 32 clients (172,641), and nginx at 128 clients (183,129).</p>
+        <p class="bench-lead" id="bench-lead" aria-live="polite">Highest throughput: hyperbyte-gateway at 1 client (14,712), hyperbyte-gateway at 32 clients (170,981), and hyperbyte-gateway at 128 clients (184,408).</p>
       </div>
-      <p class="caption">Fig. 2 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors.</p>
+      <p class="caption">Fig. 2 — Four origins, a 2-byte body, keepalive. Each bar is the mean of two runs of 2 seconds after a 400 ms warmup, at 1, 32, and 128 clients, each client on its own connection. HTTP/1 is cleartext; HTTP/1 TLS and HTTP/2 are TLS 1.3. istio-gateway is the Istio proxy image on the same routes, without a sidecar or mTLS. Every proxy, nginx included, is pinned to CPUs 0–11 (12 workers). Zero errors. hyperbyte-gateway is the 0.1.2 release build, compiled with profile-guided optimisation.</p>
       <details class="numbers">
         <summary>All benchmark numbers (requests per second, p50 latency, and CPU)</summary>
         <div class="table-wrap"><table class="bench-table">
         <caption>Requests per second (p50 latency in parentheses). Higher requests/s and lower latency are better.</caption>
         <thead><tr><th scope="col">Proxy</th><th scope="col">HTTP/1 · 1 client</th><th scope="col">HTTP/1 · 32 clients</th><th scope="col">HTTP/1 · 128 clients</th><th scope="col">HTTP/1 TLS · 1 client</th><th scope="col">HTTP/1 TLS · 32 clients</th><th scope="col">HTTP/1 TLS · 128 clients</th><th scope="col">HTTP/2 · 1 client</th><th scope="col">HTTP/2 · 32 clients</th><th scope="col">HTTP/2 · 128 clients</th></tr></thead><tbody>
-        <tr><th scope="row">hyperbyte-gateway</th><td>15,351 <span>(60.0 µs)</span></td><td>172,641 <span>(152.0 µs)</span></td><td>182,568 <span>(507.0 µs)</span></td><td>11,661 <span>(76.0 µs)</span></td><td>134,732 <span>(191.0 µs)</span></td><td>149,688 <span>(595.0 µs)</span></td><td>5,806 <span>(162.0 µs)</span></td><td>61,581 <span>(462.0 µs)</span></td><td>80,938 <span>(1.42 ms)</span></td></tr>
-        <tr><th scope="row">nginx</th><td>13,866 <span>(69.0 µs)</span></td><td>153,017 <span>(156.0 µs)</span></td><td>183,129 <span>(592.0 µs)</span></td><td>11,497 <span>(81.0 µs)</span></td><td>119,203 <span>(187.0 µs)</span></td><td>143,454 <span>(720.0 µs)</span></td><td>7,893 <span>(116.0 µs)</span></td><td>73,058 <span>(422.0 µs)</span></td><td>96,524 <span>(1.04 ms)</span></td></tr>
-        <tr><th scope="row">Traefik</th><td>6,306 <span>(158.0 µs)</span></td><td>79,579 <span>(246.0 µs)</span></td><td>87,105 <span>(1.11 ms)</span></td><td>5,815 <span>(151.0 µs)</span></td><td>72,783 <span>(280.0 µs)</span></td><td>80,164 <span>(1.24 ms)</span></td><td>3,164 <span>(341.0 µs)</span></td><td>44,811 <span>(666.0 µs)</span></td><td>53,436 <span>(2.19 ms)</span></td></tr>
-        <tr><th scope="row">Envoy</th><td>5,927 <span>(163.0 µs)</span></td><td>68,629 <span>(412.0 µs)</span></td><td>87,033 <span>(1.42 ms)</span></td><td>5,640 <span>(172.0 µs)</span></td><td>62,747 <span>(485.0 µs)</span></td><td>80,926 <span>(1.57 ms)</span></td><td>4,415 <span>(220.0 µs)</span></td><td>46,783 <span>(646.0 µs)</span></td><td>61,982 <span>(1.96 ms)</span></td></tr>
-        <tr><th scope="row">istio-gateway</th><td>6,168 <span>(157.0 µs)</span></td><td>71,561 <span>(412.0 µs)</span></td><td>95,316 <span>(1.29 ms)</span></td><td>5,575 <span>(171.0 µs)</span></td><td>66,581 <span>(411.0 µs)</span></td><td>85,210 <span>(1.42 ms)</span></td><td>4,330 <span>(222.0 µs)</span></td><td>47,057 <span>(644.0 µs)</span></td><td>64,293 <span>(1.89 ms)</span></td></tr>
+        <tr><th scope="row">hyperbyte-gateway</th><td>14,712 <span>(62.0 µs)</span></td><td>170,981 <span>(155.0 µs)</span></td><td>184,408 <span>(488.0 µs)</span></td><td>12,548 <span>(70.5 µs)</span></td><td>137,176 <span>(188.5 µs)</span></td><td>150,273 <span>(596.0 µs)</span></td><td>7,334 <span>(128.5 µs)</span></td><td>72,006 <span>(397.5 µs)</span></td><td>93,314 <span>(1.26 ms)</span></td></tr>
+        <tr><th scope="row">nginx</th><td>14,522 <span>(65.5 µs)</span></td><td>151,750 <span>(157.5 µs)</span></td><td>180,068 <span>(596.5 µs)</span></td><td>10,894 <span>(88.5 µs)</span></td><td>108,385 <span>(176.5 µs)</span></td><td>143,896 <span>(714.5 µs)</span></td><td>7,776 <span>(116.5 µs)</span></td><td>72,263 <span>(401.5 µs)</span></td><td>101,472 <span>(1.09 ms)</span></td></tr>
+        <tr><th scope="row">Traefik</th><td>6,254 <span>(141.0 µs)</span></td><td>79,304 <span>(251.5 µs)</span></td><td>86,216 <span>(1.13 ms)</span></td><td>5,892 <span>(151.5 µs)</span></td><td>73,013 <span>(285.0 µs)</span></td><td>80,478 <span>(1.25 ms)</span></td><td>3,174 <span>(343.0 µs)</span></td><td>45,216 <span>(657.5 µs)</span></td><td>54,216 <span>(2.17 ms)</span></td></tr>
+        <tr><th scope="row">Envoy</th><td>6,009 <span>(159.5 µs)</span></td><td>69,992 <span>(417.0 µs)</span></td><td>90,896 <span>(1.34 ms)</span></td><td>5,488 <span>(175.5 µs)</span></td><td>64,333 <span>(461.5 µs)</span></td><td>82,268 <span>(1.50 ms)</span></td><td>4,264 <span>(223.5 µs)</span></td><td>48,046 <span>(613.5 µs)</span></td><td>65,765 <span>(1.85 ms)</span></td></tr>
+        <tr><th scope="row">istio-gateway</th><td>6,278 <span>(155.0 µs)</span></td><td>71,782 <span>(421.5 µs)</span></td><td>96,502 <span>(1.28 ms)</span></td><td>5,540 <span>(171.5 µs)</span></td><td>67,980 <span>(462.0 µs)</span></td><td>88,812 <span>(1.38 ms)</span></td><td>4,384 <span>(218.0 µs)</span></td><td>47,964 <span>(628.0 µs)</span></td><td>64,034 <span>(1.90 ms)</span></td></tr>
         </tbody></table></div>
         <div class="table-wrap"><table class="bench-table">
         <caption>Requests per CPU-second (CPU used, where 100% is one core). Higher requests per CPU-second is more efficient.</caption>
         <thead><tr><th scope="col">Proxy</th><th scope="col">HTTP/1 · 1 client</th><th scope="col">HTTP/1 · 32 clients</th><th scope="col">HTTP/1 · 128 clients</th><th scope="col">HTTP/1 TLS · 1 client</th><th scope="col">HTTP/1 TLS · 32 clients</th><th scope="col">HTTP/1 TLS · 128 clients</th><th scope="col">HTTP/2 · 1 client</th><th scope="col">HTTP/2 · 32 clients</th><th scope="col">HTTP/2 · 128 clients</th></tr></thead><tbody>
-        <tr><th scope="row">hyperbyte-gateway</th><td>27,076 <span>(57%)</span></td><td>30,353 <span>(569%)</span></td><td>32,093 <span>(569%)</span></td><td>20,211 <span>(58%)</span></td><td>23,582 <span>(571%)</span></td><td>25,394 <span>(590%)</span></td><td>9,123 <span>(64%)</span></td><td>9,962 <span>(618%)</span></td><td>12,942 <span>(625%)</span></td></tr>
-        <tr><th scope="row">nginx</th><td>23,484 <span>(59%)</span></td><td>25,266 <span>(606%)</span></td><td>27,488 <span>(666%)</span></td><td>18,355 <span>(63%)</span></td><td>19,183 <span>(622%)</span></td><td>20,645 <span>(695%)</span></td><td>16,907 <span>(47%)</span></td><td>20,383 <span>(359%)</span></td><td>20,000 <span>(483%)</span></td></tr>
-        <tr><th scope="row">Traefik</th><td>5,261 <span>(120%)</span></td><td>9,340 <span>(852%)</span></td><td>9,942 <span>(876%)</span></td><td>4,958 <span>(117%)</span></td><td>8,757 <span>(831%)</span></td><td>9,384 <span>(854%)</span></td><td>2,954 <span>(107%)</span></td><td>6,512 <span>(688%)</span></td><td>7,286 <span>(733%)</span></td></tr>
-        <tr><th scope="row">Envoy</th><td>7,241 <span>(82%)</span></td><td>7,719 <span>(890%)</span></td><td>9,124 <span>(954%)</span></td><td>6,924 <span>(81%)</span></td><td>7,076 <span>(887%)</span></td><td>8,795 <span>(920%)</span></td><td>6,226 <span>(71%)</span></td><td>6,762 <span>(692%)</span></td><td>8,110 <span>(764%)</span></td></tr>
-        <tr><th scope="row">istio-gateway</th><td>7,400 <span>(83%)</span></td><td>8,111 <span>(882%)</span></td><td>10,130 <span>(941%)</span></td><td>6,851 <span>(81%)</span></td><td>7,519 <span>(885%)</span></td><td>9,382 <span>(908%)</span></td><td>6,153 <span>(70%)</span></td><td>6,889 <span>(683%)</span></td><td>8,417 <span>(764%)</span></td></tr>
+        <tr><th scope="row">hyperbyte-gateway</th><td>26,264 <span>(56%)</span></td><td>30,771 <span>(556%)</span></td><td>32,934 <span>(560%)</span></td><td>21,736 <span>(58%)</span></td><td>24,161 <span>(568%)</span></td><td>25,818 <span>(582%)</span></td><td>13,659 <span>(54%)</span></td><td>13,760 <span>(524%)</span></td><td>16,842 <span>(554%)</span></td></tr>
+        <tr><th scope="row">nginx</th><td>23,894 <span>(60%)</span></td><td>24,690 <span>(614%)</span></td><td>27,217 <span>(662%)</span></td><td>17,358 <span>(62%)</span></td><td>17,573 <span>(617%)</span></td><td>20,686 <span>(696%)</span></td><td>16,316 <span>(48%)</span></td><td>19,722 <span>(368%)</span></td><td>20,218 <span>(502%)</span></td></tr>
+        <tr><th scope="row">Traefik</th><td>5,286 <span>(118%)</span></td><td>9,305 <span>(852%)</span></td><td>9,912 <span>(870%)</span></td><td>5,058 <span>(116%)</span></td><td>8,824 <span>(828%)</span></td><td>9,366 <span>(860%)</span></td><td>2,944 <span>(108%)</span></td><td>6,540 <span>(691%)</span></td><td>7,261 <span>(746%)</span></td></tr>
+        <tr><th scope="row">Envoy</th><td>7,202 <span>(84%)</span></td><td>7,780 <span>(900%)</span></td><td>9,608 <span>(946%)</span></td><td>6,720 <span>(82%)</span></td><td>7,320 <span>(879%)</span></td><td>8,976 <span>(916%)</span></td><td>6,052 <span>(70%)</span></td><td>6,822 <span>(704%)</span></td><td>8,531 <span>(771%)</span></td></tr>
+        <tr><th scope="row">istio-gateway</th><td>7,528 <span>(84%)</span></td><td>7,934 <span>(905%)</span></td><td>10,342 <span>(933%)</span></td><td>6,892 <span>(80%)</span></td><td>7,530 <span>(902%)</span></td><td>9,827 <span>(904%)</span></td><td>6,158 <span>(71%)</span></td><td>6,899 <span>(695%)</span></td><td>8,358 <span>(766%)</span></td></tr>
         </tbody></table></div>
       </details>
     </section>
@@ -422,7 +422,7 @@
     <section class="wrap section" id="install">
       <p class="kicker">06 — Install</p>
       <h2>Install on Kubernetes</h2>
-      <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.1</code>. It listens on 80, 443, and 10254.</p>
+      <p class="sub">The Helm chart creates the namespace <code>hyperbyte-gateway</code>, RBAC, the IngressClass <code>nginx</code>, the GatewayClass <code>hyperbyte</code>, and a Deployment behind a LoadBalancer Service. The image is <code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.2</code>. It listens on 80, 443, and 10254.</p>
       <p class="sub"><strong>Replacing ingress-nginx:</strong> an IngressClass can belong to only one controller, and its controller field can't be changed. Remove ingress-nginx and its <code>nginx</code> IngressClass before installing, or try hyperbyte-gateway first on a staging cluster.</p>
       <div class="codebox">
         <div class="codehead">
@@ -559,7 +559,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
         </div>
         <div class="qa">
           <h3>Is it ready for production?</h3>
-          <p>It is an early release, version 0.1.1. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory.</p>
+          <p>It is an early release, version 0.1.2. Run it in staging against your own Ingress objects first. Report security issues through a private GitHub security advisory.</p>
         </div>
         <div class="qa">
           <h3>Why Rust and Pingora instead of nginx?</h3>
@@ -619,7 +619,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
       </nav>
     </div>
     <div class="wrap legal">
-      <span>hyperbyte-gateway 0.1.1</span>
+      <span>hyperbyte-gateway 0.1.2</span>
       <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>
     </div>
   </footer>

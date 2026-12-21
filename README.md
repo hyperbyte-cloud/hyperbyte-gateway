@@ -4,7 +4,7 @@ Kubernetes ingress on Cloudflare Pingora. Existing Ingress objects keep `ingress
 
 HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own per-thread event loop. On the HTTPS port each ClientHello is read before the handshake; clients that offer HTTP/2 are handed to Pingora, which serves HTTP/2 on one thread per connection. `--https-engine pingora` lets Pingora terminate all TLS instead.
 
-Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.1`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
+Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.2`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
 
 ## Why we built it
 
@@ -21,11 +21,11 @@ Hyperbyte Cloud takes about 120,000 Telegraf writes a second over HTTPS, and Tra
 
 ## Performance
 
-More requests per CPU-second than nginx on HTTP/1.1, cleartext and TLS, and about three times Traefik, Envoy and the Istio gateway. On HTTP/2, nginx still leads.
+More requests per CPU-second than nginx on HTTP/1.1, cleartext and TLS, and about three times Traefik, Envoy and the Istio gateway. On HTTP/2, nginx still leads: at 128 clients hyperbyte-gateway does 17% fewer requests per CPU-second and 8% less throughput.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/efficiency-dark.svg">
-  <img alt="Requests per CPU-second at 128 clients. HTTP/1: hyperbyte-gateway 32.1k, nginx 27.5k, Traefik 9.9k, Envoy 9.1k, istio-gateway 10.1k. HTTP/1 TLS: 25.4k, 20.6k, 9.4k, 8.8k, 9.4k. HTTP/2: 12.9k, 20.0k, 7.3k, 8.1k, 8.4k." src="docs/img/efficiency-light.svg">
+  <img alt="Requests per CPU-second at 128 clients. HTTP/1: hyperbyte-gateway 32.9k, nginx 27.2k, Traefik 9.9k, Envoy 9.6k, istio-gateway 10.3k. HTTP/1 TLS: 25.8k, 20.7k, 9.4k, 9.0k, 9.8k. HTTP/2: 16.8k, 20.2k, 7.3k, 8.5k, 8.4k." src="docs/img/efficiency-light.svg">
 </picture>
 
 Throughput, latency and every number behind these charts: [gateway.hyperbyte.cloud](https://gateway.hyperbyte.cloud/#benchmark).
@@ -43,7 +43,7 @@ hyperbyte-gateway audit -f k8s/manifests/          # or: hyperbyte-gateway audit
 Without installing anything, run it from the image:
 
 ```sh
-docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.1 audit -f /manifests
+docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.2 audit -f /manifests
 ```
 
 Exit status 0 means everything carries over, 1 means some annotations are unsupported and will be ignored, and 2 means a snippet annotation would stop an Ingress from being served. The controller also reports these as Warning Events on each Ingress.
