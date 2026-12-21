@@ -115,7 +115,9 @@ The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enf
 ```sh
 cargo test                                  # unit, integration and Helm chart tests (the chart tests need helm)
 cargo build --release                       # target/release/hyperbyte-gateway
-docker build -t hyperbyte-gateway .
+docker build -t hyperbyte-gateway .         # PGO build, as releases are; --build-arg PGO=0 for a quick plain build
 ```
+
+Release images are built with profile-guided optimisation: [pgo/build.sh](pgo/build.sh) trains an instrumented build for about a minute on HTTP/1.1, HTTP/1.1 over TLS and HTTP/2, then rebuilds with the profile. On a 48-core node that gave 4–9% more requests per CPU-second on HTTP/1.1 and 30–54% on HTTP/2.
 
 The Rust code is in [hyperbyte-gateway](hyperbyte-gateway). It builds against two patched Pingora crates in [hyperbyte-gateway/vendor](hyperbyte-gateway/vendor/README.md). `deploy/install.yaml` is generated from the chart by `deploy/render-install.sh`, and a test fails when the two differ.
