@@ -98,7 +98,7 @@ The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enf
 
 - `ssl-redirect`, `force-ssl-redirect`, `rewrite-target`, `use-regex`, `app-root`
 - `proxy-connect-timeout`, `proxy-read-timeout`, `proxy-send-timeout`, `proxy-body-size`, `proxy-buffer-size` (largest upstream response head on port 80, default 4k), `proxy-next-upstream`, `proxy-next-upstream-tries`
-- `auth-type: basic`, `auth-secret` (the realm is always `ingress`; `auth-realm` is not read yet)
+- `auth-type: basic`, `auth-secret`, `auth-realm`
 - `enable-cors` and the `cors-*` annotations
 - `canary`, `canary-by-header`, `canary-by-header-value`, `canary-weight`
 - `affinity`, `session-cookie-name`, `session-cookie-max-age`

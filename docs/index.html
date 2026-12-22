@@ -72,7 +72,7 @@
         "name": "Is hyperbyte-gateway a drop-in replacement for ingress-nginx?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "For Ingress objects that use the 37 supported annotations, yes: the class stays nginx and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example auth-url, custom-http-errors, or ssl-passthrough), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, hyperbyte-gateway audit -f <manifests> lists them for you."
+          "text": "For Ingress objects that use the 38 supported annotations, yes: the class stays nginx and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example auth-url, custom-http-errors, or ssl-passthrough), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, hyperbyte-gateway audit -f <manifests> lists them for you."
         }
       },
       {
@@ -338,7 +338,7 @@
     <section class="wrap section" id="annotations">
       <p class="kicker">04 — Annotations</p>
       <h2>Supported nginx.<wbr>ingress.<wbr>kubernetes.<wbr>io annotations</h2>
-      <p class="sub">37 annotations are enforced. Four snippet annotations are rejected: an Ingress that uses one is not served. Other annotations are ignored.</p>
+      <p class="sub">38 annotations are enforced. Four snippet annotations are rejected: an Ingress that uses one is not served. Other annotations are ignored.</p>
       <div class="cards">
         <article>
           <p class="idx">P01 · Class</p>
@@ -363,7 +363,7 @@
         <article>
           <p class="idx">P05 · Auth</p>
           <h3>Basic auth</h3>
-          <p><code>auth-type: basic</code> and <code>auth-secret</code> check the Authorization header against an htpasswd Secret. The realm is always <code>ingress</code>; <code>auth-realm</code> is not read yet.</p>
+          <p><code>auth-type: basic</code> and <code>auth-secret</code> check the Authorization header against an htpasswd Secret. <code>auth-realm</code> names the realm.</p>
         </article>
         <article>
           <p class="idx">P06 · Limits</p>
@@ -381,12 +381,12 @@
           <p>Round-robin is the default. <code>load-balance: least_conn</code> and <code>upstream-hash-by</code> change it. <code>proxy-next-upstream</code> retries another endpoint.</p>
         </article>
       </div>
-      <p class="chips-label">All 37 enforced annotations</p>
+      <p class="chips-label">All 38 enforced annotations</p>
       <ul class="chips">
         <li>ssl-redirect</li><li>force-ssl-redirect</li><li>rewrite-target</li><li>use-regex</li><li>app-root</li>
         <li>proxy-connect-timeout</li><li>proxy-read-timeout</li><li>proxy-send-timeout</li><li>proxy-body-size</li><li>proxy-buffer-size</li>
         <li>proxy-next-upstream</li><li>proxy-next-upstream-tries</li><li>backend-protocol</li><li>proxy-ssl-verify</li>
-        <li>auth-type</li><li>auth-secret</li>
+        <li>auth-type</li><li>auth-secret</li><li>auth-realm</li>
         <li>enable-cors</li><li>cors-allow-origin</li><li>cors-allow-methods</li><li>cors-allow-headers</li><li>cors-allow-credentials</li><li>cors-expose-headers</li><li>cors-max-age</li>
         <li>canary</li><li>canary-by-header</li><li>canary-by-header-value</li><li>canary-weight</li>
         <li>affinity</li><li>session-cookie-name</li><li>session-cookie-max-age</li>
@@ -539,7 +539,7 @@ helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway 
         </div>
         <div class="qa">
           <h3>Is hyperbyte-gateway a drop-in replacement for ingress-nginx?</h3>
-          <p>For Ingress objects that use the 37 supported annotations, yes: the class stays <code>nginx</code> and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example <code>auth-url</code>, <code>custom-http-errors</code>, or <code>ssl-passthrough</code>), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, <code>hyperbyte-gateway audit -f &lt;manifests&gt;</code> lists them for you.</p>
+          <p>For Ingress objects that use the 38 supported annotations, yes: the class stays <code>nginx</code> and the objects don't change. It is not a drop-in for snippet annotations, for annotations it doesn't enforce (for example <code>auth-url</code>, <code>custom-http-errors</code>, or <code>ssl-passthrough</code>), or for Lua plugins. Check your annotations against the list above and test in staging. From the next release, <code>hyperbyte-gateway audit -f &lt;manifests&gt;</code> lists them for you.</p>
         </div>
         <div class="qa">
           <h3>Do I need to change ingressClassName?</h3>
