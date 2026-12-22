@@ -168,6 +168,9 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
     }
     let method = req.method.ok_or(FramingError::BadRequest)?;
     let raw_target = req.path.ok_or(FramingError::BadRequest)?;
+    // As in nginx, a fragment is no part of the request. It is not sent on either: what the
+    // backend sees must be what the route was chosen for.
+    let raw_target = raw_target.split_once('#').map_or(raw_target, |(target, _)| target);
     let version = req.version.ok_or(FramingError::BadRequest)?;
 
     let mut host_header: Option<&str> = None;

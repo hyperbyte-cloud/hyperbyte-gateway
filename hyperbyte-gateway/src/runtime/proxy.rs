@@ -404,7 +404,11 @@ impl ProxyHttp for IngressProxy {
             if timeout { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
         }
         let mut e = e.more_context(format!("Peer: {peer}"));
-        if self.should_retry(session, ctx, timeout) {
+        if session.as_ref().retry_buffer_truncated() {
+            // Pingora no longer has the start of the body: another backend would get the
+            // rest of it and take that for the whole.
+            e.set_retry(false);
+        } else if self.should_retry(session, ctx, timeout) {
             metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         } else if !session.req_header().method.is_idempotent() {
