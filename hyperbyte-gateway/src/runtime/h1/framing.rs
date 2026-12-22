@@ -554,6 +554,10 @@ pub fn normalize_path(raw: &str) -> Result<std::borrow::Cow<'_, str>, FramingErr
             let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) else {
                 return Err(FramingError::BadRequest);
             };
+            // As nginx: no path has a NUL in it, and C programs would stop reading there.
+            if (hi, lo) == (0, 0) {
+                return Err(FramingError::BadRequest);
+            }
             decoded.push((hi * 16 + lo) as u8);
             i += 3;
         } else {

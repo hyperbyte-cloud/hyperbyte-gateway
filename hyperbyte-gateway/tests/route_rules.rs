@@ -444,3 +444,83 @@ fn split_cookies_reach_the_backend_as_one() {
     let seen = origin.received_text().to_lowercase();
     assert!(seen.contains("cookie: a=1; b=2; c=3; d=4\r\n") && seen.matches("cookie:").count() == 1, "{seen}");
 }
+
+#[test]
+fn headers_that_read_as_ours_do_not_reach_the_backend() {
+    // WSGI, Rack and PHP turn X_Real_IP and X-Real-IP into the same variable.
+    let odd = "X_Real_IP: 6.6.6.6\r\nX.Forwarded.For: 6.6.6.6\r\nuser_id: 7\r\nX-Fine: 1\r\n";
+    for underscores in [false, true] {
+        let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+        let make = || {
+            let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443);
+            plan.underscores_in_headers = underscores;
+            plan
+        };
+        for (engine, port) in both_engines(make) {
+            let before = origin.received_text().len();
+            exchange(port, &get("/", odd), WAIT);
+            let seen = origin.received_text()[before..].to_lowercase();
+            assert!(!seen.contains("6.6.6.6") && seen.contains("x-fine: 1"), "{engine}: {seen}");
+            assert_eq!(seen.contains("user_id: 7"), underscores, "{engine}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn refusals_keep_their_cors_headers_and_say_what_is_wrong() {
+    let origin = RecordingOrigin::with_handler(|_, _, _| false);
+    let cors = |more: serde_json::Value| {
+        let mut all = json!({"enable-cors": "true"});
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
+    for (annotations, status) in [
+        (cors(json!({"auth-type": "basic", "auth-realm": "Staff \"only\""})), "401"),
+        (cors(json!({"whitelist-source-range": "10.0.0.0/8"})), "403"),
+        (cors(json!({})), "502"),
+    ] {
+        for (engine, port) in both_engines(|| with_users_if_asked(&annotations, origin.addr())) {
+            let resp = text(&exchange(port, &get("/", "Origin: https://a.com\r\n"), WAIT));
+            assert!(resp.starts_with(&format!("HTTP/1.1 {status}")), "{engine}: {resp}");
+            assert!(resp.to_lowercase().contains("access-control-allow-origin: *"), "{engine} {status}: {resp}");
+            assert!(status != "401" || resp.contains("Basic realm=\"Staff only\""), "{engine}: {resp}");
+        }
+    }
+}
+
+fn with_users_if_asked(annotations: &serde_json::Value, origin: std::net::SocketAddr) -> Plan {
+    let list = ingress("/", annotations.clone(), false);
+    if annotations.get("auth-type").is_some() {
+        with_users(list, origin, "u:p")
+    } else {
+        plan_for_ingresses(list, origin)
+    }
+}
+
+#[test]
+fn small_things_ingress_nginx_does() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let ask = |port: u16, raw: &str| text(&exchange(port, raw.as_bytes(), WAIT));
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", json!({}), false), origin.addr())) {
+        assert!(ask(port, "TRACE / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405"), "{engine}");
+        assert!(text(&exchange(port, &get("/a%00b", ""), WAIT)).starts_with("HTTP/1.1 400"), "{engine}");
+    }
+    for (engine, port) in both_engines(|| with_users(ingress("/", json!({"auth-type": "basic"}), false), origin.addr(), "u:p")) {
+        assert!(text(&exchange(port, &get("/", "Authorization: BASIC dTpw\r\n"), WAIT)).starts_with("HTTP/1.1 200"), "{engine}");
+    }
+    let url = json!({"use-regex": "true", "rewrite-target": "https://b.example/$1"});
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/old/(.*)", url.clone(), false), origin.addr())) {
+        let resp = text(&exchange(port, &get("/old/x%20y?q=1", ""), WAIT));
+        assert!(resp.starts_with("HTTP/1.1 302") && resp.contains("https://b.example/x%20y?q=1\r\n"), "{engine}: {resp}");
+    }
+    let empty = || {
+        let mut plan = plan_for_ingresses(ingress("/", json!({}), false), origin.addr());
+        for handle in plan.backends.values_mut() {
+            *handle = BackendHandle::new(BackendSet::new("none", Vec::new(), LbPolicy::RoundRobin, Protocol::Http));
+        }
+        plan
+    };
+    for (engine, port) in both_engines(empty) {
+        assert!(text(&exchange(port, &get("/", ""), WAIT)).starts_with("HTTP/1.1 503"), "{engine}: no pods");
+    }
+}

@@ -743,7 +743,7 @@ fn make_rule(
     match_index: usize,
     plan: &mut Plan,
 ) -> PathRule {
-    let backend = if backends.groups.is_empty() || backends.groups.iter().all(|(_, addrs)| addrs.is_empty()) {
+    let backend = if backends.groups.is_empty() {
         String::new()
     } else {
         let id = format!("gw/{namespace}/{route_name}/{rule_index}/{match_index}");

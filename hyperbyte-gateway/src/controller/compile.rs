@@ -83,6 +83,8 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     let mut plan = Plan::empty();
     plan.https_port = cfg.https_port;
     apply_configmap(&mut plan, view.config, &mut rejected);
+    // Dropping them is ingress-nginx's rule; the Gateway API has none.
+    plan.underscores_in_headers |= cfg.only_gateway.is_some();
 
     let mut selected = Vec::new();
     let ingresses: &[Ingress] = if cfg.only_gateway.is_some() { &[] } else { view.ingresses };
@@ -151,7 +153,22 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
             plan.default_cert = Some(Arc::new(cert));
         }
     }
+    if cfg.only_gateway.is_none() && plan.default_cert.is_none() {
+        plan.default_cert = placeholder_cert();
+    }
     CompileOutput { plan, rejected, gateway }
+}
+
+/// What clients get for a host without a certificate of its own, when no default one is
+/// configured. A certificate they can click past, and health checks can ignore, beats a
+/// failed handshake.
+fn placeholder_cert() -> Option<Arc<CertifiedKey>> {
+    static CERT: std::sync::OnceLock<Option<Arc<CertifiedKey>>> = std::sync::OnceLock::new();
+    let make = || -> anyhow::Result<CertifiedKey> {
+        let (cert, key) = crate::controller::ca::Ca::generate()?.issue_server(&["placeholder.hyperbyte-gateway.invalid".into()])?;
+        CertifiedKey::from_pem(&cert, &key).map_err(|e| anyhow::anyhow!(e))
+    };
+    CERT.get_or_init(|| make().map(Arc::new).inspect_err(|err| log::error!("placeholder certificate: {err:#}")).ok()).clone()
 }
 
 fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut Vec<String>) {
@@ -164,6 +181,19 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
             log::error!("{msg}");
             rejected.push(msg);
         }
+    }
+    plan.underscores_in_headers = data.get("enable-underscores-in-headers").is_some_and(|v| truthy(v));
+    if data.get("hsts").is_some_and(|v| truthy(v)) {
+        let on = |key: &str, default: bool| data.get(key).map_or(default, |v| truthy(v));
+        let age = data.get("hsts-max-age").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(31_536_000);
+        let mut value = format!("max-age={age}");
+        if on("hsts-include-subdomains", true) {
+            value.push_str("; includeSubDomains");
+        }
+        if on("hsts-preload", false) {
+            value.push_str("; preload");
+        }
+        plan.hsts = Some(value);
     }
     if let Some(v) = data.get("ssl-redirect") {
         plan.ssl_redirect = truthy(v);
@@ -219,6 +249,14 @@ fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) 
 }
 
 /// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
+/// `auth-realm`, safe to put between quotes in a header.
+fn with_realm(mut auth: BasicAuth, ing: &Ingress) -> BasicAuth {
+    if let Some(realm) = annotation(ing, "nginx.ingress.kubernetes.io/auth-realm") {
+        auth.realm = realm.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).collect();
+    }
+    auth
+}
+
 fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
     let kind = annotation(ing, "nginx.ingress.kubernetes.io/auth-type").unwrap_or_default().trim().to_ascii_lowercase();
     if kind.is_empty() {
@@ -236,7 +274,7 @@ fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, S
         .iter()
         .find(|s| s.metadata.namespace.as_deref() == Some(ns) && s.metadata.name.as_deref() == Some(name))
         .and_then(secret_auth)
-        .map(Some)
+        .map(|auth| Some(with_realm(auth, ing)))
         .ok_or_else(|| format!("auth-secret {ns}/{name} is missing or has no `auth` key"))
 }
 
@@ -310,13 +348,14 @@ fn push_ingress(
                 paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, &access, rejected));
             }
         }
-        let mut tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
-        if !tls && !host.is_empty() {
+        // Every host of an Ingress with a tls section is served over HTTPS and redirected to
+        // it, with the default certificate if nothing better is found.
+        let tls = spec.tls.as_ref().is_some_and(|tls| !tls.is_empty());
+        if !tls_hosts.contains(&host) && !host.is_empty() {
             // Not listed under `tls`, or nothing is: any of its certificates that is valid
             // for the host will do, as in ingress-nginx. Wildcards usually come this way.
             if let Some(cert) = certs.iter().find(|cert| cert.covers(&host)) {
                 plan.certs.insert(host.clone(), Arc::clone(cert));
-                tls = true;
             }
         }
         let route = ingress_host(plan, &host);
@@ -341,7 +380,10 @@ fn build_path_rule(
     let use_regex = annotation(ing, "nginx.ingress.kubernetes.io/use-regex").is_some_and(|v| truthy(&v));
     // As in ingress-nginx, a rewrite-target implies use-regex, and either applies to every
     // path type.
-    let rewrites = annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").is_some_and(|target| !target.is_empty() && target != path);
+    let rewrites = annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").is_some_and(|target| {
+        // A Prefix path other than `/` is two nginx locations, so its target always differs.
+        !target.is_empty() && (target != path || path_type == "Prefix" && path != "/")
+    });
     let kind = if use_regex || rewrites {
         match path_regex(path) {
             Ok(re) => PathKind::Regex(re),
@@ -400,7 +442,7 @@ fn finish_rule(
         proxy_ssl_verify: annotation(ing, "nginx.ingress.kubernetes.io/proxy-ssl-verify")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true")),
         canary: None,
-        affinity: affinity_of(ing),
+        affinity: affinity_of(ing, path),
         cors: cors_of(ing),
         whitelist: access.whitelist.clone(),
         auth: access.auth.clone(),
@@ -536,7 +578,9 @@ fn resolve_endpoints(
 ) -> Vec<SocketAddr> {
     let svc =
         view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service));
-    let wanted = service_port(svc, port);
+    let Some(wanted) = service_port(svc, port) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for slice in view.slices {
         if slice.metadata.namespace.as_deref() != Some(namespace) {
@@ -583,26 +627,25 @@ impl WantedPort {
     }
 }
 
-fn service_port(svc: Option<&Service>, backend: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>) -> WantedPort {
+fn service_port(svc: Option<&Service>, backend: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>) -> Option<WantedPort> {
     let asked = || WantedPort { name: backend.and_then(|p| p.name.clone()), number: backend.and_then(|p| p.number) };
     let Some(ports) = svc.and_then(|svc| svc.spec.as_ref()).and_then(|spec| spec.ports.as_ref()) else {
-        return asked();
+        return Some(asked());
     };
     let found = ports.iter().find(|p| match backend {
         Some(b) if b.number.is_some() => Some(p.port) == b.number,
         Some(b) if b.name.is_some() => p.name == b.name,
         _ => true,
     });
-    let Some(found) = found else {
-        return asked();
-    };
+    // A port the Service does not have leads nowhere, whatever the pods listen on.
+    let found = found?;
     let number = match &found.target_port {
         Some(IntOrString::Int(n)) => Some(*n),
         // Each pod decides what the name means; only the slices know.
         Some(IntOrString::String(_)) => None,
         None => Some(found.port),
     };
-    WantedPort { name: Some(found.name.clone().unwrap_or_default()), number }
+    Some(WantedPort { name: Some(found.name.clone().unwrap_or_default()), number })
 }
 
 /// Serve the certificates of `spec.tls` for the hosts listed with them. Returns them all.
@@ -676,7 +719,8 @@ fn index_hosts(plan: &mut Plan) {
     plan.wildcards.sort_by_key(|w| std::cmp::Reverse(w.0.len()));
 }
 
-fn affinity_of(ing: &Ingress) -> Option<Affinity> {
+fn affinity_of(ing: &Ingress, path: &str) -> Option<Affinity> {
+    let plain = path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b));
     let mode = annotation(ing, "nginx.ingress.kubernetes.io/affinity")?;
     if mode != "cookie" {
         return None;
@@ -684,6 +728,8 @@ fn affinity_of(ing: &Ingress) -> Option<Affinity> {
     Some(Affinity {
         cookie: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-name").unwrap_or_else(|| "INGRESSCOOKIE".into()),
         max_age: annotation(ing, "nginx.ingress.kubernetes.io/session-cookie-max-age").and_then(|v| v.parse().ok()),
+        // A pattern is no use as a cookie path.
+        path: if plain { path.to_string() } else { "/".into() },
     })
 }
 
@@ -798,7 +844,7 @@ pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
     }
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let name = ing.metadata.name.clone().unwrap_or_default();
-    let auth = Arc::new(auth);
+    let auth = Arc::new(with_realm(auth, ing));
     let denied = whitelist_of(ing).is_err();
     for host in &mut plan.hosts {
         for path in &mut host.paths {
@@ -814,4 +860,111 @@ pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
 /// Called after [`compile`] so tests can inspect the set.
 pub fn backend_policy(plan: &Plan, id: &str) -> Option<LbPolicy> {
     plan.backends.get(id).map(|h| h.set.load().policy)
+}
+
+/// EndpointSlices for ExternalName Services, from the addresses their names resolve to
+/// (`resolved`, by `namespace/name`), so they are balanced like any other Service.
+pub(crate) fn external_slices(
+    services: &[Service],
+    resolved: &std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+) -> Vec<EndpointSlice> {
+    use k8s_openapi::api::discovery::v1::{Endpoint, EndpointPort};
+    let mut out = Vec::new();
+    for svc in services {
+        let Some(addresses) = resolved.get(&object_name(&svc.metadata)).filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        let ports = svc.spec.as_ref().and_then(|spec| spec.ports.as_deref()).unwrap_or(&[]);
+        let ports = ports.iter().map(|p| {
+            let number = match &p.target_port {
+                Some(IntOrString::Int(n)) if *n > 0 => *n,
+                _ => p.port,
+            };
+            EndpointPort { name: Some(p.name.clone().unwrap_or_default()), port: Some(number), ..Default::default() }
+        });
+        let mut slice = EndpointSlice {
+            endpoints: Some(vec![Endpoint { addresses: addresses.iter().map(ToString::to_string).collect(), ..Default::default() }]),
+            ports: Some(ports.collect()),
+            ..Default::default()
+        };
+        slice.metadata.namespace = svc.metadata.namespace.clone();
+        let label = ("kubernetes.io/service-name".to_string(), svc.metadata.name.clone().unwrap_or_default());
+        slice.metadata.labels = Some([label].into());
+        out.push(slice);
+    }
+    out
+}
+
+/// ExternalName Services that Ingresses use: `namespace/name` and the name to resolve.
+pub(crate) fn external_names(ingresses: &[Ingress], services: &[Service]) -> Vec<(String, String)> {
+    let mut used = HashSet::new();
+    for ing in ingresses {
+        let Some(spec) = &ing.spec else { continue };
+        let paths = spec.rules.iter().flatten().filter_map(|r| r.http.as_ref()).flat_map(|http| &http.paths).map(|p| &p.backend);
+        for backend in paths.chain(&spec.default_backend) {
+            if let Some(svc) = &backend.service {
+                used.insert(format!("{}/{}", ing.metadata.namespace.as_deref().unwrap_or(""), svc.name));
+            }
+        }
+    }
+    let external = services.iter().filter_map(|svc| {
+        let spec = svc.spec.as_ref().filter(|spec| spec.type_.as_deref() == Some("ExternalName"))?;
+        Some((object_name(&svc.metadata), spec.external_name.clone()?))
+    });
+    external.filter(|(id, _)| used.contains(id)).collect()
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn external_name_services_become_endpoints() {
+        let services: Vec<Service> = serde_json::from_value(json!([
+            {"metadata": {"name": "ext", "namespace": "s"}, "spec": {"type": "ExternalName", "externalName": "db.example", "ports": [{"port": 80, "targetPort": 8443}]}},
+            {"metadata": {"name": "unused", "namespace": "s"}, "spec": {"type": "ExternalName", "externalName": "x.example"}},
+            {"metadata": {"name": "plain", "namespace": "s"}, "spec": {"ports": [{"port": 80}]}}
+        ]))
+        .unwrap();
+        let backend =
+            |name: &str| json!({"path": "/", "pathType": "Prefix", "backend": {"service": {"name": name, "port": {"number": 80}}}});
+        let ingress: Ingress =
+            serde_json::from_value(json!({"metadata": {"name": "i", "namespace": "s"}, "spec": {"ingressClassName": "nginx",
+            "rules": [{"host": "a", "http": {"paths": [backend("ext"), backend("plain")]}}]}}))
+            .unwrap();
+        let ingresses = [ingress];
+        assert_eq!(external_names(&ingresses, &services), [("s/ext".to_string(), "db.example".to_string())]);
+        let resolved = [("s/ext".to_string(), vec!["192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap()])].into();
+        let slices = external_slices(&services, &resolved);
+        let view = ClusterView {
+            ingresses: &ingresses,
+            services: &services,
+            slices: &slices,
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        let found: Vec<String> = service_endpoints(&view, "s", "ext", Some(80)).iter().map(ToString::to_string).collect();
+        assert_eq!(found, ["192.0.2.7:8443", "[2001:db8::7]:8443"]);
+    }
+
+    #[test]
+    fn hsts_and_header_names_come_from_the_configmap() {
+        let plan = |data: serde_json::Value| {
+            let config: ConfigMap = serde_json::from_value(json!({"data": data})).unwrap();
+            let mut plan = Plan::empty();
+            apply_configmap(&mut plan, Some(&config), &mut Vec::new());
+            (plan.hsts, plan.underscores_in_headers)
+        };
+        assert_eq!(plan(json!({"ssl-redirect": "true"})), (None, false));
+        assert_eq!(plan(json!({"hsts": "true"})), (Some("max-age=31536000; includeSubDomains".into()), false));
+        let all = json!({"hsts": "true", "hsts-max-age": "60", "hsts-include-subdomains": "false", "hsts-preload": "true", "enable-underscores-in-headers": "true"});
+        assert_eq!(plan(all), (Some("max-age=60; preload".into()), true));
+    }
 }

@@ -75,7 +75,7 @@ struct Exchange {
     next_upstream: NextUpstream,
     tried: Vec<SocketAddr>,
     backend: String,
-    response_headers: Vec<(String, String)>,
+    response_headers: Vec<(&'static str, String)>,
     /// Held for its `Drop`: the request's place under `limit-connections`.
     _limit: Option<LimitSlot>,
     /// Held for its `Drop`: the request counted against its endpoint.
@@ -1098,6 +1098,9 @@ impl Conn {
             return Err(());
         }
         ex.status = status;
+        // CORS and HSTS headers, but no cookie for an endpoint that did not answer.
+        let mut extra = std::mem::take(&mut ex.response_headers);
+        extra.retain(|(name, _)| *name != "set-cookie");
         drop(ex);
         self.inbuf.clear();
         let body = match status {
@@ -1106,7 +1109,7 @@ impl Conn {
             400 => "bad request\n",
             _ => "bad gateway\n",
         };
-        self.local_reply(status, body, &[], true, Instant::now());
+        self.local_reply(status, body, &extra, true, Instant::now());
         Ok(true)
     }
 

@@ -7,9 +7,10 @@ use serde::Serialize;
 pub const PREFIX: &str = "nginx.ingress.kubernetes.io/";
 
 /// Annotations the compiler reads and enforces (suffixes after `PREFIX`).
-pub const ENFORCED: [&str; 37] = [
+pub const ENFORCED: [&str; 38] = [
     "affinity",
     "app-root",
+    "auth-realm",
     "auth-secret",
     "auth-type",
     "backend-protocol",

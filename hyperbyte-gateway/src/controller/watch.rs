@@ -115,6 +115,8 @@ struct Cluster {
     routes: Vec<HTTPRoute>,
     grants: Vec<ReferenceGrant>,
     namespaces: Vec<Namespace>,
+    /// Addresses of the ExternalName Services in use, by `namespace/name`.
+    external: std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
 }
 
 /// List `into`'s kind again if it changed. On failure it stays marked and keeps its items.
@@ -155,6 +157,34 @@ impl Cluster {
         refresh(client, changes, Kind::ReferenceGrant, true, &mut self.grants).await?;
         refresh(client, changes, Kind::Namespace, true, &mut self.namespaces).await?;
         Ok(())
+    }
+}
+
+impl Cluster {
+    /// Look up the ExternalName Services that Ingresses use. This runs with every reconcile,
+    /// at least every 30 s. A name that fails to resolve keeps its last addresses.
+    async fn resolve_external(&mut self) {
+        let names = crate::controller::compile::external_names(&self.ingresses, &self.services);
+        let lookups = names.into_iter().map(|(id, name)| async move {
+            let found = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((name.clone(), 0))).await;
+            let addresses = match found {
+                Ok(Ok(found)) => {
+                    let distinct: std::collections::BTreeSet<_> = found.map(|a| a.ip()).collect();
+                    Ok(distinct.into_iter().collect::<Vec<_>>())
+                }
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(_) => Err("timed out".into()),
+            };
+            (id, name, addresses)
+        });
+        let mut before = std::mem::take(&mut self.external);
+        for (id, name, addresses) in futures_util::future::join_all(lookups).await {
+            let addresses = addresses.unwrap_or_else(|err| {
+                log::warn!("Service {id}: {name}: {err}");
+                before.remove(&id).unwrap_or_default()
+            });
+            self.external.insert(id, addresses);
+        }
     }
 }
 
@@ -235,7 +265,10 @@ impl Controller {
             }
             config = latest;
             let result = match cluster.refresh(&client, &changes).await {
-                Ok(()) => self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await,
+                Ok(()) => {
+                    cluster.resolve_external().await;
+                    self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await
+                }
                 Err(err) => Err(err),
             };
             done = match result {
@@ -259,7 +292,14 @@ impl Controller {
         cluster: &Cluster,
         config: Option<&ConfigMap>,
     ) -> Result<(), anyhow::Error> {
-        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces } = cluster;
+        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external } = cluster;
+        let with_external;
+        let slices = if external.is_empty() {
+            slices
+        } else {
+            with_external = [slices.as_slice(), &crate::controller::compile::external_slices(services, external)].concat();
+            &with_external
+        };
         let default_secret = find_ref(secrets, self.flags.default_ssl_certificate.as_deref())?;
         let cfg = WatchConfig {
             class_name: self.flags.ingress_class.clone(),

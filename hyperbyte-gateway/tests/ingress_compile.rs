@@ -510,8 +510,9 @@ fn an_ingress_finds_its_certificate_as_on_ingress_nginx() {
     ];
     for (name, tls, host, found) in cases {
         let plan = plan_of(&[one_ingress(host, "/", json!({}), tls)], json!({"port": 80}), json!([{"port": 80}]), &secrets);
-        assert_eq!(plan.cert_for(&host.to_lowercase()).is_some(), found, "{name}: certificate");
-        assert_eq!(plan.hosts[0].tls, found, "{name}: redirect to HTTPS");
+        assert_eq!(plan.certs.contains_key(&host.to_lowercase()), found, "{name}: certificate");
+        assert!(plan.cert_for(&host.to_lowercase()).is_some(), "{name}: at least a placeholder");
+        assert!(plan.hosts[0].tls, "{name}: redirect to HTTPS");
     }
 }
 
@@ -531,7 +532,8 @@ fn one_pattern_makes_every_path_of_the_host_a_pattern() {
     assert_eq!(hit(&both, "/api/v1/users").unwrap().0, "/api/v1");
     assert_eq!(hit(&both, "/API/v1").unwrap().0, "/api/v1");
     assert_eq!(hit(&both, "/other").unwrap().0, "/(.*)");
-    // A target equal to the path rewrites nothing, so the host keeps plain prefixes.
+    // An ImplementationSpecific path equal to its target rewrites nothing, so the host keeps
+    // plain prefixes.
     let same = [one_ingress("a", "/foo", rewrite("/foo"), json!([]))];
     assert!(hit(&same, "/foobar").is_none() && hit(&same, "/foo/bar").is_some());
 }

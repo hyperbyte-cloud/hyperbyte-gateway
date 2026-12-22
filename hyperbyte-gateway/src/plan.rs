@@ -306,15 +306,23 @@ pub struct Affinity {
     pub cookie: String,
     /// `session-cookie-max-age`; without it the cookie is a session cookie, as in ingress-nginx.
     pub max_age: Option<u64>,
+    /// The cookie's `Path`: the route's own, as in ingress-nginx.
+    pub path: String,
 }
 
 impl Affinity {
     /// The Set-Cookie value that pins a client to `value` (the chosen endpoint).
-    pub fn set_cookie(&self, value: &str) -> String {
-        match self.max_age {
-            Some(age) => format!("{}={value}; Path=/; HttpOnly; Max-Age={age}", self.cookie),
-            None => format!("{}={value}; Path=/; HttpOnly", self.cookie),
+    /// `secure`: the client came over HTTPS, so the cookie stays there.
+    pub fn set_cookie(&self, value: &str, secure: bool) -> String {
+        let mut out = format!("{}={value}; Path={}", self.cookie, self.path);
+        if secure {
+            out.push_str("; Secure");
         }
+        out.push_str("; HttpOnly");
+        if let Some(age) = self.max_age {
+            out.push_str(&format!("; Max-Age={age}"));
+        }
+        out
     }
 }
 
@@ -374,6 +382,19 @@ impl Cors {
         }
         out
     }
+}
+
+/// Whether a client's header reaches the backend. As on nginx, names with anything but
+/// letters, digits and dashes do not: applications behind CGI-style interfaces (WSGI, Rack,
+/// PHP) read `X_Real_IP` and `X-Real-IP` as one variable, so a client could speak for the
+/// proxy. With `underscores` other names pass, but still none that reads as one of ours.
+pub fn forwards_header(name: &str, underscores: bool) -> bool {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return true;
+    }
+    let ours = ["x-real-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto", "authorization", "host"];
+    let dashed = || name.bytes().map(|b| if b.is_ascii_alphanumeric() { b.to_ascii_lowercase() } else { b'-' });
+    underscores && !ours.iter().any(|known| known.bytes().eq(dashed()))
 }
 
 /// Headers of ours that join the backend's instead of replacing them.
@@ -610,7 +631,10 @@ impl BasicAuth {
 
 /// User and password from an `Authorization: Basic` value.
 fn credentials(header: &str) -> Option<(String, String)> {
-    let encoded = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic "))?;
+    let (scheme, encoded) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
     let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()).ok()?;
     let (user, pass) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
     Some((user.to_string(), pass.to_string()))
@@ -1070,6 +1094,10 @@ pub struct Plan {
     /// ConfigMap `proxy-buffer-size`; ingress-nginx defaults to 4k.
     pub proxy_buffer_size: usize,
     pub https_port: u16,
+    /// ConfigMap `enable-underscores-in-headers`. See [`forwards_header`].
+    pub underscores_in_headers: bool,
+    /// `Strict-Transport-Security` for HTTPS responses, from the ConfigMap's `hsts` keys.
+    pub hsts: Option<String>,
     pub exact_hosts: HashMap<String, Vec<usize>>,
     pub hosts: Vec<HostRoute>,
     /// `(suffix without the star, host index, multi-label)`, longest suffix first.
@@ -1092,6 +1120,8 @@ impl Plan {
             body_limit: 1024 * 1024,
             proxy_buffer_size: 4 * 1024,
             https_port: 443,
+            underscores_in_headers: false,
+            hsts: None,
             exact_hosts: HashMap::new(),
             hosts: Vec::new(),
             wildcards: Vec::new(),
@@ -1273,6 +1303,18 @@ fn push_encoded(out: &mut String, decoded: &str, in_query: bool) {
             out.push(b as char);
         }
     }
+}
+
+/// Where a `rewrite-target` that is a URL sends the client, as nginx's `rewrite` does with
+/// a 302. Only its path takes captures: a client must not choose the host.
+pub fn rewrite_redirect(target: &str, captures: &[String], query: &str) -> Option<String> {
+    let rest = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://"))?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.is_empty() || authority.contains('$') {
+        return None;
+    }
+    let base = &target[..target.len() - path.len()];
+    Some(format!("{base}{}", apply_rewrite(path, captures, query)))
 }
 
 /// The upstream target for `rewrite-target` `target`: `$1`… replaced by captures from the
@@ -1608,6 +1650,32 @@ mod tests {
         assert_eq!(list.allowed(None), None);
         assert_eq!(list.headers(Some("https://evil.com")), [("vary", "Origin".to_string())]);
         assert_eq!(cors("*").allowed(None).as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn header_names_that_could_pass_for_ours_are_dropped() {
+        for (name, strict, relaxed) in [
+            ("X-Real-IP", true, true),
+            ("Accept", true, true),
+            ("X_Real_IP", false, false),
+            ("x_forwarded-for", false, false),
+            ("X.Forwarded.Proto", false, false),
+            ("AUTHORIZATION", true, true),
+            ("user_id", false, true),
+            ("X.Trace", false, true),
+        ] {
+            assert_eq!(forwards_header(name, false), strict, "{name}");
+            assert_eq!(forwards_header(name, true), relaxed, "{name} with underscores on");
+        }
+    }
+
+    #[test]
+    fn a_rewrite_to_a_url_is_a_redirect() {
+        let caps = ["".to_string(), "a b".to_string()];
+        assert_eq!(rewrite_redirect("https://b.example/$1", &caps, "x=1").as_deref(), Some("https://b.example/a%20b?x=1"));
+        assert_eq!(rewrite_redirect("http://b.example", &caps, "").as_deref(), Some("http://b.example/"));
+        assert_eq!(rewrite_redirect("https://$1/x", &caps, ""), None);
+        assert_eq!(rewrite_redirect("/$1", &caps, ""), None);
     }
 
     #[test]

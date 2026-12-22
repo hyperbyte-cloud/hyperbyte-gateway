@@ -32,7 +32,7 @@ pub(crate) struct ProxyTarget {
     pub addr: SocketAddr,
     /// Complete upstream request head, body framing headers included.
     pub head: Vec<u8>,
-    pub response_headers: Vec<(String, String)>,
+    pub response_headers: Vec<(&'static str, String)>,
     pub limit: Option<LimitSlot>,
     pub inflight: Option<InFlight>,
     pub metrics: Arc<RouteMetrics>,
@@ -67,9 +67,17 @@ pub(crate) fn dispatch(
     can_handoff: bool,
 ) -> Action {
     let mut route = metrics::unmatched();
-    let action = decide(plan, req, client_ip, local_ip, secure, can_handoff, &mut route);
-    if let Action::Reply { status, .. } = &action {
+    let mut headers = Vec::new();
+    let mut action = decide(plan, req, client_ip, local_ip, secure, can_handoff, &mut route, &mut headers);
+    if let Action::Reply { status, extra, .. } = &mut action {
         route.count(*status);
+        // Refusals carry them too: without CORS headers a script cannot tell a 401 from a
+        // network error.
+        for (name, value) in headers {
+            if !extra.iter().any(|(have, _)| *have == name) {
+                extra.push((name, value));
+            }
+        }
     }
     action
 }
@@ -82,7 +90,15 @@ fn decide<'a>(
     secure: bool,
     can_handoff: bool,
     route: &mut &'a Arc<RouteMetrics>,
+    ours: &mut Vec<(&'static str, String)>,
 ) -> Action {
+    if let Some(hsts) = plan.hsts.as_ref().filter(|_| secure) {
+        ours.push(("strict-transport-security", hsts.clone()));
+    }
+    if req.method.eq_ignore_ascii_case("TRACE") {
+        // It would echo the request, cookies included, back to a script.
+        return reply(405, "method not allowed\n");
+    }
     let Ok(path) = normalize_path(req.path) else {
         return reply(400, "bad request\n");
     };
@@ -106,6 +122,9 @@ fn decide<'a>(
     };
     let head_limit = rule.and_then(|r| r.proxy_buffer_size).unwrap_or(plan.proxy_buffer_size);
     let origin = header_value(&header_refs, "origin");
+    if let Some(cors) = rule.and_then(|r| r.cors.as_ref()) {
+        ours.extend(cors.headers(origin));
+    }
     // The order is nginx's. Redirects and CORS preflights come first (rewrite phase), so
     // nobody is asked for a password over cleartext; then rate limits (preaccess), so they
     // slow down password guessing; then allow lists and passwords (access).
@@ -120,10 +139,9 @@ fn decide<'a>(
                 return Action::Reply { status: 302, body: "", extra: vec![("location", format!("{scheme}://{}{root}", req.host))] };
             }
         }
-        if req.method.eq_ignore_ascii_case("OPTIONS") {
-            if let Some(cors) = rule.cors.as_ref().filter(|cors| cors.allowed(origin).is_some()) {
-                return Action::Reply { status: 204, body: "", extra: cors.headers(origin) };
-            }
+        let allowed = rule.cors.as_ref().is_some_and(|cors| cors.allowed(origin).is_some());
+        if allowed && req.method.eq_ignore_ascii_case("OPTIONS") {
+            return reply(204, "");
         }
     }
     // A connection that is already HTTPS is never redirected to HTTPS.
@@ -181,7 +199,6 @@ fn decide<'a>(
         return Action::Reply { status, body: "", extra: vec![("location", loc)] };
     }
     let mut backend_id = found.backend_id.as_str();
-    let mut response_headers = Vec::new();
     let mut use_canary = None;
     if let Some(rule) = rule {
         if let Some(canary) = &rule.canary {
@@ -191,9 +208,6 @@ fn decide<'a>(
                 backend_id = canary.backend.as_str();
                 *route = &canary.metrics;
             }
-        }
-        if let Some(cors) = &rule.cors {
-            response_headers.extend(cors.headers(origin).into_iter().map(|(k, v)| (k.to_string(), v)));
         }
     }
     if backend_id.is_empty() {
@@ -211,6 +225,9 @@ fn decide<'a>(
     if set.refuses() {
         return reply(500, "no backend\n");
     }
+    if let Some(location) = rule.and_then(|r| plan::rewrite_redirect(r.rewrite.as_deref()?, &found.captures, req.query)) {
+        return Action::Reply { status: 302, body: "", extra: vec![("location", location)] };
+    }
     let target = match rule.and_then(|r| r.rewrite.as_deref()) {
         Some(rewrite) => plan::apply_rewrite(rewrite, &found.captures, req.query),
         None => req.target.to_string(),
@@ -219,19 +236,19 @@ fn decide<'a>(
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
     let hash = hash_material(set.policy, req, &client);
     let Some(index) = set.select(hash.as_deref(), &[], sticky) else {
-        return reply(502, "no backend\n");
+        return reply(503, "no backend\n");
     };
     let addr = set.endpoints[index].addr;
     if let Some(affinity) = rule.and_then(|r| r.affinity.as_ref()) {
         // Also when the endpoint in the cookie is gone: the client settles on this one.
         if sticky != Some(addr) {
-            response_headers.push(("set-cookie".into(), affinity.set_cookie(&addr.to_string())));
+            ours.push(("set-cookie", affinity.set_cookie(&addr.to_string(), secure)));
         }
     }
     Action::Proxy(ProxyTarget {
         addr,
         head: build_head(req, &target, rule, &client, plan, secure),
-        response_headers,
+        response_headers: std::mem::take(ours),
         limit,
         inflight: set.track(index),
         metrics: Arc::clone(route),
@@ -256,7 +273,7 @@ fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>
         ("X-Forwarded-Port", port),
         ("X-Forwarded-Proto", proto),
     ];
-    write_head(req, target, rule, extra)
+    write_head(req, target, rule, extra, plan.underscores_in_headers)
 }
 
 /// The client's own request for Pingora, which matches the route again and applies all of
@@ -271,10 +288,17 @@ fn handoff_head(req: &RequestHead<'_>, client: IpAddr, canary: Option<bool>, sec
     if let Some(hit) = canary {
         extra.push(("X-Hb-Canary", if hit { "1" } else { "0" }));
     }
-    write_head(req, req.target, None, extra)
+    // Pingora drops the header names that should not pass.
+    write_head(req, req.target, None, extra, true)
 }
 
-fn write_head<'a>(req: &'a RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, extra: Vec<(&'a str, &'a str)>) -> Vec<u8> {
+fn write_head<'a>(
+    req: &'a RequestHead<'_>,
+    target: &str,
+    rule: Option<&plan::PathRule>,
+    extra: Vec<(&'a str, &'a str)>,
+    underscores: bool,
+) -> Vec<u8> {
     use crate::runtime::h1::framing::write_request_head;
     let length;
     let mut extra: Vec<(&str, &str)> = extra;
@@ -294,7 +318,11 @@ fn write_head<'a>(req: &'a RequestHead<'_>, target: &str, rule: Option<&plan::Pa
     let host = [("Host", req.host.as_bytes())];
     // ingress-nginx does not pass basic-auth credentials to the upstream.
     let strip_auth = rule.is_some_and(|r| r.auth.is_some());
-    let keep = |name: &str| !name.eq_ignore_ascii_case("host") && !(strip_auth && name.eq_ignore_ascii_case("authorization"));
+    let keep = |name: &str| {
+        !name.eq_ignore_ascii_case("host")
+            && !(strip_auth && name.eq_ignore_ascii_case("authorization"))
+            && plan::forwards_header(name, underscores)
+    };
     let mods = rule.map(|r| &r.request_headers).filter(|m| !(m.set.is_empty() && m.add.is_empty() && m.remove.is_empty()));
     match mods {
         None => {
