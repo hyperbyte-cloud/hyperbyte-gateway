@@ -105,6 +105,7 @@ impl ProxyHttp for IngressProxy {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let plan = Arc::clone(&ctx.plan);
+        join_cookies(session.req_header_mut());
         fill_request(session, ctx);
         // The port-80 engine hands requests over a local Unix socket and names the client
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
@@ -151,7 +152,7 @@ impl ProxyHttp for IngressProxy {
         let gateway = session
             .downstream_session
             .server_addr()
-            .and_then(|addr| addr.as_inet().map(|sock| sock.ip()))
+            .and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
             .and_then(|ip| plan.gateway_for(ip));
         let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &header_refs) else {
             return respond(session, 404, "not found\n").await.map(|_| true);
@@ -544,6 +545,22 @@ fn path_rule<'a>(plan: &'a Plan, ctx: &Ctx) -> Option<&'a PathRule> {
     plan.hosts.get(ctx.host_idx)?.paths.get(idx)
 }
 
+/// HTTP/2 clients may split `Cookie` into several fields; RFC 9113 has a proxy join them
+/// for HTTP/1.1, where applications expect one.
+fn join_cookies(req: &mut RequestHeader) {
+    let crumbs: Vec<&[u8]> = req.headers.get_all("cookie").iter().map(|v| v.as_bytes()).collect();
+    if crumbs.len() < 2 {
+        return;
+    }
+    let joined = crumbs.join(&b"; "[..]);
+    if let Err(err) = http::HeaderValue::from_bytes(&joined)
+        .map_err(|e| e.to_string())
+        .and_then(|v| req.insert_header("cookie", v).map_err(|e| e.to_string()))
+    {
+        log::debug!("joining cookies: {err}");
+    }
+}
+
 fn fill_request(session: &Session, ctx: &mut Ctx) {
     let req = session.req_header();
     ctx.host = req
@@ -559,7 +576,7 @@ fn fill_request(session: &Session, ctx: &mut Ctx) {
 }
 
 fn client_ip(session: &Session) -> Option<std::net::IpAddr> {
-    session.client_addr().and_then(|addr| addr.as_inet().map(|sock| sock.ip()))
+    session.client_addr().and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
 }
 
 fn header(req: &mut RequestHeader, name: &'static str, value: &str) -> Result<()> {

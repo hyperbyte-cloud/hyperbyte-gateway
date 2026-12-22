@@ -38,6 +38,21 @@ impl CertifiedKey {
         let key = PKey::private_key_from_pem(key_pem).map_err(|e| e.to_string())?;
         Ok(Self { leaf, chain, key })
     }
+
+    /// Whether the certificate is valid for `host`: by its DNS names, or its common name
+    /// when it has none. `*.example.com` covers one label.
+    pub fn covers(&self, host: &str) -> bool {
+        let matches = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            name == host || name.strip_prefix("*.").is_some_and(|suffix| host_matches_wildcard(host, suffix, false))
+        };
+        let names: Vec<String> = self.leaf.subject_alt_names().iter().flatten().filter_map(|n| n.dnsname().map(str::to_string)).collect();
+        if !names.is_empty() {
+            return names.iter().any(|name| matches(name));
+        }
+        let common = self.leaf.subject_name().entries_by_nid(openssl::nid::Nid::COMMONNAME);
+        common.filter_map(|entry| entry.data().to_string().ok()).any(|name| matches(&name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +129,7 @@ pub struct RequestRedirect {
 /// `path` is the request's path as the client sent it, still percent-encoded.
 pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query: &str, matched_prefix: &str) -> (u16, String) {
     let scheme = redir.scheme.as_deref().unwrap_or("http");
-    let name = redir.hostname.as_deref().unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    let name = redir.hostname.as_deref().unwrap_or_else(|| host_name(host));
     let new_path = match &redir.path {
         Some(RedirectPath::Full(full)) => ensure_slash(full),
         Some(RedirectPath::Prefix(repl)) => {
@@ -131,9 +146,17 @@ pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query:
     (redir.status, loc)
 }
 
+/// The name in a `Host` header, without its port: `a.example`, `10.0.0.1` or `[::1]`.
+pub fn host_name(host: &str) -> &str {
+    match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or(host),
+    }
+}
+
 /// Where an HTTP request for `target` (path and query as sent) goes on HTTPS.
 pub fn https_location(plan: &Plan, host: &str, target: &str) -> String {
-    let name = host.split(':').next().unwrap_or(host);
+    let name = host_name(host);
     let port = if plan.https_port == 443 { String::new() } else { format!(":{}", plan.https_port) };
     format!("https://{name}{port}{target}")
 }
@@ -367,7 +390,7 @@ impl Default for Cors {
                 .into(),
             expose_headers: String::new(),
             max_age: "1728000".into(),
-            allow_credentials: false,
+            allow_credentials: true,
         }
     }
 }
@@ -945,14 +968,22 @@ impl BackendSet {
                 pool.into_iter().min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?
             }
             LbPolicy::Hash(_) => {
-                let key = hash_key.unwrap_or(b"");
-                let h = fnv1a(key);
-                pool[h as usize % pool.len()]
+                // Rendezvous hashing: each key ranks the endpoints and takes the first. When
+                // one comes or goes, only the keys that rank it first move.
+                let key = fnv1a(hash_key.unwrap_or(b""));
+                pool.into_iter().max_by_key(|i| mix(key ^ fnv1a(self.endpoints[*i].addr.to_string().as_bytes())))?
             }
             LbPolicy::RoundRobin => pool[self.cursor.fetch_add(1, Ordering::Relaxed) % pool.len()],
         };
         Some(index)
     }
+}
+
+/// Spread the bits of `x` (the SplitMix64 finaliser), so similar inputs rank differently.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1097,7 +1128,9 @@ impl Plan {
 
     /// `gateway` is `namespace/name`. `None` searches every table. An empty owner is Ingress and stays visible.
     pub fn find_host_on(&self, gateway: Option<&str>, host: &str) -> Option<usize> {
-        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        // `a.example.` names the same host as `a.example`.
+        let name = host_name(host);
+        let host = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if let Some(indexes) = self.exact_hosts.get(&host) {
             if let Some(idx) = self.pick(indexes, gateway) {
                 return Some(idx);
@@ -1575,6 +1608,40 @@ mod tests {
         assert_eq!(list.allowed(None), None);
         assert_eq!(list.headers(Some("https://evil.com")), [("vary", "Origin".to_string())]);
         assert_eq!(cors("*").allowed(None).as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn hashing_moves_only_the_keys_of_what_changed() {
+        let addrs: Vec<SocketAddr> = (1..=10).map(|i| SocketAddr::from(([10, 0, 0, i], 80))).collect();
+        let pick = |addrs: &[SocketAddr], key: u32| {
+            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(HashKey::RemoteAddr), Protocol::Http);
+            addrs[set.select(Some(&key.to_be_bytes()), &[], None).unwrap()]
+        };
+        let before: Vec<SocketAddr> = (0..2000).map(|key| pick(&addrs, key)).collect();
+        for addr in &addrs {
+            let share = before.iter().filter(|a| *a == addr).count();
+            assert!((130..=270).contains(&share), "{addr} has {share} of 2000 keys");
+        }
+        let fewer: Vec<SocketAddr> = addrs[..9].to_vec();
+        for (key, was) in before.iter().enumerate() {
+            if *was != addrs[9] {
+                assert_eq!(pick(&fewer, key as u32), *was, "key {key} had no reason to move");
+            }
+        }
+    }
+
+    #[test]
+    fn host_names_lose_their_port_and_trailing_dot() {
+        for (host, name) in
+            [("a.example", "a.example"), ("a.example:80", "a.example"), ("[::1]:8080", "[::1]"), ("[::1]", "[::1]"), ("", "")]
+        {
+            assert_eq!(host_name(host), name);
+        }
+        let plan = crate::static_plan("a.example", "/", vec!["127.0.0.1:1".parse().unwrap()], 443);
+        for host in ["a.example.", "A.example.:80"] {
+            assert!(match_request(&plan, host, "/").is_some(), "{host}");
+        }
+        assert_eq!(https_location(&plan, "[::1]:8080", "/x"), "https://[::1]/x");
     }
 
     #[test]

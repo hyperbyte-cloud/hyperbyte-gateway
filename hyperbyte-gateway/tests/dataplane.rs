@@ -281,12 +281,13 @@ fn data_plane_serves_what_the_controller_pushes_without_api_access() {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let ca = Ca::generate().unwrap();
+    let ca_pem = ca.cert_pem().unwrap();
     let store = push::Store::default();
     store.publish(std::collections::HashMap::from([("gw/web-hyperbyte".to_string(), snapshot)]));
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", config_port))).unwrap();
     rt.spawn(push::serve(
         listener,
-        ca.issue_server(&["localhost".into()]).unwrap(),
+        move || ca.issue_server(&["localhost".into()]),
         store,
         std::sync::Arc::new(OneDataPlane),
         Default::default(),
@@ -306,7 +307,7 @@ fn data_plane_serves_what_the_controller_pushes_without_api_access() {
         // No KUBECONFIG and no in-cluster token: any API call would fail.
         .env_remove("KUBECONFIG")
         .env("KUBERNETES_SERVICE_HOST", "")
-        .env(push::CA_ENV, String::from_utf8(ca.cert_pem().unwrap()).unwrap())
+        .env(push::CA_ENV, String::from_utf8(ca_pem).unwrap())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

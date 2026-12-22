@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use hyperbyte_gateway::controller::{backend_policy, compile, ClusterView, WatchConfig};
-use hyperbyte_gateway::plan::{match_request, LbPolicy};
+use hyperbyte_gateway::plan::{match_request, LbPolicy, Plan};
 use k8s_openapi::api::core::v1::{Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::Ingress;
@@ -424,4 +424,114 @@ fn ingresses_may_reach_one_service_port_in_different_ways() {
     assert_eq!(used("/plain"), ("shop/web/80".to_string(), Protocol::Http, LbPolicy::RoundRobin));
     assert_eq!(used("/grpc"), ("shop/web/80/grpc".to_string(), Protocol::Grpc, LbPolicy::RoundRobin));
     assert_eq!(used("/least"), ("shop/web/80/least_conn".to_string(), Protocol::Http, LbPolicy::LeastConn));
+}
+
+fn one_ingress(host: &str, path: &str, annotations: serde_json::Value, tls: serde_json::Value) -> Ingress {
+    serde_json::from_value(serde_json::json!({
+        "metadata": {"name": format!("i{}", path.len()), "namespace": "shop", "annotations": annotations},
+        "spec": {"ingressClassName": "nginx", "tls": tls, "rules": [{"host": host, "http": {"paths": [
+            {"path": path, "pathType": "ImplementationSpecific", "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}
+    }))
+    .unwrap()
+}
+
+fn plan_of(ingresses: &[Ingress], service_port: serde_json::Value, slice_ports: serde_json::Value, secrets: &[Secret]) -> Plan {
+    let service: Service =
+        serde_json::from_value(serde_json::json!({"metadata": {"name": "web", "namespace": "shop"}, "spec": {"ports": [service_port]}}))
+            .unwrap();
+    let slice: EndpointSlice = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": "web-1", "namespace": "shop", "labels": {"kubernetes.io/service-name": "web"}},
+        "addressType": "IPv4", "endpoints": [{"addresses": ["10.0.0.1"]}], "ports": slice_ports}))
+    .unwrap();
+    let view = ClusterView {
+        ingresses,
+        services: &[service],
+        slices: &[slice],
+        secrets,
+        config: None,
+        default_secret: None,
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    compile(&WatchConfig::default(), &view).plan
+}
+
+#[test]
+fn a_service_port_finds_the_pods_port() {
+    use serde_json::json;
+    let cases = [
+        ("named target, unnamed port", json!({"port": 80, "targetPort": "http"}), json!([{"name": "", "port": 8080}]), Some(8080)),
+        ("the same, name left out", json!({"port": 80, "targetPort": "http"}), json!([{"port": 8080}]), Some(8080)),
+        ("numbered target, unnamed port", json!({"port": 80, "targetPort": 8080}), json!([{"name": "", "port": 8080}]), Some(8080)),
+        ("no target", json!({"port": 80}), json!([{"name": "", "port": 80}]), Some(80)),
+        (
+            "named port among others",
+            json!({"name": "web", "port": 80, "targetPort": "x"}),
+            json!([{"name": "admin", "port": 1}, {"name": "web", "port": 9}]),
+            Some(9),
+        ),
+        ("hand-written slice", json!({"name": "web", "port": 80, "targetPort": "x"}), json!([{"name": "other", "port": 9}]), Some(9)),
+        (
+            "no way to tell",
+            json!({"name": "web", "port": 80, "targetPort": "x"}),
+            json!([{"name": "a", "port": 1}, {"name": "b", "port": 2}]),
+            None,
+        ),
+    ];
+    for (name, service, slice, want) in cases {
+        let plan = plan_of(&[one_ingress("a", "/", json!({}), json!([]))], service, slice, &[]);
+        let set = plan.backends.values().next().unwrap().set.load();
+        assert_eq!(set.endpoints.first().map(|e| e.addr.port()), want, "{name}");
+    }
+}
+
+#[test]
+fn an_ingress_finds_its_certificate_as_on_ingress_nginx() {
+    use base64::Engine;
+    use serde_json::json;
+    let secret = |name: &str, dns: &str| -> Secret {
+        let (crt, key) = hyperbyte_gateway::controller::ca::Ca::generate().unwrap().issue_server(&[dns.into()]).unwrap();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        serde_json::from_value(json!({"metadata": {"name": name, "namespace": "shop"}, "type": "kubernetes.io/tls",
+            "data": {"tls.crt": b64(&crt), "tls.key": b64(&key)}}))
+        .unwrap()
+    };
+    let secrets = [secret("wild", "*.example.com"), secret("other", "other.test")];
+    let cases = [
+        ("wildcard in tls.hosts", json!([{"hosts": ["*.example.com"], "secretName": "wild"}]), "app.example.com", true),
+        ("tls without hosts", json!([{"secretName": "other"}, {"secretName": "wild"}]), "App.example.com", true),
+        ("listed host", json!([{"hosts": ["app.example.com"], "secretName": "wild"}]), "app.example.com", true),
+        ("two labels under the wildcard", json!([{"secretName": "wild"}]), "a.b.example.com", false),
+        ("the bare domain", json!([{"secretName": "wild"}]), "example.com", false),
+        ("a certificate for something else", json!([{"secretName": "other"}]), "app.example.com", false),
+    ];
+    for (name, tls, host, found) in cases {
+        let plan = plan_of(&[one_ingress(host, "/", json!({}), tls)], json!({"port": 80}), json!([{"port": 80}]), &secrets);
+        assert_eq!(plan.cert_for(&host.to_lowercase()).is_some(), found, "{name}: certificate");
+        assert_eq!(plan.hosts[0].tls, found, "{name}: redirect to HTTPS");
+    }
+}
+
+#[test]
+fn one_pattern_makes_every_path_of_the_host_a_pattern() {
+    use serde_json::json;
+    let rewrite = |target: &str| json!({"nginx.ingress.kubernetes.io/rewrite-target": target});
+    let hit = |ingresses: &[Ingress], path: &str| {
+        let plan = plan_of(ingresses, json!({"port": 80}), json!([{"port": 80}]), &[]);
+        match_request(&plan, "a", path).map(|m| (plan.hosts[m.host_idx].paths[m.path_idx.unwrap()].path_label.clone(), m.captures))
+    };
+    // rewrite-target alone is enough, without use-regex.
+    let (_, captures) = hit(&[one_ingress("a", "/x(/|$)(.*)", rewrite("/$2"), json!([]))], "/x/foo/bar").unwrap();
+    assert_eq!(captures[2], "foo/bar");
+    // A longer plain path of another Ingress still comes before a catch-all pattern.
+    let both = [one_ingress("a", "/(.*)", rewrite("/$1"), json!([])), one_ingress("a", "/api/v1", json!({}), json!([]))];
+    assert_eq!(hit(&both, "/api/v1/users").unwrap().0, "/api/v1");
+    assert_eq!(hit(&both, "/API/v1").unwrap().0, "/api/v1");
+    assert_eq!(hit(&both, "/other").unwrap().0, "/(.*)");
+    // A target equal to the path rewrites nothing, so the host keeps plain prefixes.
+    let same = [one_ingress("a", "/foo", rewrite("/foo"), json!([]))];
+    assert!(hit(&same, "/foobar").is_none() && hit(&same, "/foo/bar").is_some());
 }

@@ -127,6 +127,7 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
             route.paths.push(rule);
         }
     }
+    plan.hosts.iter_mut().for_each(enforce_regex);
     let only: Vec<crate::controller::gateway::Gateway> = match &cfg.only_gateway {
         Some(id) => view
             .gateways
@@ -249,6 +250,26 @@ fn ingress_host<'a>(plan: &'a mut Plan, host: &str) -> &'a mut HostRoute {
     &mut plan.hosts[at]
 }
 
+/// As ingress-nginx: one pattern on a host makes every path of the host a pattern, so all
+/// of them are tried longest first. Otherwise `/(.*)` would beat a plain `/api/v1`.
+fn enforce_regex(host: &mut HostRoute) {
+    if !host.gateway.is_empty() || !host.paths.iter().any(|rule| matches!(rule.kind, PathKind::Regex(_))) {
+        return;
+    }
+    for rule in &mut host.paths {
+        if let PathKind::Prefix(path) | PathKind::Exact(path) = &rule.kind {
+            if let Ok(re) = path_regex(path) {
+                rule.kind = PathKind::Regex(re);
+            }
+        }
+    }
+}
+
+/// `location ~* "^/path"`: from the start of the path, ignoring case.
+fn path_regex(path: &str) -> Result<regex::Regex, regex::Error> {
+    RegexBuilder::new(&format!("^(?:{path})")).case_insensitive(true).build()
+}
+
 fn push_ingress(
     plan: &mut Plan,
     view: &ClusterView<'_>,
@@ -263,7 +284,7 @@ fn push_ingress(
         None => return,
     };
     let tls_hosts = tls_host_set(spec);
-    install_certs(plan, view, &namespace, spec);
+    let certs = install_certs(plan, view, &namespace, spec);
 
     let access = access_of(view, ing, rejected);
     let default_rule = spec.default_backend.as_ref().map(|backend| {
@@ -289,7 +310,15 @@ fn push_ingress(
                 paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, &access, rejected));
             }
         }
-        let tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
+        let mut tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
+        if !tls && !host.is_empty() {
+            // Not listed under `tls`, or nothing is: any of its certificates that is valid
+            // for the host will do, as in ingress-nginx. Wildcards usually come this way.
+            if let Some(cert) = certs.iter().find(|cert| cert.covers(&host)) {
+                plan.certs.insert(host.clone(), Arc::clone(cert));
+                tls = true;
+            }
+        }
         let route = ingress_host(plan, &host);
         route.paths.extend(paths);
         route.tls |= tls;
@@ -310,10 +339,11 @@ fn build_path_rule(
     rejected: &mut Vec<String>,
 ) -> PathRule {
     let use_regex = annotation(ing, "nginx.ingress.kubernetes.io/use-regex").is_some_and(|v| truthy(&v));
-    // use-regex applies to every path type. As in ingress-nginx (`location ~* "^/path"`) a
-    // pattern matches from the start of the path and ignores case.
-    let kind = if use_regex {
-        match RegexBuilder::new(&format!("^(?:{path})")).case_insensitive(true).build() {
+    // As in ingress-nginx, a rewrite-target implies use-regex, and either applies to every
+    // path type.
+    let rewrites = annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").is_some_and(|target| !target.is_empty() && target != path);
+    let kind = if use_regex || rewrites {
+        match path_regex(path) {
             Ok(re) => PathKind::Regex(re),
             Err(err) => {
                 rejected.push(format!("{namespace}/{ingress_name} regex {path}: {err}"));
@@ -506,7 +536,7 @@ fn resolve_endpoints(
 ) -> Vec<SocketAddr> {
     let svc =
         view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service));
-    let (port_name, port_number) = service_port(svc, port);
+    let wanted = service_port(svc, port);
     let mut out = Vec::new();
     for slice in view.slices {
         if slice.metadata.namespace.as_deref() != Some(namespace) {
@@ -516,19 +546,8 @@ fn resolve_endpoints(
         if svc_label != Some(service) {
             continue;
         }
-        let slice_port = slice.ports.as_ref().and_then(|ports| {
-            ports.iter().find(|p| {
-                if let Some(name) = &port_name {
-                    return p.name.as_deref() == Some(name.as_str());
-                }
-                if let Some(number) = port_number {
-                    return p.port == Some(number);
-                }
-                true
-            })
-        });
-        let number = slice_port.and_then(|p| p.port).or(port_number);
-        let Some(number) = number else { continue };
+        let ports = slice.ports.as_deref().unwrap_or(&[]);
+        let Some(number) = wanted.in_slice(ports) else { continue };
         for ep in slice.endpoints.as_deref().unwrap_or(&[]) {
             let ready = ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true);
             if !ready {
@@ -546,17 +565,28 @@ fn resolve_endpoints(
     out
 }
 
-fn service_port(
-    svc: Option<&Service>,
-    backend: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>,
-) -> (Option<String>, Option<i32>) {
-    let Some(svc) = svc else {
-        let number = backend.and_then(|p| p.number);
-        return (backend.and_then(|p| p.name.clone()), number);
-    };
-    let ports = svc.spec.as_ref().and_then(|s| s.ports.as_ref());
-    let Some(ports) = ports else {
-        return (None, backend.and_then(|p| p.number));
+/// How to find a Service port in an EndpointSlice.
+struct WantedPort {
+    /// The Service port's name. Slices carry it too, as an empty string when it has none.
+    name: Option<String>,
+    /// The pod's port, when the Service gives a number.
+    number: Option<i32>,
+}
+
+impl WantedPort {
+    fn in_slice(&self, ports: &[k8s_openapi::api::discovery::v1::EndpointPort]) -> Option<i32> {
+        let by_name = self.name.as_ref().and_then(|name| ports.iter().find(|p| p.name.as_deref().unwrap_or("") == name));
+        let by_number = || self.number.and_then(|number| ports.iter().find(|p| p.port == Some(number)));
+        // Slices written by hand may name ports as they like; one port leaves no doubt.
+        let only = || ports.first().filter(|_| ports.len() == 1);
+        by_name.or_else(by_number).or_else(only).and_then(|p| p.port).or(self.number.filter(|_| ports.is_empty()))
+    }
+}
+
+fn service_port(svc: Option<&Service>, backend: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>) -> WantedPort {
+    let asked = || WantedPort { name: backend.and_then(|p| p.name.clone()), number: backend.and_then(|p| p.number) };
+    let Some(ports) = svc.and_then(|svc| svc.spec.as_ref()).and_then(|spec| spec.ports.as_ref()) else {
+        return asked();
     };
     let found = ports.iter().find(|p| match backend {
         Some(b) if b.number.is_some() => Some(p.port) == b.number,
@@ -564,20 +594,26 @@ fn service_port(
         _ => true,
     });
     let Some(found) = found else {
-        return (None, backend.and_then(|p| p.number));
+        return asked();
     };
     let number = match &found.target_port {
         Some(IntOrString::Int(n)) => Some(*n),
-        _ => Some(found.port),
+        // Each pod decides what the name means; only the slices know.
+        Some(IntOrString::String(_)) => None,
+        None => Some(found.port),
     };
-    (found.name.clone(), number)
+    WantedPort { name: Some(found.name.clone().unwrap_or_default()), number }
 }
 
-fn install_certs(plan: &mut Plan, view: &ClusterView<'_>, namespace: &str, spec: &k8s_openapi::api::networking::v1::IngressSpec) {
-    let Some(tls_list) = spec.tls.as_ref() else {
-        return;
-    };
-    for tls in tls_list {
+/// Serve the certificates of `spec.tls` for the hosts listed with them. Returns them all.
+fn install_certs(
+    plan: &mut Plan,
+    view: &ClusterView<'_>,
+    namespace: &str,
+    spec: &k8s_openapi::api::networking::v1::IngressSpec,
+) -> Vec<Arc<CertifiedKey>> {
+    let mut certs = Vec::new();
+    for tls in spec.tls.iter().flatten() {
         let Some(secret_name) = tls.secret_name.as_ref() else {
             continue;
         };
@@ -595,7 +631,9 @@ fn install_certs(plan: &mut Plan, view: &ClusterView<'_>, namespace: &str, spec:
         for host in tls.hosts.as_deref().unwrap_or(&[]) {
             plan.certs.insert(host.to_ascii_lowercase(), Arc::clone(&cert));
         }
+        certs.push(cert);
     }
+    certs
 }
 
 pub(crate) fn secret_cert(secret: &Secret) -> Option<CertifiedKey> {
@@ -673,8 +711,8 @@ fn cors_of(ing: &Ingress) -> Option<Cors> {
     if let Some(v) = annotation(ing, "nginx.ingress.kubernetes.io/cors-max-age") {
         cors.max_age = v;
     }
-    if annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-credentials").is_some_and(|v| truthy(&v)) {
-        cors.allow_credentials = true;
+    if let Some(v) = annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-credentials") {
+        cors.allow_credentials = truthy(&v);
     }
     Some(cors)
 }

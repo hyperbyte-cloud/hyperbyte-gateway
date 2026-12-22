@@ -39,9 +39,18 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_renewing(Duration::from_secs(3600), Arc::default())
+}
+
+/// `issued` counts the certificates.
+fn server_renewing(renew_after: Duration, issued: Arc<std::sync::atomic::AtomicUsize>) -> Server {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let ca = Ca::generate().unwrap();
-    let identity = ca.issue_server(&["config.test".into()]).unwrap();
+    let ca_pem = ca.cert_pem().unwrap();
+    let issue = move || {
+        issued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ca.issue_server(&["config.test".into()])
+    };
     let store = Store::default();
     let port = support::free_port();
     let listener = rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port))).unwrap();
@@ -49,9 +58,10 @@ fn server() -> Server {
         wait_for_entry: Duration::from_millis(300),
         heartbeat: Duration::from_millis(200),
         max_stream: Duration::from_secs(60),
+        renew_after,
     };
-    rt.spawn(push::serve(listener, identity, store.clone(), Arc::new(Fixed), opts));
-    Server { port, ca: ca.cert_pem().unwrap(), store, _rt: rt }
+    rt.spawn(push::serve(listener, issue, store.clone(), Arc::new(Fixed), opts));
+    Server { port, ca: ca_pem, store, _rt: rt }
 }
 
 fn subscription(s: &Server, token: &str, ca: &[u8]) -> Subscription {
@@ -159,4 +169,22 @@ fn the_token_is_never_sent_to_an_untrusted_server() {
     assert!(receive(sub, 1, None).is_err());
     let bytes = got.join().unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("web-token"));
+}
+
+#[test]
+fn the_server_certificate_is_renewed_without_a_restart() {
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = server_renewing(Duration::from_millis(50), Arc::clone(&issued));
+    s.store.publish([("gw/web-hyperbyte".to_string(), snapshot("web"))].into());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(80));
+        let mut got = false;
+        let _ = rt.block_on(push::stream_once(&subscription(&s, "web-token", &s.ca), |_| {
+            got = true;
+            false
+        }));
+        assert!(got, "the renewed certificate is trusted");
+    }
+    assert_eq!(issued.load(std::sync::atomic::Ordering::SeqCst), 4, "one at the start, one per late connection");
 }

@@ -220,7 +220,8 @@ impl Conn {
         now: Instant,
     ) -> io::Result<Self> {
         let _ = client.set_nodelay(true);
-        let local_ip = client.local_addr().ok().map(|a| a.ip());
+        let peer = super::net::canonical(peer);
+        let local_ip = client.local_addr().ok().map(|a| a.ip().to_canonical());
         registry.register(&mut client, Token(slot), Interest::READABLE | Interest::WRITABLE)?;
         let client = if opts.tls.is_some() { ClientIo::Sniff(client) } else { ClientIo::Plain(client) };
         Ok(Self {
@@ -247,6 +248,11 @@ impl Conn {
     /// The backend connection in use, for the event loop to close with the client.
     pub(super) fn upstream(&self) -> Option<usize> {
         self.up
+    }
+
+    /// Between requests, with nothing of the next one here yet.
+    pub(super) fn is_idle(&self) -> bool {
+        matches!(self.state, State::Head) && self.inbuf.is_empty() && self.client_backlog() == 0
     }
 
     /// Record readiness of the client's socket.
@@ -539,7 +545,7 @@ impl Conn {
             Ok(None) => return Ok(false),
             Ok(Some(head)) => head,
         };
-        let last_allowed = self.requests + 1 >= self.opts.keepalive_requests;
+        let last_allowed = self.requests + 1 >= self.opts.keepalive_requests || self.opts.drain.started();
         let client_close = !head.keep_alive || last_allowed;
         let has_body = head.body != BodyKind::None;
         let head_len = head.head_len;

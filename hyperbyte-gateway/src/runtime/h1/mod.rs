@@ -8,7 +8,7 @@ mod conn;
 pub(crate) mod dispatch;
 mod event_loop;
 pub mod framing;
-mod net;
+pub(crate) mod net;
 mod pool;
 
 use std::path::PathBuf;
@@ -39,6 +39,8 @@ pub struct ServeOptions {
     pub send_timeout: Duration,
     /// ingress-nginx `keep-alive-requests`.
     pub keepalive_requests: u32,
+    /// Tells the workers that the process is about to stop.
+    pub drain: Arc<crate::runtime::Drain>,
 }
 
 impl std::fmt::Debug for ServeOptions {
@@ -67,6 +69,7 @@ impl Default for ServeOptions {
             keepalive_timeout: Duration::from_secs(75),
             send_timeout: Duration::from_secs(60),
             keepalive_requests: 1000,
+            drain: Arc::default(),
         }
     }
 }

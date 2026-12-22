@@ -419,3 +419,28 @@ fn an_unusable_backends_share_is_500_on_both_engines() {
         assert_eq!(failed, 5, "{engine}");
     }
 }
+
+#[test]
+fn both_engines_answer_over_ipv6_and_name_ipv4_clients_plainly() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return;
+    }
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let make = || plan_for_ingresses(ingress("/", json!({"whitelist-source-range": "127.0.0.0/8, ::1"}), false), origin.addr());
+    let port = start_fast(make());
+    let mut six = std::net::TcpStream::connect(("::1", port)).unwrap();
+    six.write_all(&get("/six", "")).unwrap();
+    assert!(text(&read_until_quiet(&mut six)).starts_with("HTTP/1.1 200"));
+    assert!(text(&exchange(port, &get("/four", ""), WAIT)).starts_with("HTTP/1.1 200"), "an IPv4 allow list still matches");
+    let seen = origin.received_text();
+    assert!(seen.contains("X-Forwarded-For: ::1\r\n") && seen.contains("X-Forwarded-For: 127.0.0.1\r\n"), "{seen}");
+}
+
+#[test]
+fn split_cookies_reach_the_backend_as_one() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let port = start_pingora(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
+    exchange(port, &get("/", "Cookie: a=1\r\nCookie: b=2; c=3\r\nCookie: d=4\r\n"), WAIT);
+    let seen = origin.received_text().to_lowercase();
+    assert!(seen.contains("cookie: a=1; b=2; c=3; d=4\r\n") && seen.matches("cookie:").count() == 1, "{seen}");
+}

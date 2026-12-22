@@ -24,7 +24,7 @@ use pingora::tls::ssl::{AlpnError, SslAcceptor, SslMethod};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::plan::Plan;
-use crate::runtime::{AccessLog, DynamicCerts, IngressProxy};
+use crate::runtime::{AccessLog, Drain, DynamicCerts, IngressProxy};
 
 /// Name of the service; also the name of its threads.
 pub const SERVICE_NAME: &str = "HTTP/2 handoff";
@@ -48,21 +48,27 @@ pub struct H2Service {
     app: Arc<HttpProxy<IngressProxy>>,
     acceptor: Arc<SslAcceptor>,
     certs: Arc<DynamicCerts>,
+    drain: Arc<Drain>,
 }
 
 /// A connected sender and service.
-pub fn h2_handoff(plan: Arc<ArcSwap<Plan>>, access: Option<AccessLog>, conf: &Arc<ServerConf>) -> anyhow::Result<(H2Sender, H2Service)> {
+pub fn h2_handoff(
+    plan: Arc<ArcSwap<Plan>>,
+    access: Option<AccessLog>,
+    conf: &Arc<ServerConf>,
+    drain: Arc<Drain>,
+) -> anyhow::Result<(H2Sender, H2Service)> {
     let (tx, rx) = unbounded_channel();
     let app = Arc::new(pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access }));
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
     b.set_alpn_select_callback(|_, offered| pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK));
-    let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }) };
+    let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }), drain };
     Ok((H2Sender(tx), service))
 }
 
 #[async_trait]
 impl BackgroundService for H2Service {
-    async fn start(&self, shutdown: ShutdownWatch) {
+    async fn start(&self, _: ShutdownWatch) {
         let Some(mut rx) = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
@@ -78,7 +84,7 @@ impl BackgroundService for H2Service {
             // Pingora would send it GOAWAY at once. Marking it seen serves the connection
             // until the process exits, as the HTTP/1 engine does; connections from before
             // SIGTERM still get the change and close gracefully.
-            let mut shutdown = shutdown.clone();
+            let mut shutdown = self.drain.watch();
             shutdown.borrow_and_update();
             // The task registers the socket with the runtime it runs on, so every read
             // and write of this connection happens on that one thread.

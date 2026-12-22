@@ -109,11 +109,18 @@ pub struct ServeOptions {
     pub wait_for_entry: Duration,
     pub heartbeat: Duration,
     pub max_stream: Duration,
+    /// How long a server certificate is used before a new one is issued. They last a year.
+    pub renew_after: Duration,
 }
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { wait_for_entry: Duration::from_secs(10), heartbeat: Duration::from_secs(15), max_stream: Duration::from_secs(600) }
+        ServeOptions {
+            wait_for_entry: Duration::from_secs(10),
+            heartbeat: Duration::from_secs(15),
+            max_stream: Duration::from_secs(600),
+            renew_after: Duration::from_secs(30 * 86_400),
+        }
     }
 }
 
@@ -133,17 +140,36 @@ fn acceptor(identity: &(Vec<u8>, Vec<u8>)) -> anyhow::Result<SslAcceptor> {
 }
 
 /// Serve the config channel on `listener` with the server certificate chain and key in
-/// `identity` (PEM). Runs until the task is dropped.
-pub async fn serve(listener: TcpListener, identity: (Vec<u8>, Vec<u8>), store: Store, auth: Arc<dyn Authenticator>, opts: ServeOptions) {
-    let acceptor = match acceptor(&identity) {
-        Ok(a) => Arc::new(a),
+/// `issue` returns (PEM). Runs until the task is dropped.
+pub async fn serve(
+    listener: TcpListener,
+    issue: impl Fn() -> anyhow::Result<(Vec<u8>, Vec<u8>)>,
+    store: Store,
+    auth: Arc<dyn Authenticator>,
+    opts: ServeOptions,
+) {
+    let fresh = || issue().and_then(|identity| acceptor(&identity)).map(Arc::new);
+    let mut acceptor = match fresh() {
+        Ok(acceptor) => acceptor,
         Err(err) => {
             log::error!("config channel TLS: {err:#}");
             return;
         }
     };
+    let mut issued = Instant::now();
     loop {
-        let Ok((sock, peer)) = listener.accept().await else { continue };
+        let Ok((sock, peer)) = listener.accept().await else {
+            // Out of file descriptors, most likely: do not spin.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if issued.elapsed() >= opts.renew_after {
+            match fresh() {
+                Ok(renewed) => acceptor = renewed,
+                Err(err) => log::error!("config channel certificate not renewed: {err:#}"),
+            }
+            issued = Instant::now();
+        }
         let (acceptor, store, auth) = (Arc::clone(&acceptor), store.clone(), Arc::clone(&auth));
         tokio::spawn(async move {
             if let Err(err) = connection(sock, &acceptor, &store, auth.as_ref(), opts).await {

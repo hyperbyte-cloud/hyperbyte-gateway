@@ -476,17 +476,17 @@ async fn start_config_channel(client: &Client, flags: &Flags) -> PushState {
     loop {
         let result: anyhow::Result<PushState> = async {
             let ca = ensure_ca(client, ns).await?;
-            let identity = ca.issue_server(&[host.clone(), format!("{host}.cluster.local")])?;
-            let listener = tokio::net::TcpListener::bind(("0.0.0.0", flags.config_port)).await?;
+            let names = [host.clone(), format!("{host}.cluster.local")];
+            let ca_pem = String::from_utf8(ca.cert_pem()?)?;
+            let listener = crate::listen_everywhere(flags.config_port).await?;
             tokio::spawn(push::serve(
                 listener,
-                identity,
+                move || ca.issue_server(&names),
                 store.clone(),
                 Arc::new(push::TokenReviewer::new(client.clone())),
                 push::ServeOptions::default(),
             ));
             log::info!("config channel listening on :{} as {host}", flags.config_port);
-            let ca_pem = String::from_utf8(ca.cert_pem()?)?;
             Ok(PushState {
                 store: store.clone(),
                 endpoint: ControllerEndpoint { address: format!("{host}:{}", flags.config_port), ca_pem },

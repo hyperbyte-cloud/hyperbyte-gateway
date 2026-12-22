@@ -31,6 +31,7 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
     let mut scratch = vec![0u8; 64 * 1024];
     let mut next_tick = Instant::now() + TICK;
     let mut accept_pending = false;
+    let mut accept_failed = false;
     let mut dead = Vec::new();
     loop {
         let timeout = if accept_pending { Duration::ZERO } else { next_tick.saturating_duration_since(Instant::now()) };
@@ -93,8 +94,11 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
                         break;
                     }
                     Err(err) => {
-                        log::debug!("accept: {err}");
+                        // Out of file descriptors, most likely. The connection stays queued and
+                        // raises no new event, so try again at the next tick.
+                        log::warn!("accept: {err}");
                         accept_pending = false;
+                        accept_failed = true;
                         break;
                     }
                 }
@@ -102,15 +106,17 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
         }
         if now >= next_tick {
             next_tick = now + TICK;
+            accept_pending |= std::mem::take(&mut accept_failed);
+            let close_idle = opts.drain.closing_idle();
             for (slot, conn) in conns.iter_mut() {
-                if !isolate(|| conn.on_tick(poll.registry(), &mut pool, now, &snapshot, &mut scratch)) {
+                if close_idle && conn.is_idle() || !isolate(|| conn.on_tick(poll.registry(), &mut pool, now, &snapshot, &mut scratch)) {
                     dead.push(slot);
                 }
             }
             close_dead(&mut conns, &mut pool, &mut dead);
             pool.expire(now);
-            pool.publish(conns.len());
         }
+        pool.publish(conns.len());
     }
 }
 
