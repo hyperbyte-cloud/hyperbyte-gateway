@@ -38,7 +38,7 @@ fn start(plan: Plan) -> u16 {
     let port = free_port();
     let shared = share(plan);
     let opts = ServeOptions { tls: Some(tls_acceptor(Arc::clone(&shared)).unwrap()), ..ServeOptions::default() };
-    serve_http_with(shared, port, 1, opts);
+    serve_http_with(shared, port, 1, opts).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(std::time::Instant::now() < deadline, "no listener on {port}");

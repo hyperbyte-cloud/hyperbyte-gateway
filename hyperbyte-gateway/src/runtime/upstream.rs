@@ -11,22 +11,31 @@ pub struct PeerChoice {
     pub inflight: Option<InFlight>,
 }
 
-pub fn choose_endpoint(set: &BackendSet, session: &Session, tried: &[SocketAddr], sticky: Option<SocketAddr>) -> Option<PeerChoice> {
-    let key = hash_material(set, session);
+/// `client` is the client's address without its port: the same client keeps its endpoint.
+pub fn choose_endpoint(
+    set: &BackendSet,
+    session: &Session,
+    host: &str,
+    client: &str,
+    tried: &[SocketAddr],
+    sticky: Option<SocketAddr>,
+) -> Option<PeerChoice> {
+    let key = hash_material(set, session, host, client);
     let index = set.select(key.as_deref(), tried, sticky)?;
     Some(PeerChoice { addr: set.endpoints[index].addr, inflight: set.track(index) })
 }
 
-fn hash_material(set: &BackendSet, session: &Session) -> Option<Vec<u8>> {
+/// The same bytes as the HTTP/1 engine hashes, so both send a client to the same endpoint.
+fn hash_material(set: &BackendSet, session: &Session, host: &str, client: &str) -> Option<Vec<u8>> {
     let key = match set.policy {
         crate::plan::LbPolicy::Hash(key) => key,
         _ => return None,
     };
-    let req = session.req_header();
+    let uri = &session.req_header().uri;
     let bytes = match key {
-        HashKey::RequestUri => req.uri.to_string().into_bytes(),
-        HashKey::Host => req.headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("").as_bytes().to_vec(),
-        HashKey::RemoteAddr => session.client_addr().map(|a| a.to_string().into_bytes()).unwrap_or_default(),
+        HashKey::RequestUri => uri.path_and_query().map_or("/", |pq| pq.as_str()).as_bytes().to_vec(),
+        HashKey::Host => host.as_bytes().to_vec(),
+        HashKey::RemoteAddr => client.as_bytes().to_vec(),
     };
     Some(bytes)
 }

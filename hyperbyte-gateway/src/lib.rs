@@ -1,5 +1,8 @@
 //! Ingress controller and Pingora data plane that succeeds community ingress-nginx.
 
+// A panic is for bugs, and the compiler can rule most of those out: handle the case instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod audit;
 pub mod controller;
 pub mod health;

@@ -307,9 +307,15 @@ fn program_listener(
         let route_ns = route.metadata.namespace.clone().unwrap_or_default();
         let route_name = route.metadata.name.clone().unwrap_or_default();
         let generation = route.metadata.generation.unwrap_or(0);
-        let Some(attachment) = attachment_for(view, listener, route, gw_ns, gw_name) else {
+        let Some(mut attachment) = attachment_for(view, listener, route, gw_ns, gw_name) else {
             continue;
         };
+        let unsupported = unsupported(route);
+        if let (true, Some((message, true))) = (attachment.accepted, &unsupported) {
+            attachment.accepted = false;
+            attachment.reason = "UnsupportedValue".into();
+            attachment.message = message.clone();
+        }
         let mut conditions = vec![condition(
             "Accepted",
             if attachment.accepted { "True" } else { "False" },
@@ -321,6 +327,9 @@ fn program_listener(
             let (refs_ok, refs_reason, refs_message) =
                 install_route(plan, view, route, &route_ns, &route_name, &format!("{gw_ns}/{gw_name}"), &attachment.hosts, cert.as_ref());
             conditions.push(condition("ResolvedRefs", if refs_ok { "True" } else { "False" }, &refs_reason, &refs_message, generation));
+            if let Some((message, _)) = &unsupported {
+                conditions.push(condition("PartiallyInvalid", "True", "UnsupportedValue", message, generation));
+            }
             attached += 1;
         } else {
             conditions.push(condition("ResolvedRefs", "True", "ResolvedRefs", "not attached", generation));
@@ -514,24 +523,28 @@ fn host_matches_wildcard(host: &str, suffix: &str) -> bool {
     !label.is_empty()
 }
 
+#[derive(Default)]
 struct BackendPlan {
     resolved: bool,
     reason: String,
     message: String,
     program: bool,
     groups: Vec<(u32, Vec<SocketAddr>)>,
+    /// Weight of the references that did not resolve. Their share of requests gets a 500.
+    refused: u32,
     service: String,
 }
 
 fn resolve_rule(view: &ClusterView<'_>, route_ns: &str, rule: &HTTPRouteRule) -> BackendPlan {
     let mut groups = Vec::new();
     let mut service = String::new();
+    let mut refused = 0u32;
     let mut resolved = true;
     let mut reason = "ResolvedRefs".to_string();
     let mut message = "backend refs resolved".to_string();
     let refs = rule.backend_refs.as_deref().unwrap_or(&[]);
     if refs.is_empty() {
-        return BackendPlan { resolved: true, reason, message, program: true, groups, service };
+        return BackendPlan { resolved: true, reason, message, program: true, groups, refused, service };
     }
     for backend in refs {
         match resolve_one(view, route_ns, backend) {
@@ -545,10 +558,15 @@ fn resolve_rule(view: &ClusterView<'_>, route_ns: &str, rule: &HTTPRouteRule) ->
                 resolved = false;
                 reason = failure.0;
                 message = failure.1;
+                refused = refused.saturating_add(ref_weight(backend));
             }
         }
     }
-    BackendPlan { resolved, reason, message, program: true, groups, service }
+    BackendPlan { resolved, reason, message, program: true, groups, refused, service }
+}
+
+fn ref_weight(backend: &HTTPBackendRef) -> u32 {
+    u32::try_from(backend.weight.unwrap_or(1)).unwrap_or(0)
 }
 
 fn resolve_one(
@@ -575,7 +593,7 @@ fn resolve_one(
     if !service_has_port(view, &namespace, &name, backend.port) {
         return Err(("BackendNotFound".into(), format!("service {namespace}/{name} port is missing")));
     }
-    let weight = backend.weight.unwrap_or(1).max(0) as u32;
+    let weight = ref_weight(backend);
     let addrs = service_endpoints(view, &namespace, &name, backend.port);
     Ok((weight, addrs, name))
 }
@@ -631,22 +649,25 @@ fn install_route(
             "/",
             route_ns,
             route_name,
-            "",
+            &BackendPlan::default(),
             Vec::new(),
             HeaderMod::default(),
             None,
-            &[],
             0,
             0,
             plan,
         ));
     }
     for (index, rule) in rules.iter().enumerate() {
-        let backends = resolve_rule(view, route_ns, rule);
+        let mut backends = resolve_rule(view, route_ns, rule);
+        if !unsupported_filters(rule).is_empty() {
+            // Serving without the filter would be wrong in a way nobody notices.
+            backends.groups.clear();
+        }
         if !backends.resolved {
             resolved = false;
-            reason = backends.reason;
-            message = backends.message;
+            reason = std::mem::take(&mut backends.reason);
+            message = std::mem::take(&mut backends.message);
         }
         if !backends.program {
             continue;
@@ -660,11 +681,10 @@ fn install_route(
                 "/",
                 route_ns,
                 route_name,
-                &backends.service,
+                &backends,
                 Vec::new(),
                 headers_mod,
                 redirect,
-                &backends.groups,
                 index,
                 0,
                 plan,
@@ -682,11 +702,10 @@ fn install_route(
                 &label,
                 route_ns,
                 route_name,
-                &backends.service,
+                &backends,
                 headers,
                 headers_mod.clone(),
                 redirect.clone(),
-                &backends.groups,
                 index,
                 match_index,
                 plan,
@@ -716,26 +735,25 @@ fn make_rule(
     label: &str,
     namespace: &str,
     route_name: &str,
-    service: &str,
+    backends: &BackendPlan,
     headers: Vec<(String, String)>,
     request_headers: HeaderMod,
     redirect: Option<RequestRedirect>,
-    groups: &[(u32, Vec<SocketAddr>)],
     rule_index: usize,
     match_index: usize,
     plan: &mut Plan,
 ) -> PathRule {
-    let backend = if groups.is_empty() || groups.iter().all(|(_, addrs)| addrs.is_empty()) {
+    let backend = if backends.groups.is_empty() || backends.groups.iter().all(|(_, addrs)| addrs.is_empty()) {
         String::new()
     } else {
         let id = format!("gw/{namespace}/{route_name}/{rule_index}/{match_index}");
         if !plan.backends.contains_key(&id) {
-            let set = BackendSet::from_groups(id.clone(), groups.to_vec(), LbPolicy::RoundRobin, Protocol::Http);
+            let set = BackendSet::from_groups(id.clone(), backends.groups.clone(), backends.refused, LbPolicy::RoundRobin, Protocol::Http);
             plan.backends.insert(id.clone(), BackendHandle::new(set));
         }
         id
     };
-    let service = if service.is_empty() { route_name } else { service };
+    let service = if backends.service.is_empty() { route_name } else { &backends.service };
     PathRule {
         kind,
         path_label: label.to_string(),
@@ -776,6 +794,40 @@ fn path_kind(item: &HTTPRouteMatch) -> (PathKind, String) {
     } else {
         (PathKind::Prefix(value.clone()), value)
     }
+}
+
+/// Filters this controller does not implement, by name.
+fn unsupported_filters(rule: &HTTPRouteRule) -> Vec<String> {
+    let of_rule =
+        rule.filters.iter().flatten().map(|f| f.type_.as_str()).filter(|t| !["RequestRedirect", "RequestHeaderModifier"].contains(t));
+    let of_backends = rule.backend_refs.iter().flatten().filter(|b| b.filters.as_ref().is_some_and(|f| !f.is_empty()));
+    of_rule.map(|t| format!("filter {t}")).chain(of_backends.map(|_| "filters on a backendRef".to_string())).collect()
+}
+
+/// What of a route is not served as written: a message, and whether nothing is left of it.
+fn unsupported(route: &HTTPRoute) -> Option<(String, bool)> {
+    let rules = route.spec.rules.as_deref().unwrap_or(&[]);
+    let mut notes = Vec::new();
+    let mut lost = 0;
+    for (index, rule) in rules.iter().enumerate() {
+        let filters = unsupported_filters(rule);
+        let matches = rule.matches.as_deref().unwrap_or(&[]);
+        let dropped = matches.iter().filter(|m| !match_is_core(m)).count();
+        if !filters.is_empty() {
+            notes.push(format!("rule {} answers 500: {} not supported", index + 1, filters.join(", ")));
+        }
+        if dropped > 0 {
+            notes.push(format!(
+                "rule {} loses {dropped} of {} matches: only exact headers and plain paths are supported",
+                index + 1,
+                matches.len()
+            ));
+        }
+        if !filters.is_empty() || (dropped > 0 && dropped == matches.len()) {
+            lost += 1;
+        }
+    }
+    (!notes.is_empty()).then(|| (format!("Dropped Rule: {}", notes.join("; ")), lost == rules.len()))
 }
 
 fn match_is_core(item: &HTTPRouteMatch) -> bool {
@@ -1180,6 +1232,7 @@ pub struct HTTPBackendRef {
     pub namespace: Option<String>,
     pub port: Option<i32>,
     pub weight: Option<i32>,
+    pub filters: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

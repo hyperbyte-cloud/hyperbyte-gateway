@@ -72,24 +72,22 @@ impl Default for ServeOptions {
 }
 
 /// Serve cleartext HTTP/1 on `port` with `threads` workers and default options.
-pub fn serve(plan: Arc<ArcSwap<Plan>>, port: u16, threads: usize) {
-    serve_with(plan, port, threads, ServeOptions::default());
+pub fn serve(plan: Arc<ArcSwap<Plan>>, port: u16, threads: usize) -> std::io::Result<()> {
+    serve_with(plan, port, threads, ServeOptions::default())
 }
 
-pub fn serve_with(plan: Arc<ArcSwap<Plan>>, port: u16, threads: usize, opts: ServeOptions) {
+pub fn serve_with(plan: Arc<ArcSwap<Plan>>, port: u16, threads: usize, opts: ServeOptions) -> std::io::Result<()> {
     let opts = Arc::new(opts);
     for i in 0..threads.max(1) {
         let plan = Arc::clone(&plan);
         let opts = Arc::clone(&opts);
-        std::thread::Builder::new()
-            .name(format!("http-{i}"))
-            .spawn(move || {
-                if let Err(err) = event_loop::run(&plan, port, &opts) {
-                    log::error!("http worker {i}: {err}");
-                }
-            })
-            .expect("spawn http worker");
+        std::thread::Builder::new().name(format!("http-{i}")).spawn(move || {
+            if let Err(err) = event_loop::run(&plan, port, &opts) {
+                log::error!("http worker {i}: {err}");
+            }
+        })?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

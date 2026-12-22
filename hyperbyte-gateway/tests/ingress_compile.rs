@@ -135,8 +135,8 @@ fn rejects_snippets_and_applies_annotations() {
     assert!(rule.cors.is_some());
     assert_eq!(rule.whitelist.len(), 1);
     assert!(rule.affinity.is_some());
-    assert_eq!(backend_policy(&out.plan, "shop/web/80"), Some(LbPolicy::LeastConn));
-    let set = out.plan.backends["shop/web/80"].set.load();
+    assert_eq!(backend_policy(&out.plan, &rule.backend), Some(LbPolicy::LeastConn));
+    let set = out.plan.backends[&rule.backend].set.load();
     assert!(set.protocol.tls());
     let _secret: Secret = obj(serde_json::json!({
         "metadata": {"name": "unused", "namespace": "shop"},
@@ -289,7 +289,7 @@ fn enable_cors_is_the_ingress_nginx_annotation() {
     )
     .plan;
     let cors = plan.hosts[0].paths[0].cors.as_ref().expect("enable-cors must turn CORS on");
-    assert_eq!(cors.allow_origin, "https://a.example");
+    assert_eq!(cors.allow_origins, ["https://a.example"]);
 }
 
 #[test]
@@ -385,4 +385,43 @@ fn regex_paths_match_from_the_start_ignoring_case_longest_first() {
     assert_eq!(label("/public/admin"), None);
     assert_eq!(label("/x/people"), None, "every alternative is anchored");
     assert_eq!(label("/admin/users").as_deref(), Some("/admin/users|/people"));
+}
+
+#[test]
+fn ingresses_may_reach_one_service_port_in_different_ways() {
+    let ingress = |name: &str, annotations: serde_json::Value| -> Ingress {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "namespace": "shop", "annotations": annotations},
+            "spec": {"ingressClassName": "nginx", "rules": [{"host": "x.example", "http": {"paths": [
+                {"path": format!("/{name}"), "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}
+        }))
+        .unwrap()
+    };
+    let view = ClusterView {
+        ingresses: &[
+            ingress("plain", serde_json::json!({})),
+            ingress("grpc", serde_json::json!({"nginx.ingress.kubernetes.io/backend-protocol": "GRPC"})),
+            ingress("least", serde_json::json!({"nginx.ingress.kubernetes.io/load-balance": "least_conn"})),
+        ],
+        services: &[],
+        slices: &[],
+        secrets: &[],
+        config: None,
+        default_secret: None,
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    let plan = compile(&WatchConfig::default(), &view).plan;
+    let used = |path: &str| {
+        let hit = hyperbyte_gateway::plan::match_request(&plan, "x.example", path).unwrap();
+        let set = plan.backends[&hit.backend_id].set.load();
+        (hit.backend_id, set.protocol, set.policy)
+    };
+    use hyperbyte_gateway::plan::Protocol;
+    assert_eq!(used("/plain"), ("shop/web/80".to_string(), Protocol::Http, LbPolicy::RoundRobin));
+    assert_eq!(used("/grpc"), ("shop/web/80/grpc".to_string(), Protocol::Grpc, LbPolicy::RoundRobin));
+    assert_eq!(used("/least"), ("shop/web/80/least_conn".to_string(), Protocol::Http, LbPolicy::LeastConn));
 }

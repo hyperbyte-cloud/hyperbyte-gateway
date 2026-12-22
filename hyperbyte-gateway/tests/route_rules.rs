@@ -314,3 +314,108 @@ fn both_engines_say_504_for_a_backend_that_is_too_slow() {
         assert!(resp.starts_with("HTTP/1.1 504"), "{resp}");
     }
 }
+
+fn both_engines(make: impl Fn() -> Plan) -> [(&'static str, u16); 2] {
+    [("http/1", start_fast(make())), ("pingora", start_pingora(make()))]
+}
+
+fn set_backend(plan: &mut Plan, set: BackendSet) {
+    for handle in plan.backends.values_mut() {
+        handle.set.store(Arc::new(BackendSet::new("x", set.endpoints.iter().map(|e| e.addr).collect(), set.policy, set.protocol)));
+    }
+}
+
+#[test]
+fn rate_limits_slow_down_password_guessing() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let annotations = json!({"auth-type": "basic", "limit-rpm": "5", "limit-burst-multiplier": "1"});
+    for (engine, port) in both_engines(|| with_users(ingress("/", annotations.clone(), false), origin.addr(), "u:p")) {
+        let answers: Vec<String> =
+            (0..20).map(|_| text(&exchange(port, &get("/", "Authorization: Basic dTp4\r\n"), WAIT))[9..12].to_string()).collect();
+        assert_eq!(answers.iter().filter(|a| *a == "401").count(), 6, "{engine}: {answers:?}");
+        assert!(answers[6..].iter().all(|a| a == "429"), "{engine}: {answers:?}");
+    }
+}
+
+#[test]
+fn a_handed_off_request_is_limited_once() {
+    let origin = TlsOrigin::start(&temp_dir("limit-origin"));
+    let annotations = json!({"backend-protocol": "HTTPS", "limit-rpm": "5", "limit-burst-multiplier": "1", "limit-connections": "1"});
+    let port = start_both("limit-once", || plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr));
+    let answers: Vec<String> = (0..8).map(|_| text(&exchange(port, &get("/", ""), WAIT))[9..12].to_string()).collect();
+    assert_eq!(answers, ["200", "200", "200", "200", "200", "200", "429", "429"]);
+    // Only the handoff socket may say a request was admitted.
+    let direct = start_pingora(plan_for_ingresses(ingress("/", annotations, false), origin.addr));
+    let spoofed = (0..8).filter(|_| text(&exchange(direct, &get("/", "X-Hb-Admitted: 1\r\n"), WAIT)).starts_with("HTTP/1.1 200")).count();
+    assert_eq!(spoofed, 6);
+}
+
+#[test]
+fn hashing_by_client_or_host_is_the_same_on_both_engines() {
+    use hyperbyte_gateway::plan::HashKey;
+    for key in [HashKey::RemoteAddr, HashKey::Host, HashKey::RequestUri] {
+        let origins: Vec<_> = (0..5).map(|_| RecordingOrigin::start(vec![OK2.to_vec()])).collect();
+        let addrs: Vec<_> = origins.iter().map(|o| o.addr()).collect();
+        let make = || {
+            let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![addrs[0]], 443);
+            set_backend(&mut plan, BackendSet::new("x", addrs.clone(), LbPolicy::Hash(key), Protocol::Http));
+            plan
+        };
+        for (_, port) in both_engines(make) {
+            for _ in 0..10 {
+                exchange(port, &get("/same?q=1", ""), WAIT);
+            }
+        }
+        let used: Vec<usize> = origins.iter().map(|o| o.received_text().matches("GET /same").count()).filter(|n| *n > 0).collect();
+        assert_eq!(used, [20], "{key:?}: one endpoint for all");
+    }
+}
+
+#[test]
+fn affinity_settles_on_a_new_endpoint_and_leaves_the_apps_cookies() {
+    let origin = RecordingOrigin::start(vec![b"HTTP/1.1 200 OK\r\nSet-Cookie: app=1\r\nContent-Length: 2\r\n\r\nok".to_vec()]);
+    let make = || plan_for_ingresses(ingress("/", json!({"affinity": "cookie", "session-cookie-name": "pin"}), false), origin.addr());
+    for (engine, port) in both_engines(make) {
+        let gone = text(&exchange(port, &get("/", "Cookie: pin=10.255.0.1:80\r\n"), WAIT)).to_lowercase();
+        assert!(gone.contains(&format!("set-cookie: pin={}", origin.addr())), "{engine}: {gone}");
+        assert!(gone.contains("set-cookie: app=1"), "{engine}: {gone}");
+        let pinned = text(&exchange(port, &get("/", &format!("Cookie: pin={}\r\n", origin.addr())), WAIT)).to_lowercase();
+        assert!(!pinned.contains("pin=") && pinned.contains("app=1"), "{engine}: {pinned}");
+    }
+}
+
+#[test]
+fn cors_names_the_asking_origin_once() {
+    let origin = RecordingOrigin::start(vec![
+        b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nVary: Accept\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+    ]);
+    let annotations = json!({"enable-cors": "true", "cors-allow-origin": "https://a.com, https://b.com"});
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr())) {
+        let ask = |method: &str, from: &str| {
+            let raw = format!("{method} / HTTP/1.1\r\nHost: a\r\nOrigin: {from}\r\nConnection: close\r\n\r\n");
+            text(&exchange(port, raw.as_bytes(), WAIT)).to_lowercase()
+        };
+        let ok = ask("GET", "https://b.com");
+        assert_eq!(ok.matches("access-control-allow-origin:").count(), 1, "{engine}: {ok}");
+        assert!(ok.contains("access-control-allow-origin: https://b.com\r\n"), "{engine}: {ok}");
+        assert!(ok.contains("vary: accept") && ok.contains("vary: origin"), "{engine}: {ok}");
+        assert!(ask("OPTIONS", "https://a.com").starts_with("http/1.1 204"), "{engine}");
+        let stranger = ask("OPTIONS", "https://evil.com");
+        assert!(!stranger.contains("evil.com") && !stranger.starts_with("http/1.1 204"), "{engine}: {stranger}");
+    }
+}
+
+#[test]
+fn an_unusable_backends_share_is_500_on_both_engines() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let make = || {
+        let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443);
+        let set = BackendSet::from_groups("static/upstream", vec![(3, vec![origin.addr()])], 1, LbPolicy::RoundRobin, Protocol::Http);
+        plan.backends.insert("static/upstream".into(), BackendHandle::new(set));
+        plan
+    };
+    for (engine, port) in both_engines(make) {
+        let failed = (0..20).filter(|_| text(&exchange(port, &get("/", ""), WAIT)).starts_with("HTTP/1.1 500")).count();
+        assert_eq!(failed, 5, "{engine}");
+    }
+}

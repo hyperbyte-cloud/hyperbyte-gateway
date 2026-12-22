@@ -154,7 +154,7 @@ fn complete_request(buf: &[u8]) -> Option<usize> {
 /// Start the port-80 engine on a free port with one worker and wait until it accepts.
 pub fn start_fast(plan: Plan) -> u16 {
     let port = free_port();
-    hyperbyte_gateway::runtime::serve_http(hyperbyte_gateway::share(plan), port, 1);
+    hyperbyte_gateway::runtime::serve_http(hyperbyte_gateway::share(plan), port, 1).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < deadline, "engine did not listen on {port}");
@@ -307,7 +307,7 @@ pub fn rss_kb() -> u64 {
 /// Start the port-80 engine with explicit options.
 pub fn start_fast_with(plan: Plan, opts: hyperbyte_gateway::runtime::ServeOptions) -> u16 {
     let port = free_port();
-    hyperbyte_gateway::runtime::serve_http_with(hyperbyte_gateway::share(plan), port, 1, opts);
+    hyperbyte_gateway::runtime::serve_http_with(hyperbyte_gateway::share(plan), port, 1, opts).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < deadline, "engine did not listen on {port}");

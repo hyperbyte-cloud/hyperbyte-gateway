@@ -110,7 +110,9 @@ impl ProxyHttp for IngressProxy {
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
         let from_handoff = session.downstream_session.server_addr().is_some_and(|addr| addr.as_unix().is_some());
         let mut decided_canary = None;
+        let mut admitted = false;
         if from_handoff {
+            admitted = session.req_header().headers.contains_key("x-hb-admitted");
             decided_canary = session.req_header().headers.get("x-hb-canary").map(|v| v.as_bytes() == b"1");
             if let Some(ip) = session
                 .req_header()
@@ -127,6 +129,7 @@ impl ProxyHttp for IngressProxy {
         session.req_header_mut().remove_header("x-hb-client-addr");
         session.req_header_mut().remove_header("x-hb-forwarded-proto");
         session.req_header_mut().remove_header("x-hb-canary");
+        session.req_header_mut().remove_header("x-hb-admitted");
         // nginx matches locations on the normalized path and forwards the original URI.
         match crate::runtime::h1::framing::normalize_path(&ctx.path) {
             Ok(std::borrow::Cow::Owned(normal)) => ctx.path = normal,
@@ -189,9 +192,10 @@ impl ProxyHttp for IngressProxy {
                 }
             }
             if let Some(cors) = &rule.cors {
-                if session.req_header().method == http::Method::OPTIONS {
+                let origin = origin(session);
+                if session.req_header().method == http::Method::OPTIONS && cors.allowed(origin.as_deref()).is_some() {
                     let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, None)?;
-                    apply_cors(&mut resp, cors)?;
+                    apply_cors(&mut resp, cors, origin.as_deref())?;
                     session.write_response_header(Box::new(resp), true).await?;
                     return Ok(true);
                 }
@@ -199,6 +203,13 @@ impl ProxyHttp for IngressProxy {
             if wants_redirect(&plan, session, ctx) {
                 let loc = https_location(&plan, &ctx.host, &raw_target(session));
                 return redirect(session, 308, &loc).await.map(|_| true);
+            }
+            if !admitted {
+                let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+                let Some(slot) = rule.limits.acquire(client) else {
+                    return respond(session, 429, "too many requests\n").await.map(|_| true);
+                };
+                ctx._limit = Some(slot);
             }
             if !rule.whitelist.is_empty() {
                 let ok = ctx.remote.parse::<std::net::IpAddr>().ok().is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
@@ -231,12 +242,6 @@ impl ProxyHttp for IngressProxy {
                     return Ok(true);
                 }
             }
-            // ctx.remote is the socket peer, or the fast engine's client on a handoff.
-            let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-            let Some(slot) = rule.limits.acquire(client) else {
-                return respond(session, 429, "too many requests\n").await.map(|_| true);
-            };
-            ctx._limit = Some(slot);
             if let Some(canary) = &rule.canary {
                 ctx.use_canary = decided_canary.unwrap_or_else(|| canary_selected(session, canary));
                 if ctx.use_canary {
@@ -248,6 +253,9 @@ impl ProxyHttp for IngressProxy {
             }
         }
 
+        if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().refuses()) {
+            return respond(session, 500, "no backend\n").await.map(|_| true);
+        }
         if let Some(len) = content_length(session.req_header()) {
             if len > ctx.body_limit {
                 return respond(session, 413, "payload too large\n").await.map(|_| true);
@@ -280,14 +288,15 @@ impl ProxyHttp for IngressProxy {
             .cloned()
             .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, format!("unknown backend {}", ctx.backend_id)))?;
         let set = handle.set.load();
-        let choice = choose_endpoint(&set, session, &ctx.tried, ctx.sticky)
+        let choice = choose_endpoint(&set, session, &ctx.host, &ctx.remote, &ctx.tried, ctx.sticky)
             .ok_or_else(|| Error::explain(pingora::ErrorType::HTTPStatus(502), "no endpoint left to try"))?;
         ctx.addr = Some(choice.addr);
         ctx.sent_at.get_or_insert_with(Instant::now);
         ctx._inflight = choice.inflight;
         if let Some(rule) = path_rule(&plan, ctx) {
             if let Some(affinity) = &rule.affinity {
-                if ctx.sticky.is_none() {
+                // Also when the endpoint in the cookie is gone: the client settles on this one.
+                if ctx.sticky != Some(choice.addr) {
                     ctx.set_cookie = Some(affinity.set_cookie(&choice.addr.to_string()));
                 }
             }
@@ -358,15 +367,15 @@ impl ProxyHttp for IngressProxy {
         Ok(())
     }
 
-    async fn response_filter(&self, _session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
+    async fn response_filter(&self, session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
         ctx.header_took = ctx.header_took.or(ctx.sent_at.map(|at| at.elapsed()));
         if let Some(rule) = path_rule(&ctx.plan, ctx) {
             if let Some(cors) = &rule.cors {
-                apply_cors(upstream_response, cors)?;
+                apply_cors(upstream_response, cors, origin(session).as_deref())?;
             }
         }
         if let Some(cookie) = &ctx.set_cookie {
-            upstream_response.insert_header("set-cookie", cookie)?;
+            upstream_response.append_header("set-cookie", cookie)?;
         }
         Ok(())
     }
@@ -604,16 +613,17 @@ async fn redirect(session: &mut Session, status: u16, location: &str) -> Result<
     Ok(())
 }
 
-fn apply_cors(resp: &mut ResponseHeader, cors: &crate::plan::Cors) -> Result<()> {
-    resp.insert_header("access-control-allow-origin", &cors.allow_origin)?;
-    resp.insert_header("access-control-allow-methods", &cors.allow_methods)?;
-    resp.insert_header("access-control-allow-headers", &cors.allow_headers)?;
-    if !cors.expose_headers.is_empty() {
-        resp.insert_header("access-control-expose-headers", &cors.expose_headers)?;
-    }
-    resp.insert_header("access-control-max-age", &cors.max_age)?;
-    if cors.allow_credentials {
-        resp.insert_header("access-control-allow-credentials", "true")?;
+fn origin(session: &Session) -> Option<String> {
+    session.req_header().headers.get("origin").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+fn apply_cors(resp: &mut ResponseHeader, cors: &crate::plan::Cors, origin: Option<&str>) -> Result<()> {
+    for (name, value) in cors.headers(origin) {
+        if crate::plan::adds_to_upstream(name) {
+            resp.append_header(name, value)?;
+        } else {
+            resp.insert_header(name, value)?;
+        }
     }
     Ok(())
 }
@@ -696,6 +706,7 @@ fn reuse_limits(previous: &Plan, next: &mut Plan) {
 
 fn same_addrs(a: &crate::plan::BackendSet, b: &crate::plan::BackendSet) -> bool {
     a.endpoints.len() == b.endpoints.len()
+        && a.refused == b.refused
         && a.endpoints.iter().zip(b.endpoints.iter()).all(|(l, r)| l.addr == r.addr && l.weight == r.weight)
         && a.policy == b.policy
         && a.protocol == b.protocol
