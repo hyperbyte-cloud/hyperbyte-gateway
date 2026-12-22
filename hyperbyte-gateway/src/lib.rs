@@ -75,6 +75,15 @@ pub fn share(plan: Plan) -> Arc<ArcSwap<Plan>> {
     Arc::new(ArcSwap::from_pointee(plan))
 }
 
+/// The address to listen on for every IPv6 and IPv4 client, or every IPv4 client where the
+/// host has no IPv6.
+pub fn any_address(port: u16) -> std::net::SocketAddr {
+    match std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) {
+        Ok(_) => (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+        Err(_) => (std::net::Ipv4Addr::UNSPECIFIED, port).into(),
+    }
+}
+
 /// A listener on every IPv6 and IPv4 address; on IPv4 alone where the host has no IPv6.
 pub(crate) async fn listen_everywhere(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     match tokio::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await {

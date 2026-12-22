@@ -602,3 +602,25 @@ fn a_hosts_certificate_comes_from_its_oldest_ingress() {
     let extra = ("shop", OLD, "other.example", tls("shop.example"));
     assert_eq!(certificate_owner(&[extra], "shop.example").as_deref(), Some("shop"));
 }
+
+/// Certificates without subject alternative names are known by their common name.
+#[test]
+fn a_certificate_covers_its_common_name() {
+    use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509};
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "*.old.example").unwrap();
+    let name = name.build();
+    let mut cert = X509::builder().unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+    cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+    cert.sign(&key, MessageDigest::sha256()).unwrap();
+    let pem = cert.build().to_pem().unwrap();
+    let cert = hyperbyte_gateway::plan::CertifiedKey::from_pem(&pem, &key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+    for (host, covered) in [("a.old.example", true), ("a.b.old.example", false), ("old.example", false), ("a.new.example", false)] {
+        assert_eq!(cert.covers(host), covered, "{host}");
+    }
+}

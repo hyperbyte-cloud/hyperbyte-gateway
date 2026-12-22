@@ -243,6 +243,9 @@ fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) 
         Ok(nets) => out.whitelist = nets,
         Err(why) => out.denied = deny(why),
     }
+    if let Some(name) = unsupported_access(ing) {
+        out.denied = deny(format!("{name} is not supported"));
+    }
     match auth_of(view, ing) {
         Ok(auth) => out.auth = auth.map(Arc::new),
         Err(why) => out.denied = deny(why),
@@ -250,7 +253,19 @@ fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) 
     out
 }
 
-/// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
+/// An annotation that asks for access control this gateway does not have.
+fn unsupported_access(ing: &Ingress) -> Option<&'static str> {
+    let set = |key: &str| annotation(ing, key).is_some_and(|v| !v.trim().is_empty());
+    if set("nginx.ingress.kubernetes.io/auth-url") {
+        return Some("auth-url");
+    }
+    if set("nginx.ingress.kubernetes.io/denylist-source-range") {
+        return Some("denylist-source-range");
+    }
+    let unchecked = annotation(ing, "nginx.ingress.kubernetes.io/auth-tls-verify-client").is_some_and(|v| v.trim() == "off");
+    (set("nginx.ingress.kubernetes.io/auth-tls-secret") && !unchecked).then_some("auth-tls-secret")
+}
+
 /// `auth-realm`, safe to put between quotes in a header.
 fn with_realm(mut auth: BasicAuth, ing: &Ingress) -> BasicAuth {
     if let Some(realm) = annotation(ing, "nginx.ingress.kubernetes.io/auth-realm") {
@@ -259,6 +274,7 @@ fn with_realm(mut auth: BasicAuth, ing: &Ingress) -> BasicAuth {
     auth
 }
 
+/// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
 fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
     let kind = annotation(ing, "nginx.ingress.kubernetes.io/auth-type").unwrap_or_default().trim().to_ascii_lowercase();
     if kind.is_empty() {
@@ -779,7 +795,9 @@ fn above_zero(value: Option<String>) -> Option<u32> {
 /// `whitelist-source-range`: CIDRs or single addresses. One bad entry is an error, as on
 /// ingress-nginx: guessing could lock users out or let everyone in.
 fn whitelist_of(ing: &Ingress) -> Result<Vec<ipnet::IpNet>, String> {
-    let Some(raw) = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range") else {
+    let listed = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range")
+        .or_else(|| annotation(ing, "nginx.ingress.kubernetes.io/allowlist-source-range"));
+    let Some(raw) = listed else {
         return Ok(Vec::new());
     };
     raw.split(',')

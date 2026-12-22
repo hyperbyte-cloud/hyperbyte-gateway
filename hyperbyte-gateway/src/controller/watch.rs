@@ -115,8 +115,7 @@ struct Cluster {
     routes: Vec<HTTPRoute>,
     grants: Vec<ReferenceGrant>,
     namespaces: Vec<Namespace>,
-    /// Addresses of the ExternalName Services in use, by `namespace/name`.
-    external: std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+    external: External,
 }
 
 /// List `into`'s kind again if it changed. On failure it stays marked and keeps its items.
@@ -160,32 +159,81 @@ impl Cluster {
     }
 }
 
-impl Cluster {
-    /// Look up the ExternalName Services that Ingresses use. This runs with every reconcile,
-    /// at least every 30 s. A name that fails to resolve keeps its last addresses.
-    async fn resolve_external(&mut self) {
-        let names = crate::controller::compile::external_names(&self.ingresses, &self.services);
-        let lookups = names.into_iter().map(|(id, name)| async move {
-            let found = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((name.clone(), 0))).await;
-            let addresses = match found {
-                Ok(Ok(found)) => {
-                    let distinct: std::collections::BTreeSet<_> = found.map(|a| a.ip()).collect();
-                    Ok(distinct.into_iter().collect::<Vec<_>>())
-                }
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(_) => Err("timed out".into()),
-            };
-            (id, name, addresses)
-        });
-        let mut before = std::mem::take(&mut self.external);
-        for (id, name, addresses) in futures_util::future::join_all(lookups).await {
-            let addresses = addresses.unwrap_or_else(|err| {
-                log::warn!("Service {id}: {name}: {err}");
-                before.remove(&id).unwrap_or_default()
-            });
-            self.external.insert(id, addresses);
-        }
+/// What each ExternalName Service (`namespace/name`) resolved to.
+type Lookups = Vec<(String, Result<Vec<std::net::IpAddr>, String>)>;
+
+/// The addresses of the ExternalName Services that Ingresses use. They are looked up beside
+/// the reconcile loop: a slow DNS server must not hold up everyone else's changes.
+struct External {
+    addresses: std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+    /// The latest lookup: what for, and when it started.
+    asked: Option<(Vec<(String, String)>, tokio::time::Instant)>,
+    running: bool,
+    send: tokio::sync::mpsc::Sender<Lookups>,
+    found: tokio::sync::mpsc::Receiver<Lookups>,
+}
+
+impl Default for External {
+    fn default() -> Self {
+        let (send, found) = tokio::sync::mpsc::channel(1);
+        Self { addresses: Default::default(), asked: None, running: false, send, found }
     }
+}
+
+impl External {
+    /// Start looking up `names` (`namespace/name`, DNS name) if they are new or were last
+    /// looked up a while ago.
+    fn look_up(&mut self, names: Vec<(String, String)>) {
+        self.addresses.retain(|id, _| names.iter().any(|(known, _)| known == id));
+        let current = self.asked.as_ref().is_some_and(|(asked, at)| *asked == names && at.elapsed() < RESYNC);
+        if self.running || current || names.is_empty() {
+            return;
+        }
+        self.asked = Some((names.clone(), tokio::time::Instant::now()));
+        self.running = true;
+        let send = self.send.clone();
+        tokio::spawn(async move {
+            let lookups = names.into_iter().map(|(id, name)| async move { (id, resolve(&name).await) });
+            let _ = send.send(futures_util::future::join_all(lookups).await).await;
+        });
+    }
+
+    /// Take the results of a lookup. A name that failed keeps its last addresses. Returns
+    /// whether anything changed.
+    fn take(&mut self, lookups: Lookups) -> bool {
+        self.running = false;
+        let mut changed = false;
+        for (id, addresses) in lookups {
+            match addresses {
+                Ok(addresses) => changed |= self.addresses.insert(id, addresses.clone()) != Some(addresses),
+                Err(err) => log::warn!("Service {id}: {err}"),
+            }
+        }
+        changed
+    }
+}
+
+async fn resolve(name: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    let found = match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 0))).await {
+        Ok(Ok(found)) => found.map(|a| a.ip().to_canonical()).collect::<std::collections::BTreeSet<_>>(),
+        Ok(Err(err)) => return Err(format!("{name}: {err}")),
+        Err(_) => return Err(format!("{name}: timed out")),
+    };
+    let (usable, own): (Vec<_>, Vec<_>) = found.into_iter().partition(may_be_a_backend);
+    if !own.is_empty() {
+        log::error!("externalName {name}: {own:?} not used: loopback and link-local addresses are the gateway's own");
+    }
+    Ok(usable)
+}
+
+/// Kubernetes refuses these in EndpointSlices. Through a name they would lead to ports inside
+/// the gateway's pod, or to the cloud's metadata service.
+fn may_be_a_backend(ip: &std::net::IpAddr) -> bool {
+    let link_local = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+    };
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || link_local)
 }
 
 /// `items`' object named by `spec` (`namespace/name`).
@@ -246,6 +294,12 @@ impl Controller {
                     continue;
                 }
                 _ = tick.tick() => {}
+                Some(lookups) = cluster.external.found.recv() => {
+                    if !cluster.external.take(lookups) {
+                        continue;
+                    }
+                    done = None;
+                }
                 // Let a burst of related changes land before compiling.
                 _ = changes.notified() => tokio::time::sleep(Duration::from_millis(50)).await,
             }
@@ -266,7 +320,8 @@ impl Controller {
             config = latest;
             let result = match cluster.refresh(&client, &changes).await {
                 Ok(()) => {
-                    cluster.resolve_external().await;
+                    let names = crate::controller::compile::external_names(&cluster.ingresses, &cluster.services);
+                    cluster.external.look_up(names);
                     self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await
                 }
                 Err(err) => Err(err),
@@ -294,6 +349,7 @@ impl Controller {
     ) -> Result<(), anyhow::Error> {
         let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external } = cluster;
         let with_external;
+        let external = &external.addresses;
         let slices = if external.is_empty() {
             slices
         } else {
@@ -1085,5 +1141,39 @@ mod loop_tests {
         assert_eq!(count("/secrets"), before.0, "nothing changed, nothing listed");
         assert_eq!(count("/endpointslices"), before.1 + 1, "one event, one list");
         running.abort();
+    }
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn external_names_are_looked_up_once_and_keep_their_last_addresses() {
+        let names = vec![("s/a".to_string(), "192.0.2.7".to_string()), ("s/b".to_string(), "nowhere.invalid".to_string())];
+        let mut external = External::default();
+        external.addresses.insert("s/b".into(), vec!["192.0.2.8".parse().unwrap()]);
+        external.addresses.insert("s/gone".into(), vec!["192.0.2.9".parse().unwrap()]);
+        external.look_up(names.clone());
+        let found = external.found.recv().await.unwrap();
+        assert!(external.take(found), "s/a is new");
+        let addresses: Vec<String> = external.addresses.iter().map(|(id, ips)| format!("{id} {ips:?}")).collect();
+        assert_eq!(addresses, ["s/a [192.0.2.7]", "s/b [192.0.2.8]"], "a failed name keeps its addresses, an unused one is dropped");
+        external.look_up(names.clone());
+        assert!(!external.running, "just looked up");
+        external.look_up(names[..1].to_vec());
+        assert!(external.running, "other names");
+        let found = external.found.recv().await.unwrap();
+        assert!(!external.take(found), "nothing changed, so nothing to compile");
+    }
+
+    #[tokio::test]
+    async fn external_names_cannot_lead_into_the_gateway() {
+        for name in ["localhost", "127.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "::ffff:127.0.0.1", "fe80::1"] {
+            assert_eq!(resolve(name).await, Ok(Vec::new()), "{name}");
+        }
+        for name in ["10.0.0.1", "192.0.2.1", "2001:db8::1", "fd00::1"] {
+            assert_eq!(resolve(name).await.unwrap().len(), 1, "{name}");
+        }
     }
 }

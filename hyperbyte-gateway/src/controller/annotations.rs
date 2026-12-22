@@ -51,14 +51,22 @@ pub const ENFORCED: [&str; 38] = [
 /// Snippet annotations: they paste raw nginx configuration, so an Ingress using one is not served.
 pub const REJECTED: [&str; 4] = ["configuration-snippet", "server-snippet", "auth-snippet", "modsecurity-snippet"];
 
+/// Access control this gateway does not have. Ignoring these would leave open what they
+/// protect, so the Ingress answers 503. `auth-tls-*` do nothing without `auth-tls-secret`.
+pub const REFUSED: [&str; 3] = ["auth-tls-secret", "auth-url", "denylist-source-range"];
+
 /// Earlier releases of this project read `cors-enable`; it still works as `enable-cors`.
-const ALIASES: [&str; 1] = ["cors-enable"];
+/// ingress-nginx itself has `allowlist-source-range` as `whitelist-source-range`.
+const ALIASES: [&str; 2] = ["allowlist-source-range", "cors-enable"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Support {
     Enforced,
+    /// The whole Ingress is not served.
     Rejected,
+    /// Its routes answer 503.
+    Refused,
     Unsupported,
 }
 
@@ -69,6 +77,8 @@ pub fn classify(key: &str) -> Option<Support> {
         Support::Enforced
     } else if REJECTED.contains(&name) {
         Support::Rejected
+    } else if REFUSED.contains(&name) {
+        Support::Refused
     } else {
         Support::Unsupported
     })
@@ -93,6 +103,7 @@ pub fn audit(ing: &Ingress) -> Vec<Finding> {
             let message = match support {
                 Support::Enforced => return None,
                 Support::Rejected => format!("{key} pastes raw nginx configuration; this Ingress is not served"),
+                Support::Refused => format!("{key} is access control that hyperbyte-gateway does not support; this Ingress answers 503"),
                 Support::Unsupported => format!("{key} is not supported by hyperbyte-gateway and is ignored"),
             };
             Some(Finding { annotation: key.clone(), support, message })
@@ -117,13 +128,14 @@ mod tests {
         let mut read = keys_in(include_str!("compile.rs"));
         read.extend(keys_in(include_str!("watch.rs")));
         let mut known: std::collections::BTreeSet<String> = ENFORCED.iter().chain(REJECTED.iter()).map(|s| s.to_string()).collect();
-        known.insert("cors-enable".into());
+        known.extend(ALIASES.iter().chain(REFUSED.iter()).map(|s| s.to_string()));
+        known.insert("auth-tls-verify-client".into());
         assert_eq!(read, known, "update ENFORCED/REJECTED when the compiler starts or stops reading an annotation");
     }
 
     #[test]
     fn classify_examples() {
-        assert_eq!(classify("nginx.ingress.kubernetes.io/auth-url"), Some(Support::Unsupported));
+        assert_eq!(classify("nginx.ingress.kubernetes.io/auth-url"), Some(Support::Refused));
         assert_eq!(classify("nginx.ingress.kubernetes.io/server-snippet"), Some(Support::Rejected));
         assert_eq!(classify("nginx.ingress.kubernetes.io/ssl-redirect"), Some(Support::Enforced));
         assert_eq!(classify("nginx.ingress.kubernetes.io/cors-enable"), Some(Support::Enforced));
@@ -148,11 +160,11 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("nginx.ingress.kubernetes.io/auth-url", Support::Unsupported),
+                ("nginx.ingress.kubernetes.io/auth-url", Support::Refused),
                 ("nginx.ingress.kubernetes.io/server-snippet", Support::Rejected),
             ]
         );
-        assert!(findings[0].message.contains("ignored"), "{}", findings[0].message);
+        assert!(findings[0].message.contains("503"), "{}", findings[0].message);
         assert!(findings[1].message.contains("not served"), "{}", findings[1].message);
     }
 }

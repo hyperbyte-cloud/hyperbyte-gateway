@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use pingora::listeners::tls::TlsSettings;
+use pingora::listeners::TcpSocketOptions;
 use pingora::server::configuration::Opt;
 use pingora::server::{RunArgs, Server};
 use pingora::services::background::background_service;
@@ -280,32 +281,41 @@ fn run(args: Args) -> anyhow::Result<()> {
     let proxy = IngressProxy { plan: Arc::clone(&plan), access: access.clone() };
     // Cleartext HTTP/1 bypasses Pingora's phase machine. TLS and HTTP/2 stay on it.
     let mut service = pingora::proxy::http_proxy_service(&server.configuration, proxy);
+    // Pingora answers on this socket for either event loop: HTTPS and gRPC backends, and
+    // bcrypt logins.
+    let fast = matches!(args.http_engine, HttpEngine::Fast) || matches!(args.https_engine, HttpsEngine::Fast);
+    let handoff = match fast.then(|| prepare_handoff_socket(&args.handoff_socket)) {
+        None => None,
+        Some(Ok(())) => {
+            use std::os::unix::fs::PermissionsExt;
+            service.add_uds(&args.handoff_socket.to_string_lossy(), Some(std::fs::Permissions::from_mode(0o600)));
+            Some(args.handoff_socket.clone())
+        }
+        Some(Err(err)) => {
+            log::warn!("handoff socket {}: {err}; HTTPS and gRPC backends answer 502", args.handoff_socket.display());
+            None
+        }
+    };
+    // `[::]` takes IPv4 clients too.
+    let both_families = || {
+        let mut options = TcpSocketOptions::default();
+        options.ipv6_only = Some(false);
+        options
+    };
     match args.http_engine {
         HttpEngine::Fast => {
-            let handoff = match prepare_handoff_socket(&args.handoff_socket) {
-                Ok(()) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let path = args.handoff_socket.to_string_lossy().into_owned();
-                    service.add_uds(&path, Some(std::fs::Permissions::from_mode(0o600)));
-                    Some(args.handoff_socket.clone())
-                }
-                Err(err) => {
-                    log::warn!(
-                        "handoff socket {}: {err}; HTTPS and gRPC backends answer 502 on port {}",
-                        args.handoff_socket.display(),
-                        args.http_port
-                    );
-                    None
-                }
-            };
+            let handoff = handoff.clone();
             let opts = ServeOptions { handoff, drain: Arc::clone(&drain), ..ServeOptions::default() };
             serve_http_with(Arc::clone(&plan), args.http_port, threads, opts)?;
         }
-        HttpEngine::Pingora => service.add_tcp(&format!("0.0.0.0:{}", args.http_port)),
+        HttpEngine::Pingora => {
+            let addr = hyperbyte_gateway::any_address(args.http_port);
+            let options = if addr.is_ipv6() { both_families() } else { Default::default() };
+            service.add_tcp_with_settings(&addr.to_string(), options);
+        }
     }
     match args.https_engine {
         HttpsEngine::Fast => {
-            let handoff = prepare_handoff_socket(&args.handoff_socket).is_ok().then(|| args.handoff_socket.clone());
             let tls = hyperbyte_gateway::runtime::tls_acceptor(Arc::clone(&plan))?;
             // Clients that offer h2 in their ClientHello are served HTTP/2 by Pingora.
             let (h2, h2_service) = hyperbyte_gateway::runtime::h2_handoff::h2_handoff(
@@ -325,7 +335,8 @@ fn run(args: Args) -> anyhow::Result<()> {
             let mut tls =
                 TlsSettings::with_callbacks(Box::new(DynamicCerts { plan: Arc::clone(&plan) })).map_err(|e| anyhow::anyhow!("tls: {e}"))?;
             tls.enable_h2();
-            service.add_tls_with_settings(&format!("0.0.0.0:{}", args.https_port), None, tls);
+            let addr = hyperbyte_gateway::any_address(args.https_port);
+            service.add_tls_with_settings(&addr.to_string(), addr.is_ipv6().then(both_families), tls);
         }
     }
 

@@ -68,9 +68,12 @@ fn binary_exit_codes() {
     let docs: Vec<&str> = MANIFESTS.split("---").collect();
     let (clean, _) = run_audit(docs[3]);
     assert_eq!(clean, 0);
-    let (unsupported, text) = run_audit(docs[1]);
+    let (unsupported, text) = run_audit(&docs[1].replace("auth-url", "custom-http-errors"));
     assert_eq!(unsupported, 1, "{text}");
-    assert!(text.contains("shop/login") && text.contains("auth-url") && text.contains("unsupported"), "{text}");
+    assert!(text.contains("shop/login") && text.contains("custom-http-errors") && text.contains("unsupported"), "{text}");
+    let (refused, text) = run_audit(docs[1]);
+    assert_eq!(refused, 2, "{text}");
+    assert!(text.contains("auth-url") && text.contains("refused"), "{text}");
     let (rejected, text) = run_audit(MANIFESTS);
     assert_eq!(rejected, 2, "{text}");
 }

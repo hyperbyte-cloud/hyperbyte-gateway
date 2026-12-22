@@ -240,6 +240,12 @@ fn access_control_that_cannot_be_enforced_is_503() {
         json!({"auth-type": "digest", "auth-secret": "s"}),
         json!({"whitelist-source-range": "127.0.0.1/33"}),
         json!({"whitelist-source-range": "127.0.0.0/8, nonsense"}),
+        json!({"allowlist-source-range": "nonsense"}),
+        // What this gateway cannot check must not be left open.
+        json!({"auth-url": "http://auth.example/check"}),
+        json!({"auth-tls-secret": "shop/ca"}),
+        json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "optional"}),
+        json!({"denylist-source-range": "192.0.2.0/24"}),
     ] {
         let make = || plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr());
         for port in [start_fast(make()), start_pingora(make())] {
@@ -251,6 +257,17 @@ fn access_control_that_cannot_be_enforced_is_503() {
     let single = plan_for_ingresses(ingress("/", json!({"whitelist-source-range": "127.0.0.1"}), false), origin.addr());
     let resp = text(&exchange(start_fast(single), &get("/", ""), WAIT));
     assert!(resp.starts_with("HTTP/1.1 200"), "a single address is a valid entry: {resp}");
+    for (annotations, status) in [
+        (json!({"allowlist-source-range": "10.0.0.0/8"}), "403"),
+        (json!({"allowlist-source-range": "127.0.0.0/8"}), "200"),
+        (json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "off"}), "200"),
+        (json!({"auth-url": ""}), "200"),
+    ] {
+        for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr())) {
+            let resp = text(&exchange(port, &get("/", ""), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine} {annotations}: {resp}");
+        }
+    }
 }
 
 #[test]
@@ -718,5 +735,60 @@ fn a_partly_sent_upload_is_not_retried() {
         let stored = stored.lock().unwrap().clone();
         assert!(stored.iter().all(|n| *n == size), "{size} bytes sent, {stored:?} stored, answer {resp:?}");
         assert_eq!(resp.starts_with("HTTP/1.1 200"), retried, "{size}: {resp:?}");
+    }
+}
+
+/// One HTTPS request to the HTTP/1 engine, and one to Pingora over the socket on which the
+/// HTTP/1 engines hand requests over, both for `make`'s plan.
+fn over_https(make: impl Fn() -> Plan) -> [(&'static str, String); 2] {
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let (crt, key) = ca.issue_server(&["a".into()]).unwrap();
+    let mut certified = make();
+    certified.default_cert = Some(Arc::new(hyperbyte_gateway::plan::CertifiedKey::from_pem(&crt, &key).unwrap()));
+    let tls = hyperbyte_gateway::runtime::tls_acceptor(Arc::new(arc_swap::ArcSwap::from_pointee(certified))).unwrap();
+    let port = start_fast_with(make(), ServeOptions { tls: Some(tls), ..ServeOptions::default() });
+    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    let mut client = connector.build().connect("a", connect(port)).unwrap();
+    client.write_all(&get("/", "")).unwrap();
+    let mut fast = Vec::new();
+    let _ = client.read_to_end(&mut fast);
+
+    let path = temp_dir("over-https").join(format!("{port}.sock"));
+    start_pingora_uds(make(), &path);
+    let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    client.write_all(&get("/", "X-Hb-Client-Addr: 192.0.2.1\r\nX-Hb-Forwarded-Proto: https\r\n")).unwrap();
+    let mut pingora = Vec::new();
+    let _ = client.read_to_end(&mut pingora);
+    [("http/1", text(&fast).to_lowercase()), ("pingora", text(&pingora).to_lowercase())]
+}
+
+#[test]
+fn https_responses_carry_hsts_and_secure_cookies() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let make = || {
+        let mut plan = plan_for_ingresses(ingress("/", json!({"affinity": "cookie", "session-cookie-name": "pin"}), false), origin.addr());
+        plan.hsts = Some("max-age=60".into());
+        plan
+    };
+    for (engine, resp) in over_https(make) {
+        assert!(resp.starts_with("http/1.1 200"), "{engine}: {resp}");
+        assert!(resp.contains("strict-transport-security: max-age=60\r\n"), "{engine}: {resp}");
+        assert!(resp.contains("; secure; httponly"), "{engine}: {resp}");
+    }
+    for (engine, port) in both_engines(make) {
+        let resp = text(&exchange(port, &get("/", ""), WAIT)).to_lowercase();
+        assert!(resp.contains("set-cookie: pin=") && !resp.contains("secure"), "{engine}, no HTTPS: {resp}");
+        assert!(!resp.contains("strict-transport-security"), "{engine}, no HTTPS: {resp}");
+    }
+}
+
+#[test]
+fn a_client_is_not_pinned_to_an_endpoint_that_failed() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", json!({"affinity": "cookie"}), false), closed)) {
+        let resp = text(&exchange(port, &get("/", ""), WAIT)).to_lowercase();
+        assert!(resp.starts_with("http/1.1 502") && !resp.contains("set-cookie"), "{engine}: {resp}");
     }
 }

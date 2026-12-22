@@ -53,7 +53,7 @@ pub fn exit_code(results: &[(String, Vec<Finding>)]) -> i32 {
     let mut code = 0;
     for f in all {
         code = code.max(match f.support {
-            Support::Rejected => 2,
+            Support::Rejected | Support::Refused => 2,
             Support::Unsupported => 1,
             Support::Enforced => 0,
         });
@@ -67,6 +67,7 @@ pub fn render_text(results: &[(String, Vec<Finding>)]) -> String {
         for f in findings {
             let support = match f.support {
                 Support::Rejected => "rejected",
+                Support::Refused => "refused",
                 Support::Unsupported => "unsupported",
                 Support::Enforced => "enforced",
             };

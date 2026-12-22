@@ -31,6 +31,7 @@ pub fn event_for(ing: &Ingress, f: &Finding, reporting_instance: &str) -> Event 
     let name = ing.metadata.name.clone().unwrap_or_default();
     let reason = match f.support {
         Support::Rejected => "RejectedSnippet",
+        Support::Refused => "UnsupportedAccessControl",
         _ => "UnsupportedAnnotation",
     };
     Event {
