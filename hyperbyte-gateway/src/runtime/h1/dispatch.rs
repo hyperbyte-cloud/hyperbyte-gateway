@@ -1,8 +1,10 @@
 //! Routing for the port-80 engine: one parsed request head in, one action out.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::metrics::{self, RouteMetrics};
 use crate::plan::{self, match_on, Cors, HashKey, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
 use crate::runtime::h1::framing::{normalize_path, BodyKind, RequestHead};
 
@@ -20,6 +22,7 @@ pub(crate) enum Action {
         timeouts: Timeouts,
         body_limit: u64,
         head_limit: usize,
+        metrics: Arc<RouteMetrics>,
     },
 }
 
@@ -30,6 +33,7 @@ pub(crate) struct ProxyTarget {
     pub response_headers: Vec<(String, String)>,
     pub limit: Option<LimitSlot>,
     pub inflight: Option<InFlight>,
+    pub metrics: Arc<RouteMetrics>,
     pub timeouts: Timeouts,
     pub next_upstream: NextUpstream,
     pub body_limit: u64,
@@ -50,6 +54,8 @@ fn reply(status: u16, body: &'static str) -> Action {
     Action::Reply { status, body, extra: Vec::new() }
 }
 
+/// Decide what to do with `req`. A reply is counted here; the engine records the rest once
+/// it knows how they ended.
 pub(crate) fn dispatch(
     plan: &Plan,
     req: &RequestHead<'_>,
@@ -57,6 +63,23 @@ pub(crate) fn dispatch(
     local_ip: Option<IpAddr>,
     secure: bool,
     can_handoff: bool,
+) -> Action {
+    let mut route = metrics::unmatched();
+    let action = decide(plan, req, client_ip, local_ip, secure, can_handoff, &mut route);
+    if let Action::Reply { status, .. } = &action {
+        route.count(*status);
+    }
+    action
+}
+
+fn decide<'a>(
+    plan: &'a Plan,
+    req: &RequestHead<'_>,
+    client_ip: IpAddr,
+    local_ip: Option<IpAddr>,
+    secure: bool,
+    can_handoff: bool,
+    route: &mut &'a Arc<RouteMetrics>,
 ) -> Action {
     let Ok(path) = normalize_path(req.path) else {
         return reply(400, "bad request\n");
@@ -70,6 +93,9 @@ pub(crate) fn dispatch(
     };
     let host_tls = plan.hosts.get(found.host_idx).is_some_and(|h| h.tls);
     let rule = found.path_idx.and_then(|idx| plan.hosts.get(found.host_idx)?.paths.get(idx));
+    if let Some(rule) = rule {
+        *route = &rule.metrics;
+    }
     let body_limit = rule.and_then(|r| r.body_limit).unwrap_or(plan.body_limit) as u64;
     let timeouts = Timeouts {
         connect: rule.and_then(|r| r.connect_timeout).unwrap_or(plan.connect_timeout),
@@ -122,7 +148,7 @@ pub(crate) fn dispatch(
                 // A bcrypt hash would hold up every connection of this worker.
                 None if can_handoff => {
                     let head = handoff_head(req, client_ip, None, secure);
-                    return Action::Handoff { head, timeouts, body_limit, head_limit };
+                    return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route) };
                 }
                 None => auth.check(header),
             };
@@ -154,6 +180,7 @@ pub(crate) fn dispatch(
             use_canary = Some(hit);
             if hit {
                 backend_id = canary.backend.as_str();
+                *route = &canary.metrics;
             }
         }
         if let Some(cors) = &rule.cors {
@@ -169,7 +196,7 @@ pub(crate) fn dispatch(
     let set = handle.set.load();
     if set.protocol != Protocol::Http {
         let head = handoff_head(req, client_ip, use_canary, secure);
-        return Action::Handoff { head, timeouts, body_limit, head_limit };
+        return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route) };
     }
     let target = match rule.and_then(|r| r.rewrite.as_deref()) {
         Some(rewrite) => plan::apply_rewrite(rewrite, &found.captures, req.query),
@@ -191,15 +218,13 @@ pub(crate) fn dispatch(
     if rule.is_some() && limit.is_none() {
         return reply(429, "too many requests\n");
     }
-    if let Some(rule) = rule {
-        rule.requests_ok.inc();
-    }
     Action::Proxy(ProxyTarget {
         addr,
         head: build_head(req, &target, rule, &client, plan, secure),
         response_headers,
         limit,
         inflight: set.track(index),
+        metrics: Arc::clone(route),
         timeouts,
         next_upstream: rule.map(|r| r.next_upstream).unwrap_or_default(),
         body_limit,

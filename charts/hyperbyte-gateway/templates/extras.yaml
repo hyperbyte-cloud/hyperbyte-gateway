@@ -56,4 +56,51 @@ spec:
     - port: metrics
       path: /metrics
       interval: {{ .Values.metrics.serviceMonitor.interval }}
+      # Requests carry the Ingress's own namespace and service; without this Prometheus
+      # renames them to exported_namespace and exported_service.
+      honorLabels: true
+{{- end }}
+{{- if .Values.metrics.podMonitor.enabled }}
+---
+# The data planes the controller creates for Gateways, wherever those are.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "hbg.suffixed" (list . "dataplanes") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hbg.labels" . | nindent 4 }}
+    {{- with .Values.metrics.podMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hyperbyte-gateway-dataplane
+  podMetricsEndpoints:
+    - port: health
+      path: /metrics
+      interval: {{ .Values.metrics.podMonitor.interval }}
+      honorLabels: true
+{{- end }}
+{{- if .Values.metrics.dashboard.enabled }}
+---
+# Loaded by Grafana's dashboard sidecar, as kube-prometheus-stack runs it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hbg.suffixed" (list . "dashboard") }}
+  namespace: {{ .Values.metrics.dashboard.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "hbg.labels" . | nindent 4 }}
+    {{- toYaml .Values.metrics.dashboard.labels | nindent 4 }}
+  {{- with .Values.metrics.dashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  hyperbyte-gateway.json: |
+    {{- .Files.Get "dashboards/hyperbyte-gateway.json" | nindent 4 }}
 {{- end }}

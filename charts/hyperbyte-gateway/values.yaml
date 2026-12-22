@@ -142,3 +142,18 @@ metrics:
     enabled: false
     interval: 30s
     additionalLabels: {}
+  # A Prometheus Operator PodMonitor for the data planes of Gateways, in every namespace.
+  podMonitor:
+    enabled: false
+    interval: 30s
+    additionalLabels: {}
+  # The Grafana dashboard, as a ConfigMap for Grafana's sidecar.
+  dashboard:
+    enabled: false
+    # Defaults to the release namespace.
+    namespace: ""
+    # What the sidecar selects; this is kube-prometheus-stack's default.
+    labels:
+      grafana_dashboard: "1"
+    # For example grafana_folder: Networking
+    annotations: {}

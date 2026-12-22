@@ -764,7 +764,7 @@ fn make_rule(
         namespace: namespace.to_string(),
         service: service.to_string(),
         limits: std::sync::Arc::new(crate::plan::LimitState::from_limits(Limits::default())),
-        requests_ok: crate::metrics::counter(route_name, namespace, service, 200, label),
+        metrics: crate::metrics::route(route_name, namespace, service, label),
     }
 }
 

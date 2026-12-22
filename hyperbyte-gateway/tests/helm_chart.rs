@@ -136,6 +136,53 @@ fn values_reach_the_manifests() {
     assert!(find(&docs, "PodDisruptionBudget", "hyperbyte-gateway").is_some());
 }
 
+#[test]
+fn monitoring_objects_carry_the_dashboard_and_keep_our_labels() {
+    if !helm() {
+        return;
+    }
+    let docs = render(
+        NAME,
+        NAME,
+        &[
+            "metrics.service.enabled=true",
+            "metrics.serviceMonitor.enabled=true",
+            "metrics.podMonitor.enabled=true",
+            "metrics.dashboard.enabled=true",
+            "metrics.dashboard.namespace=monitoring",
+        ],
+    );
+    let monitor = find(&docs, "ServiceMonitor", NAME).unwrap();
+    assert_eq!(monitor["spec"]["endpoints"][0]["honorLabels"], true);
+    let pods = find(&docs, "PodMonitor", "hyperbyte-gateway-dataplanes").unwrap();
+    assert_eq!(pods["spec"]["podMetricsEndpoints"][0]["honorLabels"], true);
+    assert_eq!(pods["spec"]["podMetricsEndpoints"][0]["port"], "health");
+    let map = find(&docs, "ConfigMap", "hyperbyte-gateway-dashboard").unwrap();
+    assert_eq!(map["metadata"]["namespace"], "monitoring");
+    assert_eq!(map["metadata"]["labels"]["grafana_dashboard"], "1");
+    let served: serde_json::Value = serde_json::from_str(map["data"]["hyperbyte-gateway.json"].as_str().unwrap()).unwrap();
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../charts/hyperbyte-gateway/dashboards/hyperbyte-gateway.json");
+    let source: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(served, source, "Helm must not touch the dashboard's own {{{{braces}}}}");
+}
+
+/// Every metric the dashboard asks for is one the gateway exports.
+#[test]
+fn the_dashboard_only_uses_metrics_that_exist() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../charts/hyperbyte-gateway/dashboards/hyperbyte-gateway.json");
+    let dashboard = std::fs::read_to_string(file).unwrap();
+    let exported = hyperbyte_gateway::metrics::encode(&hyperbyte_gateway::plan::Plan::empty());
+    let names = regex::Regex::new(r"\b(?:nginx_ingress_controller|hyperbyte_gateway|process)_[a-z0-9_]+").unwrap();
+    let mut used = std::collections::BTreeSet::new();
+    for found in names.find_iter(&dashboard) {
+        used.insert(found.as_str().trim_end_matches("_bucket"));
+    }
+    assert!(used.len() >= 15, "{used:?}");
+    for name in used {
+        assert!(exported.contains(&format!("# TYPE {name} ")), "{name} is not exported");
+    }
+}
+
 /// `helm template` that is expected to fail; returns its error output.
 fn render_err(set: &[&str]) -> String {
     let mut cmd = Command::new("helm");
@@ -339,7 +386,7 @@ fn objects_can_be_turned_off() {
     assert!(!kinds(&only_monitor).contains(&"ServiceMonitor".to_string()));
     // Defaults create no optional objects.
     let plain = kinds(&render(NAME, NAME, &[]));
-    for kind in ["ConfigMap", "PodDisruptionBudget", "ServiceMonitor"] {
+    for kind in ["ConfigMap", "PodDisruptionBudget", "ServiceMonitor", "PodMonitor"] {
         assert!(!plain.contains(&kind.to_string()), "{kind} is off by default");
     }
 }

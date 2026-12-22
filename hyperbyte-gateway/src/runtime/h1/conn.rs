@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mio::{Interest, Registry, Token};
 
@@ -16,6 +16,7 @@ use super::framing::{
 };
 use super::pool::{Peer, Pool};
 use super::ServeOptions;
+use crate::metrics::{self, Outcome, RouteMetrics};
 use crate::plan::{InFlight, LimitSlot, NextUpstream, Plan};
 
 /// Per-direction buffer high-water mark: above it the producing socket is not read.
@@ -80,8 +81,47 @@ struct Exchange {
     /// Held for its `Drop`: the request counted against its endpoint.
     inflight: Option<InFlight>,
     close_upstream: bool,
+    metrics: Arc<RouteMetrics>,
+    /// First byte of the request.
+    arrived: Instant,
+    /// When the first backend was tried, and how long until a response head came.
+    sent_at: Option<Instant>,
+    header_took: Option<Duration>,
+    /// Sent to the client; 0 until there is one.
+    status: u16,
+    /// Response body bytes, without chunk framing.
+    bytes_out: u64,
     last_client_read: Instant,
     last_up_io: Instant,
+}
+
+impl Exchange {
+    /// The backend's response head arrived. Pingora's own records cover a handoff.
+    fn answered(&mut self, status: u16, now: Instant) {
+        if self.peer != Peer::Handoff {
+            self.status = status;
+            self.header_took = self.sent_at.map(|at| now.saturating_duration_since(at));
+        }
+    }
+}
+
+impl Drop for Exchange {
+    /// Every exchange ends here, whether it finished, failed or lost its client.
+    fn drop(&mut self) {
+        let status = match self.status {
+            // Pingora records what it was handed, unless it never answered.
+            0 if self.peer == Peer::Handoff => return,
+            0 => 499,
+            status => status,
+        };
+        self.metrics.record(Outcome {
+            status,
+            took: self.arrived.elapsed(),
+            header_took: self.header_took,
+            bytes_in: self.body_bytes,
+            bytes_out: self.bytes_out,
+        });
+    }
 }
 
 enum State {
@@ -262,8 +302,11 @@ impl Conn {
         result.is_ok() && self.drive(registry, pool, now, plan, scratch).is_ok()
     }
 
-    fn tick_exchange(&mut self, ex: Box<Exchange>, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan) -> Alive {
+    fn tick_exchange(&mut self, mut ex: Box<Exchange>, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan) -> Alive {
         if !ex.req_done && self.inbuf.is_empty() && now - ex.last_client_read >= self.opts.client_body_timeout {
+            if ex.status == 0 {
+                ex.status = 408;
+            }
             return Err(());
         }
         let connecting = ex.connect_start.is_some() && self.up.is_some_and(|id| pool.get(id).is_some_and(|u| !u.connected));
@@ -489,6 +532,7 @@ impl Conn {
                     501 => "not implemented\n",
                     _ => "bad request\n",
                 };
+                metrics::unmatched().count(err.status());
                 self.local_reply(err.status(), body, &[], true, now);
                 return Ok(true);
             }
@@ -519,8 +563,9 @@ impl Conn {
                 return Ok(true);
             }
             Action::Proxy(target) => target,
-            Action::Handoff { head, timeouts, body_limit, head_limit } => {
+            Action::Handoff { head, timeouts, body_limit, head_limit, metrics } => {
                 if self.opts.handoff.is_none() {
+                    metrics.count(502);
                     self.local_reply(502, "upstream protocol is not http\n", &[], true, now);
                     return Ok(true);
                 }
@@ -530,6 +575,7 @@ impl Conn {
                     response_headers: Vec::new(),
                     limit: None,
                     inflight: None,
+                    metrics,
                     timeouts,
                     next_upstream: NextUpstream { error: false, timeout: false, non_idempotent: false, tries: 1 },
                     body_limit,
@@ -588,6 +634,12 @@ impl Conn {
             _limit: target.limit,
             inflight: target.inflight,
             close_upstream: target.close_upstream,
+            metrics: target.metrics,
+            arrived: self.head_started.unwrap_or(now),
+            sent_at: None,
+            header_took: None,
+            status: 0,
+            bytes_out: 0,
             last_client_read: now,
             last_up_io: now,
         };
@@ -708,6 +760,7 @@ impl Conn {
 
     fn connect(&mut self, ex: &mut Exchange, registry: &Registry, pool: &mut Pool, now: Instant) -> Result<(), ()> {
         ex.last_up_io = now;
+        ex.sent_at.get_or_insert(now);
         if let Peer::Tcp(addr) = ex.peer {
             ex.tried.push(addr);
         }
@@ -818,7 +871,7 @@ impl Conn {
                 }
                 return Ok(RespStep::Continue(progress));
             };
-            let head_len = rh.head_len;
+            let (head_len, status) = (rh.head_len, rh.status);
             if (100..200).contains(&rh.status) && rh.status != 101 {
                 ex.resp_in.drain(..head_len);
                 progress = true;
@@ -830,6 +883,7 @@ impl Conn {
                 }
                 let head = client_head(ex, &rh, HeadFraming::Upgrade);
                 drop(rh);
+                ex.answered(status, now);
                 ex.resp_in.drain(..head_len);
                 self.queue_client(&head, now);
                 let rest = std::mem::take(&mut ex.resp_in);
@@ -859,6 +913,7 @@ impl Conn {
             ex.resp_keep_alive = rh.keep_alive;
             let head = client_head(ex, &rh, framing);
             drop(rh);
+            ex.answered(status, now);
             ex.resp_in.drain(..head_len);
             self.queue_client(&head, now);
             ex.resp = resp;
@@ -872,6 +927,7 @@ impl Conn {
                 RespBody::Length(remaining) => {
                     let take = (*remaining).min(ex.resp_in.len() as u64) as usize;
                     piece.extend_from_slice(&ex.resp_in[..take]);
+                    ex.bytes_out += take as u64;
                     ex.resp_in.drain(..take);
                     *remaining -= take as u64;
                     if *remaining == 0 {
@@ -880,6 +936,9 @@ impl Conn {
                 }
                 RespBody::Chunked(decoder) => {
                     let (used, chunk) = decoder.feed(&ex.resp_in).map_err(|_| ())?;
+                    if let Chunk::Data(data) = &chunk {
+                        ex.bytes_out += data.len() as u64;
+                    }
                     match chunk {
                         Chunk::Data(data) if ex.rechunk => encode_chunk(&mut piece, data),
                         Chunk::Data(data) => piece.extend_from_slice(data),
@@ -894,6 +953,7 @@ impl Conn {
                     ex.resp_in.drain(..used);
                 }
                 RespBody::Close => {
+                    ex.bytes_out += ex.resp_in.len() as u64;
                     if ex.rechunk {
                         encode_chunk(&mut piece, &ex.resp_in);
                     } else {
@@ -993,6 +1053,7 @@ impl Conn {
             };
         }
         let status = if why == Failure::Timeout { 504 } else { 502 };
+        if why == Failure::Timeout { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
         let Peer::Tcp(addr) = ex.peer else {
             return self.fail(ex, status);
         };
@@ -1013,6 +1074,7 @@ impl Conn {
         let Some((next, inflight)) = next else {
             return self.fail(ex, status);
         };
+        metrics::UPSTREAM_RETRIES.inc();
         ex.peer = Peer::Tcp(next);
         ex.inflight = inflight;
         match self.connect(&mut ex, registry, pool, now) {
@@ -1025,10 +1087,11 @@ impl Conn {
     }
 
     /// Answer with an error and close, or just close when the response already started.
-    fn fail(&mut self, ex: Box<Exchange>, status: u16) -> Alive {
+    fn fail(&mut self, mut ex: Box<Exchange>, status: u16) -> Alive {
         if ex.started {
             return Err(());
         }
+        ex.status = status;
         drop(ex);
         self.inbuf.clear();
         let body = match status {

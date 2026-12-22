@@ -82,5 +82,12 @@ Test every host through the node ports, then move ports 80 and 443 over: `servic
 | `metrics.serviceMonitor.enabled` | `false` | Prometheus Operator ServiceMonitor (needs `metrics.service.enabled`). |
 | `metrics.serviceMonitor.interval` | `30s` | |
 | `metrics.serviceMonitor.additionalLabels` | `{}` | |
+| `metrics.podMonitor.enabled` | `false` | PodMonitor for the data planes of Gateways, in every namespace. |
+| `metrics.podMonitor.interval` | `30s` | |
+| `metrics.podMonitor.additionalLabels` | `{}` | |
+| `metrics.dashboard.enabled` | `false` | The Grafana dashboard, as a ConfigMap for Grafana's sidecar. |
+| `metrics.dashboard.namespace` | release namespace | |
+| `metrics.dashboard.labels` | `grafana_dashboard: "1"` | What the sidecar selects. |
+| `metrics.dashboard.annotations` | `{}` | For example `grafana_folder: Networking`. |
 
 `deploy/install.yaml` in the repository is this chart rendered with its defaults (`deploy/render-install.sh`).

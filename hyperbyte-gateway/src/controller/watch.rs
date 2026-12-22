@@ -207,7 +207,10 @@ impl Controller {
                 }
                 _ = renew.tick() => {
                     match renew_lease(&client, &self.flags).await {
-                        Ok(leader) => self.leader.store(leader, Ordering::Relaxed),
+                        Ok(leader) => {
+                            self.leader.store(leader, Ordering::Relaxed);
+                            crate::metrics::set_leader(leader);
+                        }
                         Err(err) => log::warn!("lease: {err:#}"),
                     }
                     continue;
@@ -221,6 +224,7 @@ impl Controller {
                 Ok(latest) => latest,
                 Err(err) => {
                     log::warn!("reconcile: {err:#}");
+                    crate::metrics::config_failed();
                     continue;
                 }
             };
@@ -238,6 +242,7 @@ impl Controller {
                 Ok(()) => Some((tokio::time::Instant::now(), leader)),
                 Err(err) => {
                     log::warn!("reconcile: {err:#}");
+                    crate::metrics::config_failed();
                     None
                 }
             };
@@ -306,6 +311,7 @@ impl Controller {
         compiled.plan.https_port = self.flags.https_port;
         reuse_handles(&self.plan.load(), &mut compiled.plan);
         self.plan.store(Arc::new(compiled.plan));
+        crate::metrics::config_served(compiled.rejected.len());
         let mut report = compiled.gateway;
 
         if let Some(push) = push {
@@ -430,6 +436,7 @@ impl Controller {
                 next.hosts.len()
             );
             plan.store(Arc::new(next));
+            crate::metrics::config_served(0);
             ready.store(true, Ordering::Relaxed);
         });
         tokio::select! {

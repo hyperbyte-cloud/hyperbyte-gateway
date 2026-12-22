@@ -57,7 +57,7 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
             namespace: "static".into(),
             service: "upstream".into(),
             limits: Arc::new(LimitState::from_limits(Limits::default())),
-            requests_ok: crate::metrics::counter("static", "static", "upstream", 200, path),
+            metrics: crate::metrics::route("static", "static", "upstream", path),
         }],
     });
     if host_name.is_empty() {
