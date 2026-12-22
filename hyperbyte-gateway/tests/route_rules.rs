@@ -289,3 +289,28 @@ fn bcrypt_logins_do_not_hold_up_other_requests() {
         assert!(text(&guess.join().unwrap()).starts_with("HTTP/1.1 401"));
     }
 }
+
+#[test]
+fn pingora_retries_a_kept_alive_connection_the_backend_closed() {
+    // One endpoint. Every second request is read and then dropped, as when a keep-alive
+    // timer fires just as the request arrives.
+    let origin = RecordingOrigin::with_handler(|i, _, sock| i % 2 == 0 && sock.write_all(OK2).is_ok());
+    let port = start_pingora(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
+    for i in 0..10 {
+        let resp = text(&exchange(port, &get("/", ""), WAIT));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{i}: {resp}");
+    }
+}
+
+#[test]
+fn both_engines_say_504_for_a_backend_that_is_too_slow() {
+    let origin = RecordingOrigin::with_handler(|_, _, _| {
+        thread::sleep(Duration::from_secs(5));
+        false
+    });
+    let make = || plan_for_ingresses(ingress("/", json!({"proxy-read-timeout": "1"}), false), origin.addr());
+    for port in [start_fast(make()), start_pingora(make())] {
+        let resp = text(&exchange(port, &get("/", ""), Duration::from_secs(4)));
+        assert!(resp.starts_with("HTTP/1.1 504"), "{resp}");
+    }
+}

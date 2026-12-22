@@ -239,9 +239,11 @@ impl NextUpstream {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Canary {
     pub backend: String,
+    /// Counted under the canary Ingress, as on ingress-nginx.
+    pub metrics: Arc<crate::metrics::RouteMetrics>,
     pub weight: u32,
     pub header: Option<String>,
     pub header_value: Option<String>,
@@ -650,7 +652,8 @@ impl LimitState {
     /// Admit `client`'s request, or `None` when it is over a limit. Dropping the slot frees
     /// its place under `limit-connections`, on the state it was taken from.
     pub fn acquire(self: &Arc<Self>, client: IpAddr) -> Option<LimitSlot> {
-        self.try_acquire(client).then(|| LimitSlot(Arc::clone(self)))
+        // The shared count is touched only by routes that need it.
+        self.try_acquire(client).then(|| LimitSlot(self.connection_max.map(|_| Arc::clone(self))))
     }
 
     fn try_acquire(&self, client: IpAddr) -> bool {
@@ -672,12 +675,12 @@ impl LimitState {
 }
 
 /// An admitted request. See [`LimitState::acquire`].
-pub struct LimitSlot(Arc<LimitState>);
+pub struct LimitSlot(Option<Arc<LimitState>>);
 
 impl Drop for LimitSlot {
     fn drop(&mut self) {
-        if self.0.connection_max.is_some() {
-            self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        if let Some(state) = &self.0 {
+            state.connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -928,8 +931,8 @@ pub struct PathRule {
     pub namespace: String,
     pub service: String,
     pub limits: Arc<LimitState>,
-    /// Pre-resolved so the request path does not look up label strings.
-    pub requests_ok: prometheus::IntCounter,
+    /// Resolved here so the request path does not look up label strings.
+    pub metrics: Arc<crate::metrics::RouteMetrics>,
 }
 
 pub struct HostRoute {
@@ -1264,6 +1267,7 @@ mod tests {
     fn canary_follows_ingress_nginx_precedence() {
         let c = |header: Option<&str>, value: Option<&str>, weight: u32| Canary {
             backend: "c".into(),
+            metrics: crate::metrics::route("canary", "ns", "c", "/"),
             weight,
             header: header.map(Into::into),
             header_value: value.map(Into::into),
@@ -1324,7 +1328,7 @@ mod tests {
             namespace: "ns".into(),
             service: "svc".into(),
             limits: Arc::new(LimitState::from_limits(Limits::default())),
-            requests_ok: crate::metrics::counter("ing", "ns", "svc", 200, "/"),
+            metrics: crate::metrics::route("ing", "ns", "svc", "/"),
         }
     }
 

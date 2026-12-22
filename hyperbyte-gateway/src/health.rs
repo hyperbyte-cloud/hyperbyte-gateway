@@ -14,6 +14,8 @@ pub struct Health {
     pub port: u16,
     /// `/readyz` answers 200 once set. A data plane sets it when its first config arrives.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
+    /// What is being served, for the metrics about backends and certificates.
+    pub plan: Arc<arc_swap::ArcSwap<crate::plan::Plan>>,
 }
 
 #[async_trait]
@@ -37,6 +39,7 @@ impl BackgroundService for Health {
                 accepted = listener.accept() => {
                     let Ok((mut sock, _)) = accepted else { continue };
                     let ready = self.ready.load(std::sync::atomic::Ordering::Relaxed);
+                    let plan = Arc::clone(&self.plan);
                     tokio::spawn(async move {
                         let mut buf = BytesMut::with_capacity(1024);
                         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -61,7 +64,7 @@ impl BackgroundService for Health {
                             "/healthz" | "/healthz/" => (200, "text/plain", "ok\n".to_string()),
                             "/readyz" | "/readyz/" if ready => (200, "text/plain", "ok\n".to_string()),
                             "/readyz" | "/readyz/" => (503, "text/plain", "waiting for config\n".to_string()),
-                            "/metrics" => (200, "text/plain; version=0.0.4", metrics::encode()),
+                            "/metrics" => (200, "text/plain; version=0.0.4", metrics::encode(&plan.load_full())),
                             _ => (404, "text/plain", "not found\n".to_string()),
                         };
                         let resp = format!(

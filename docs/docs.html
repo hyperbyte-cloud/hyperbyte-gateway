@@ -419,8 +419,36 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
             <tr><td><code>/metrics</code></td><td>Prometheus text.</td></tr>
           </tbody>
         </table>
-        <p>The request counter keeps ingress-nginx's name and labels, so existing dashboards keep working:</p>
-        <pre class="code"><button class="copy" type="button">Copy</button><code>nginx_ingress_controller_requests{ingress, namespace, service, status, path}</code></pre>
+        <p>Metrics that ingress-nginx also has keep its names, so dashboards and alerts built on them carry over:</p>
+        <table>
+          <thead><tr><th>Metric</th><th>Labels</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>nginx_ingress_controller_requests</code></td><td><code>ingress</code>, <code>namespace</code>, <code>service</code>, <code>status</code>, <code>path</code></td><td>Requests answered, by the status the client was sent. <code>499</code>: the client left first. Ingress <code>-</code>: no route matched.</td></tr>
+            <tr><td><code>nginx_ingress_controller_request_duration_seconds</code></td><td><code>ingress</code>, <code>namespace</code>, <code>service</code>, <code>path</code></td><td>Histogram: first byte of a proxied request to last byte of its response.</td></tr>
+            <tr><td><code>nginx_ingress_controller_header_duration_seconds</code></td><td><code>ingress</code>, <code>namespace</code>, <code>service</code>, <code>path</code></td><td>Histogram: how long the backend took to answer with a response head.</td></tr>
+            <tr><td><code>nginx_ingress_controller_ssl_expire_time_seconds</code></td><td><code>host</code></td><td>When each served certificate expires.</td></tr>
+            <tr><td><code>hyperbyte_gateway_request_body_bytes_total</code>, <code>hyperbyte_gateway_response_body_bytes_total</code></td><td><code>ingress</code>, <code>namespace</code>, <code>service</code>, <code>path</code></td><td>Body bytes from and to clients.</td></tr>
+            <tr><td><code>hyperbyte_gateway_client_connections</code></td><td><code>listener</code></td><td>Open connections: <code>http</code>, <code>https</code>, <code>h2</code>.</td></tr>
+            <tr><td><code>hyperbyte_gateway_upstream_connections</code></td><td><code>state</code></td><td>Backend connections, <code>active</code> or <code>idle</code>.</td></tr>
+            <tr><td><code>hyperbyte_gateway_upstream_requests_total</code></td><td><code>engine</code>, <code>connection</code></td><td>Attempts sent to backends on a <code>new</code> or <code>reused</code> connection.</td></tr>
+            <tr><td><code>hyperbyte_gateway_upstream_failures_total</code></td><td><code>reason</code></td><td>Attempts that failed before a response: <code>error</code> or <code>timeout</code>.</td></tr>
+            <tr><td><code>hyperbyte_gateway_upstream_retries_total</code></td><td>none</td><td>Requests tried again on another endpoint.</td></tr>
+            <tr><td><code>hyperbyte_gateway_backend_endpoints</code></td><td><code>backend</code>, <code>state</code></td><td>Endpoints per backend, <code>healthy</code> or <code>ejected</code> after a failure.</td></tr>
+            <tr><td><code>hyperbyte_gateway_config_last_success_timestamp_seconds</code></td><td>none</td><td>When configuration was last read and served.</td></tr>
+            <tr><td><code>hyperbyte_gateway_config_reloads_total</code></td><td><code>result</code></td><td>Configuration reads, <code>success</code> or <code>error</code>.</td></tr>
+            <tr><td><code>hyperbyte_gateway_config_rejected</code></td><td>none</td><td>Problems in the current configuration. The log names each one.</td></tr>
+            <tr><td><code>process_cpu_seconds_total</code>, <code>process_resident_memory_bytes</code></td><td>none</td><td>CPU and memory of the process, with its other <code>process_*</code> metrics.</td></tr>
+          </tbody>
+        </table>
+        <h3>Prometheus and Grafana</h3>
+        <p>With the Prometheus Operator and Grafana's dashboard sidecar, as in kube-prometheus-stack, the chart sets up scraping and a dashboard:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>helm upgrade hyperbyte-gateway hyperbyte/hyperbyte-gateway -n hyperbyte-gateway --reuse-values \
+  --set metrics.service.enabled=true \
+  --set metrics.serviceMonitor.enabled=true \
+  --set metrics.podMonitor.enabled=true \
+  --set metrics.dashboard.enabled=true</code></pre>
+        <p><code>podMonitor</code> covers the data planes of Gateways. If your Prometheus selects monitors by label, add it under <code>additionalLabels</code>. Without the sidecar, import <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway/blob/main/charts/hyperbyte-gateway/dashboards/hyperbyte-gateway.json">the dashboard's JSON</a> in Grafana. When you scrape without the Operator, set <code>honor_labels: true</code>, or Prometheus renames <code>namespace</code> and <code>service</code>.</p>
+        <p><img src="img/grafana-dashboard.png" alt="The Grafana dashboard: request rate, errors, response times and certificate expiry" width="1600" height="1490" loading="lazy" style="max-width:100%;height:auto"></p>
         <p>Logs go to stderr; set the level with <code>RUST_LOG</code> (for example <code>RUST_LOG=info</code> or <code>debug</code>). <code>--access-log</code> writes one line per request — client, host, method, path and status — from a side thread. In this release it records requests served by Pingora (HTTP/2 and HTTPS or gRPC backends); requests on the HTTP/1 event loop are counted in the metric but not logged.</p>
       </section>
 

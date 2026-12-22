@@ -100,6 +100,7 @@ async fn serve(
     peer: SocketAddr,
     shutdown: ShutdownWatch,
 ) -> anyhow::Result<()> {
+    let _open = crate::metrics::H2Connection::open();
     socket.set_nonblocking(true)?;
     let tcp = tokio::net::TcpStream::from_std(socket)?;
     let mut l4: L4Stream = tcp.into();

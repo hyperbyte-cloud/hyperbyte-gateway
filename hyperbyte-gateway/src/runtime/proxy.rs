@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -9,10 +9,12 @@ use bytes::Bytes;
 use http::StatusCode;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::HttpPeer;
-use pingora::proxy::{ProxyHttp, Session};
+use pingora::protocols::Digest;
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::Error;
 use pingora::Result;
 
+use crate::metrics::{self, Outcome};
 use crate::plan::{apply_rewrite, https_location, match_on, mono_ms, BasicAuth, InFlight, LimitSlot, Limits, PathRule, Plan};
 use crate::runtime::log::AccessLog;
 use crate::runtime::upstream::{build_peer, choose_endpoint};
@@ -51,10 +53,10 @@ pub struct Ctx {
     connect_timeout: Duration,
     read_timeout: Duration,
     send_timeout: Duration,
-    ingress: String,
-    namespace: String,
-    service: String,
-    path_label: String,
+    started: Instant,
+    /// When the first backend was tried, and how long until a response head came.
+    sent_at: Option<Instant>,
+    header_took: Option<Duration>,
 }
 
 impl Ctx {
@@ -83,10 +85,9 @@ impl Ctx {
             connect_timeout: Duration::from_secs(60),
             read_timeout: Duration::from_secs(60),
             send_timeout: Duration::from_secs(60),
-            ingress: String::new(),
-            namespace: String::new(),
-            service: String::new(),
-            path_label: String::new(),
+            started: Instant::now(),
+            sent_at: None,
+            header_took: None,
         }
     }
 }
@@ -163,10 +164,6 @@ impl ProxyHttp for IngressProxy {
 
         let rule = path_rule(&plan, ctx);
         if let Some(rule) = rule {
-            ctx.ingress = rule.ingress.clone();
-            ctx.namespace = rule.namespace.clone();
-            ctx.service = rule.service.clone();
-            ctx.path_label = rule.path_label.clone();
             if let Some(limit) = rule.body_limit {
                 ctx.body_limit = limit;
             }
@@ -244,7 +241,6 @@ impl ProxyHttp for IngressProxy {
                 ctx.use_canary = decided_canary.unwrap_or_else(|| canary_selected(session, canary));
                 if ctx.use_canary {
                     ctx.backend_id = canary.backend.clone();
-                    ctx.service = canary.backend.clone();
                 }
             }
             if let Some(affinity) = &rule.affinity {
@@ -285,8 +281,9 @@ impl ProxyHttp for IngressProxy {
             .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, format!("unknown backend {}", ctx.backend_id)))?;
         let set = handle.set.load();
         let choice = choose_endpoint(&set, session, &ctx.tried, ctx.sticky)
-            .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, "no healthy endpoint"))?;
+            .ok_or_else(|| Error::explain(pingora::ErrorType::HTTPStatus(502), "no endpoint left to try"))?;
         ctx.addr = Some(choice.addr);
+        ctx.sent_at.get_or_insert_with(Instant::now);
         ctx._inflight = choice.inflight;
         if let Some(rule) = path_rule(&plan, ctx) {
             if let Some(affinity) = &rule.affinity {
@@ -348,7 +345,21 @@ impl ProxyHttp for IngressProxy {
         Ok(())
     }
 
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        reused: bool,
+        _peer: &HttpPeer,
+        _fd: std::os::unix::io::RawFd,
+        _digest: Option<&Digest>,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if reused { &metrics::PINGORA_UPSTREAM_REUSED } else { &metrics::PINGORA_UPSTREAM_NEW }.inc();
+        Ok(())
+    }
+
     async fn response_filter(&self, _session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
+        ctx.header_took = ctx.header_took.or(ctx.sent_at.map(|at| at.elapsed()));
         if let Some(rule) = path_rule(&ctx.plan, ctx) {
             if let Some(cors) = &rule.cors {
                 apply_cors(upstream_response, cors)?;
@@ -362,7 +373,9 @@ impl ProxyHttp for IngressProxy {
 
     fn fail_to_connect(&self, session: &mut Session, _peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
         self.note_attempt(ctx, true);
+        if is_timeout(&e) { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
         if self.should_retry(session, ctx, true) {
+            metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         }
         e
@@ -378,15 +391,44 @@ impl ProxyHttp for IngressProxy {
     ) -> Box<Error> {
         let timeout = is_timeout(&e);
         self.note_attempt(ctx, timeout || is_connect_error(&e));
+        if *e.esource() == pingora::ErrorSource::Upstream && ctx.header_took.is_none() && !client_reused {
+            if timeout { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
+        }
         let mut e = e.more_context(format!("Peer: {peer}"));
         if self.should_retry(session, ctx, timeout) {
+            metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         } else if !session.req_header().method.is_idempotent() {
             e.set_retry(false);
         } else {
+            // The backend had closed a kept-alive connection: that says nothing about the
+            // endpoint, so it may be tried again.
             e.retry.decide_reuse(client_reused);
+            if client_reused {
+                ctx.tried.retain(|tried| Some(*tried) != ctx.addr);
+            }
         }
         e
+    }
+
+    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Self::CTX) -> FailToProxy {
+        use pingora::{ErrorSource, ErrorType};
+        let code = match (e.etype(), e.esource()) {
+            (ErrorType::HTTPStatus(code), _) => *code,
+            // The client is gone.
+            (ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed, ErrorSource::Downstream) => 0,
+            (_, ErrorSource::Downstream) => 400,
+            // As the HTTP/1 engine answers, and nginx.
+            _ if is_timeout(e) => 504,
+            _ if ctx.sent_at.is_some() => 502,
+            _ => 500,
+        };
+        if code > 0 {
+            if let Err(err) = session.respond_error(code).await {
+                log::debug!("error response to {}: {err}", ctx.remote);
+            }
+        }
+        FailToProxy { error_code: code, can_reuse_downstream: false }
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
@@ -398,13 +440,24 @@ impl ProxyHttp for IngressProxy {
                 set.note_success(index);
             }
         }
-        let status = response_status(session).unwrap_or(if e.is_some() { 502 } else { 0 });
-        if status == 200 {
-            if let Some(rule) = path_rule(plan, ctx) {
-                rule.requests_ok.inc();
-            }
+        let status = response_status(session).unwrap_or(match e {
+            Some(e) if *e.esource() == pingora::ErrorSource::Downstream => 499,
+            Some(_) => 502,
+            None => 0,
+        });
+        let rule = path_rule(plan, ctx);
+        let canary = rule.and_then(|r| r.canary.as_ref()).filter(|_| ctx.use_canary);
+        let route = canary.map(|c| &c.metrics).or(rule.map(|r| &r.metrics)).unwrap_or(metrics::unmatched());
+        if ctx.sent_at.is_some() {
+            route.record(Outcome {
+                status,
+                took: ctx.started.elapsed(),
+                header_took: ctx.header_took,
+                bytes_in: session.as_downstream().body_bytes_read() as u64,
+                bytes_out: session.as_downstream().body_bytes_sent() as u64,
+            });
         } else {
-            crate::metrics::record(&ctx.ingress, &ctx.namespace, &ctx.service, status, &ctx.path_label);
+            route.count(status);
         }
         if let Some(access) = &self.access {
             access.record(format!(

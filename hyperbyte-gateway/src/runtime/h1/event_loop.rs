@@ -26,7 +26,8 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
     let mut listener = net::listen_reuse(port)?;
     poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
     let mut conns: Slab<Conn> = Slab::new();
-    let mut pool = Pool::default();
+    let stats = crate::metrics::worker(opts.tls.is_some());
+    let mut pool = Pool::new(Arc::clone(&stats));
     let mut scratch = vec![0u8; 64 * 1024];
     let mut next_tick = Instant::now() + TICK;
     let mut accept_pending = false;
@@ -69,6 +70,7 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
             for _ in 0..ACCEPT_BATCH {
                 match listener.accept() {
                     Ok((stream, peer)) => {
+                        stats.accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let entry = conns.vacant_entry();
                         let slot = entry.key();
                         match Conn::new(poll.registry(), slot, stream, peer, Arc::clone(opts), now) {
@@ -107,6 +109,7 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
             }
             close_dead(&mut conns, &mut pool, &mut dead);
             pool.expire(now);
+            pool.publish(conns.len());
         }
     }
 }

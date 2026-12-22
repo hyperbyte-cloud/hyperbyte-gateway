@@ -337,7 +337,7 @@ fn finish_rule(
     backend: String,
     access: &Access,
 ) -> PathRule {
-    let service = backend.clone();
+    let service = service_name(&backend).to_string();
     let limits = Limits {
         rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
         rpm: annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm").and_then(|v| v.parse().ok()),
@@ -380,10 +380,15 @@ fn finish_rule(
         redirect: None,
         ingress: ingress_name.to_string(),
         namespace: namespace.to_string(),
-        service: service.clone(),
+        metrics: crate::metrics::route(ingress_name, namespace, &service, path),
+        service,
         limits: Arc::new(crate::plan::LimitState::from_limits(limits)),
-        requests_ok: crate::metrics::counter(ingress_name, namespace, &service, 200, path),
     }
+}
+
+/// The Service in a backend id (`namespace/service/port`): the `service` label.
+fn service_name(backend: &str) -> &str {
+    backend.split('/').nth(1).unwrap_or(backend)
 }
 
 fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress]) {
@@ -407,7 +412,9 @@ fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
                 let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
                 if let Some(slot) = find_path_mut(plan, &host, &path_str) {
-                    slot.canary = Some(Canary { backend: id, weight, header: header.clone(), header_value: header_value.clone() });
+                    let name = ing.metadata.name.as_deref().unwrap_or("");
+                    let metrics = crate::metrics::route(name, &namespace, service_name(&id), &path_str);
+                    slot.canary = Some(Canary { backend: id, metrics, weight, header: header.clone(), header_value: header_value.clone() });
                 }
             }
         }

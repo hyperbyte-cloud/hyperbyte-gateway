@@ -9,10 +9,14 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mio::{Interest, Registry, Token};
 use slab::Slab;
+
+use crate::metrics::WorkerStats;
 
 /// ingress-nginx `upstream-keepalive-connections`: idle connections kept per worker.
 const MAX_IDLE: usize = 320;
@@ -111,9 +115,21 @@ pub(super) struct Pool {
     /// Idle connections by peer, the most recently used last.
     idle: HashMap<Peer, Vec<usize>>,
     idle_count: usize,
+    stats: Arc<WorkerStats>,
 }
 
 impl Pool {
+    pub(super) fn new(stats: Arc<WorkerStats>) -> Self {
+        Self { stats, ..Self::default() }
+    }
+
+    /// Publish how many connections there are, of the worker's `clients` and to backends.
+    pub(super) fn publish(&self, clients: usize) {
+        self.stats.clients.store(clients as u64, Relaxed);
+        self.stats.upstreams.store(self.conns.len() as u64, Relaxed);
+        self.stats.upstreams_idle.store(self.idle_count as u64, Relaxed);
+    }
+
     pub(super) fn get(&mut self, id: usize) -> Option<&mut Upstream> {
         self.conns.get_mut(id)
     }
@@ -126,6 +142,7 @@ impl Pool {
             let up = &mut self.conns[id];
             if up.stream.is_quiet() {
                 up.owner = Some(owner);
+                self.stats.upstream_reused.fetch_add(1, Relaxed);
                 return Some(id);
             }
             self.conns.remove(id);
@@ -164,6 +181,7 @@ impl Pool {
             requests: 0,
             idle_since: now,
         });
+        self.stats.upstream_new.fetch_add(1, Relaxed);
         Ok(id)
     }
 
@@ -221,7 +239,7 @@ impl Pool {
 
     /// Close what has been idle too long.
     pub(super) fn expire(&mut self, now: Instant) {
-        let Pool { conns, idle, idle_count } = self;
+        let Pool { conns, idle, idle_count, .. } = self;
         idle.retain(|_, ids| {
             let expired = ids.iter().take_while(|id| now.saturating_duration_since(conns[**id].idle_since) >= IDLE_TIMEOUT).count();
             for id in ids.drain(..expired) {
