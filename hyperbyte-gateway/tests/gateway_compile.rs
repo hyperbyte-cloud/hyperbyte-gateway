@@ -3,6 +3,7 @@ use hyperbyte_gateway::controller::{compile, ClusterView, WatchConfig};
 use hyperbyte_gateway::plan::{match_http, match_request};
 use k8s_openapi::api::core::v1::{Namespace, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use serde_json::json;
 
 fn obj<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).unwrap()
@@ -318,4 +319,86 @@ fn wildcard_matches_multiple_labels() {
     let out = compile_hosts(host_gateway(Some("*.example.com")), vec![host_route("r", serde_json::json!([]), "web")]);
     assert!(match_request(&out.plan, "a.b.example.com", "/").is_some());
     assert!(match_request(&out.plan, "example.com", "/").is_none(), "the wildcard needs at least one label");
+}
+
+fn route_with(rules: serde_json::Value, pods: usize) -> hyperbyte_gateway::controller::CompileOutput {
+    let route = obj(json!({"metadata": {"name": "r", "namespace": "shop"}, "spec": {
+        "parentRefs": [{"name": "web"}], "hostnames": ["app.example.com"], "rules": rules}}));
+    let ips: Vec<_> = (1..=pods).map(|i| json!({"addresses": [format!("10.0.0.{i}")]})).collect();
+    let slice = obj(json!({"metadata": {"name": "web-1", "namespace": "shop", "labels": {"kubernetes.io/service-name": "web"}},
+        "addressType": "IPv4", "endpoints": ips, "ports": [{"name": "http", "port": 8080}]}));
+    let service = obj(
+        json!({"metadata": {"name": "web", "namespace": "shop"}, "spec": {"ports": [{"name": "http", "port": 80, "targetPort": 8080}]}}),
+    );
+    let gateway = obj(json!({"metadata": {"name": "web", "namespace": "shop"}, "spec": {"gatewayClassName": "hyperbyte",
+        "listeners": [{"name": "http", "port": 80, "protocol": "HTTP"}]}}));
+    let class = obj(json!({"metadata": {"name": "hyperbyte"}, "spec": {"controllerName": "hyperbyte.cloud/ingress"}}));
+    let view = ClusterView {
+        ingresses: &[],
+        services: &[service],
+        slices: &[slice],
+        secrets: &[],
+        config: None,
+        default_secret: None,
+        gateway_classes: &[class],
+        gateways: &[gateway],
+        http_routes: &[route],
+        grants: &[],
+        namespaces: &[],
+    };
+    compile(&WatchConfig::default(), &view)
+}
+
+fn route_conditions(out: &hyperbyte_gateway::controller::CompileOutput) -> Vec<(String, String, String, String)> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let conditions = out.gateway.routes[0].status["parents"][0]["conditions"].as_array().unwrap();
+    conditions.iter().map(|c| (text(&c["type"]), text(&c["status"]), text(&c["reason"]), text(&c["message"]))).collect()
+}
+
+#[test]
+fn a_route_uses_every_pod_of_its_service() {
+    for backend in [json!({"name": "web", "port": 80}), json!({"name": "web", "port": 80, "weight": 100})] {
+        let out = route_with(json!([{"backendRefs": [backend]}]), 3);
+        let set = out.plan.backends.values().next().unwrap().set.load();
+        let mut hits = [0; 3];
+        for _ in 0..300 {
+            hits[set.select(None, &[], None).unwrap()] += 1;
+        }
+        assert_eq!(hits, [100, 100, 100], "{backend}");
+    }
+}
+
+#[test]
+fn an_unresolved_backend_is_refused_its_share() {
+    let refs = json!([{"name": "web", "port": 80, "weight": 3}, {"name": "missing", "port": 80, "weight": 1}]);
+    let out = route_with(json!([{"backendRefs": refs}]), 2);
+    let set = out.plan.backends.values().next().unwrap().set.load();
+    assert_eq!((0..100).filter(|_| set.refuses()).count(), 25);
+}
+
+#[test]
+fn what_a_route_loses_is_in_its_status() {
+    let backend = json!([{"name": "web", "port": 80}]);
+    let rewrite =
+        json!({"filters": [{"type": "URLRewrite", "urlRewrite": {}}], "backendRefs": backend, "matches": [{"path": {"value": "/old"}}]});
+    let post = json!({"matches": [{"method": "POST"}], "backendRefs": backend});
+    let plain = json!({"backendRefs": backend});
+
+    let out = route_with(json!([rewrite, post, plain]), 1);
+    let conditions = route_conditions(&out);
+    assert!(conditions.iter().any(|(t, s, ..)| t == "Accepted" && s == "True"), "{conditions:?}");
+    let (_, _, reason, message) = conditions.iter().find(|(t, s, ..)| t == "PartiallyInvalid" && s == "True").expect("PartiallyInvalid");
+    assert_eq!(reason, "UnsupportedValue");
+    assert!(
+        message.starts_with("Dropped Rule") && message.contains("rule 1") && message.contains("URLRewrite") && message.contains("rule 2"),
+        "{message}"
+    );
+    let old = hyperbyte_gateway::plan::match_request(&out.plan, "app.example.com", "/old").unwrap();
+    assert_eq!(old.backend_id, "", "answered 500, not proxied without its filter");
+
+    let nothing_left = route_conditions(&route_with(json!([rewrite, post]), 1));
+    assert!(nothing_left.iter().any(|(t, s, r, _)| t == "Accepted" && s == "False" && r == "UnsupportedValue"), "{nothing_left:?}");
+
+    let fine = route_conditions(&route_with(json!([plain]), 1));
+    assert!(!fine.iter().any(|(t, ..)| t == "PartiallyInvalid"), "{fine:?}");
 }

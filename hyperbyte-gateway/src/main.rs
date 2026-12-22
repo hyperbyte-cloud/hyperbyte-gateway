@@ -1,3 +1,6 @@
+// A panic is for bugs, and the compiler can rule most of those out: handle the case instead.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 #[cfg(unix)]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -289,7 +292,7 @@ fn run(args: Args) -> anyhow::Result<()> {
                 }
             };
             let opts = ServeOptions { handoff, ..ServeOptions::default() };
-            serve_http_with(Arc::clone(&plan), args.http_port, threads, opts);
+            serve_http_with(Arc::clone(&plan), args.http_port, threads, opts)?;
         }
         HttpEngine::Pingora => service.add_tcp(&format!("0.0.0.0:{}", args.http_port)),
     }
@@ -305,7 +308,7 @@ fn run(args: Args) -> anyhow::Result<()> {
             h2_service.threads = Some(threads);
             server.add_service(h2_service);
             let opts = ServeOptions { tls: Some(tls), h2: Some(h2), handoff, ..ServeOptions::default() };
-            serve_http_with(Arc::clone(&plan), args.https_port, threads, opts);
+            serve_http_with(Arc::clone(&plan), args.https_port, threads, opts)?;
         }
         HttpsEngine::Pingora => {
             let mut tls =

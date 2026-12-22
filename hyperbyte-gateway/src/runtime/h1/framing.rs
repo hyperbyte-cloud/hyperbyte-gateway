@@ -106,7 +106,7 @@ fn parse_length(v: &[u8]) -> Option<u64> {
 
 /// Headers the proxy drops from a request because they are hop-by-hop or because it sets them.
 fn dropped_request_header(name: &str, upgrade: bool) -> bool {
-    const DROP: [&str; 13] = [
+    const DROP: [&str; 14] = [
         "connection",
         "keep-alive",
         "te",
@@ -117,6 +117,7 @@ fn dropped_request_header(name: &str, upgrade: bool) -> bool {
         "x-hb-client-addr",
         "x-hb-forwarded-proto",
         "x-hb-canary",
+        "x-hb-admitted",
         "x-real-ip",
         "x-forwarded-for",
         "x-forwarded-host",
@@ -427,10 +428,15 @@ impl ChunkedDecoder {
             self.state = match self.state {
                 Size { digits } => match b {
                     b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' => {
+                        let value = match b {
+                            b'0'..=b'9' => b - b'0',
+                            b'a'..=b'f' => b - b'a' + 10,
+                            _ => b - b'A' + 10,
+                        };
                         if self.size > (i64::MAX as u64) / 16 {
                             return bad;
                         }
-                        self.size = self.size * 16 + u64::from((b as char).to_digit(16).unwrap());
+                        self.size = self.size * 16 + u64::from(value);
                         Size { digits: digits.saturating_add(1) }
                     }
                     _ if digits == 0 => return bad,
@@ -480,7 +486,8 @@ impl ChunkedDecoder {
                     b'\n' => Trailer { line: 0 },
                     _ => return bad,
                 },
-                Data => unreachable!(),
+                // Handled above, before a byte is taken.
+                Data => return bad,
                 Done => return Ok((i - 1, Chunk::End)),
             };
         }

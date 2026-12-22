@@ -445,14 +445,26 @@ fn ensure_backend(
             _ => "80".into(),
         })
         .unwrap_or_else(|| "80".into());
-    let id = format!("{namespace}/{}/{}", svc.name, port_label);
+    // Ingresses may reach one Service port in different ways, so how is part of the id.
+    let protocol =
+        annotation(ing, "nginx.ingress.kubernetes.io/backend-protocol").and_then(|v| Protocol::parse(&v)).unwrap_or(Protocol::Http);
+    let policy = lb_policy(ing);
+    let mut id = format!("{namespace}/{}/{}", svc.name, port_label);
+    if protocol != Protocol::Http {
+        id.push_str(&format!("/{protocol:?}").to_ascii_lowercase());
+    }
+    id.push_str(match policy {
+        LbPolicy::RoundRobin => "",
+        LbPolicy::LeastConn => "/least_conn",
+        LbPolicy::Hash(HashKey::RequestUri) => "/hash_uri",
+        LbPolicy::Hash(HashKey::Host) => "/hash_host",
+        LbPolicy::Hash(HashKey::RemoteAddr) => "/hash_remote_addr",
+    });
     if plan.backends.contains_key(&id) {
         return id;
     }
     let addrs = resolve_endpoints(view, namespace, &svc.name, svc.port.as_ref());
-    let protocol =
-        annotation(ing, "nginx.ingress.kubernetes.io/backend-protocol").and_then(|v| Protocol::parse(&v)).unwrap_or(Protocol::Http);
-    let set = BackendSet::new(id.clone(), addrs, lb_policy(ing), protocol);
+    let set = BackendSet::new(id.clone(), addrs, policy, protocol);
     plan.backends.insert(id.clone(), BackendHandle::new(set));
     id
 }
@@ -647,7 +659,7 @@ fn cors_of(ing: &Ingress) -> Option<Cors> {
     }
     let mut cors = Cors::default();
     if let Some(v) = annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-origin") {
-        cors.allow_origin = v;
+        cors.allow_origins = Cors::parse_origins(&v);
     }
     if let Some(v) = annotation(ing, "nginx.ingress.kubernetes.io/cors-allow-methods") {
         cors.allow_methods = v;

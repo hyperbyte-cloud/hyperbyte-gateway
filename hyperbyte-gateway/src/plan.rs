@@ -270,10 +270,11 @@ impl Canary {
         }
     }
 
-    /// A round-robin roll shared by both engines, so weights hold across requests.
+    /// A roll shared by both engines, so weights hold across requests. Steps of 61 visit
+    /// all of 0..100 in an order that spreads any weight evenly.
     pub fn roll() -> u32 {
         static CURSOR: AtomicUsize = AtomicUsize::new(0);
-        (CURSOR.fetch_add(1, Ordering::Relaxed) % 100) as u32
+        (CURSOR.fetch_add(1, Ordering::Relaxed) % 100 * 61 % 100) as u32
     }
 }
 
@@ -296,7 +297,8 @@ impl Affinity {
 
 #[derive(Debug, Clone)]
 pub struct Cors {
-    pub allow_origin: String,
+    /// `*`, origins, or `https://*.example.com` for any one label.
+    pub allow_origins: Vec<String>,
     pub allow_methods: String,
     pub allow_headers: String,
     pub expose_headers: String,
@@ -304,10 +306,62 @@ pub struct Cors {
     pub allow_credentials: bool,
 }
 
+impl Cors {
+    /// Origins from `cors-allow-origin`, separated by commas.
+    pub fn parse_origins(list: &str) -> Vec<String> {
+        list.split(',').map(|origin| origin.trim().to_ascii_lowercase()).filter(|origin| !origin.is_empty()).collect()
+    }
+
+    /// What `access-control-allow-origin` says to a request from `origin`; browsers accept
+    /// `*` or that one origin, never a list. `None`: this origin gets no CORS headers.
+    pub fn allowed(&self, origin: Option<&str>) -> Option<String> {
+        if self.allow_origins.iter().any(|allowed| allowed == "*") {
+            return Some("*".into());
+        }
+        let origin = origin?;
+        let asked = origin.to_ascii_lowercase();
+        let matches = |allowed: &String| match allowed.split_once("*.") {
+            None => *allowed == asked,
+            Some((scheme, domain)) => asked
+                .strip_prefix(scheme)
+                .and_then(|host| host.strip_suffix(domain)?.strip_suffix('.'))
+                .is_some_and(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+        };
+        self.allow_origins.iter().any(matches).then(|| origin.to_string())
+    }
+
+    /// The headers for a response to `origin`.
+    pub fn headers(&self, origin: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if let Some(allowed) = self.allowed(origin) {
+            out.push(("access-control-allow-origin", allowed));
+            out.push(("access-control-allow-methods", self.allow_methods.clone()));
+            out.push(("access-control-allow-headers", self.allow_headers.clone()));
+            out.push(("access-control-max-age", self.max_age.clone()));
+            if !self.expose_headers.is_empty() {
+                out.push(("access-control-expose-headers", self.expose_headers.clone()));
+            }
+            if self.allow_credentials {
+                out.push(("access-control-allow-credentials", "true".into()));
+            }
+        }
+        if !self.allow_origins.iter().any(|allowed| allowed == "*") {
+            // Caches must not give one origin's answer to another.
+            out.push(("vary", "Origin".into()));
+        }
+        out
+    }
+}
+
+/// Headers of ours that join the backend's instead of replacing them.
+pub fn adds_to_upstream(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("vary")
+}
+
 impl Default for Cors {
     fn default() -> Self {
         Self {
-            allow_origin: "*".into(),
+            allow_origins: vec!["*".into()],
             allow_methods: "GET, PUT, POST, DELETE, PATCH, OPTIONS".into(),
             allow_headers: "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"
                 .into(),
@@ -342,13 +396,21 @@ struct VerifiedLogins {
 const VERIFIED_LOGINS_CAP: usize = 10_000;
 
 impl VerifiedLogins {
-    fn get() -> &'static Self {
-        static LOGINS: OnceCell<VerifiedLogins> = OnceCell::new();
-        LOGINS.get_or_init(|| {
-            let mut salt = [0u8; 32];
-            openssl::rand::rand_bytes(&mut salt).expect("random salt");
-            Self { salt, seen: Default::default() }
-        })
+    /// `None` without a random salt: logins still work, each paying for its hash.
+    fn get() -> Option<&'static Self> {
+        static LOGINS: OnceCell<Option<VerifiedLogins>> = OnceCell::new();
+        LOGINS
+            .get_or_init(|| {
+                let mut salt = [0u8; 32];
+                match openssl::rand::rand_bytes(&mut salt) {
+                    Ok(()) => Some(Self { salt, seen: Default::default() }),
+                    Err(err) => {
+                        log::error!("no random numbers, so bcrypt logins are not remembered: {err}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     fn key(&self, hash: &str, pass: &str) -> [u8; 32] {
@@ -484,8 +546,7 @@ impl BasicAuth {
             self.users.iter().any(|(name, secret)| match secret {
                 Password::Bcrypt(hash) if *name == user => {
                     let ok = bcrypt::verify(&pass, hash).unwrap_or(false);
-                    if ok {
-                        let logins = VerifiedLogins::get();
+                    if let (true, Some(logins)) = (ok, VerifiedLogins::get()) {
                         logins.insert(logins.key(hash, &pass));
                     }
                     ok
@@ -505,8 +566,7 @@ impl BasicAuth {
             let ok = match secret {
                 Password::Plain(expected) => ct_eq(expected.as_bytes(), pass.as_bytes()),
                 Password::Bcrypt(hash) => {
-                    let logins = VerifiedLogins::get();
-                    let known = logins.contains(&logins.key(hash, &pass));
+                    let known = VerifiedLogins::get().is_some_and(|logins| logins.contains(&logins.key(hash, &pass)));
                     slow |= !known;
                     known
                 }
@@ -708,7 +768,10 @@ pub struct BackendSet {
     pub id: String,
     pub endpoints: Vec<Endpoint>,
     /// Weighted round-robin ring of indexes into `endpoints`.
-    pub ring: Vec<u16>,
+    pub ring: Vec<u32>,
+    /// Weight that is refused, of the total.
+    pub refused: (u64, u64),
+    refusals: AtomicU64,
     pub policy: LbPolicy,
     pub max_fails: u32,
     pub fail_timeout: Duration,
@@ -716,17 +779,80 @@ pub struct BackendSet {
     pub protocol: Protocol,
 }
 
+/// Longest ring. Weights that need more slots for their exact shares are rounded to fit.
+const MAX_RING: u64 = 4_096;
+
+/// The order endpoints are used in, as indexes. `groups` are `(weight, endpoints)`; each
+/// group gets its weight's share, split evenly between its endpoints, and every endpoint's
+/// turns are spread over the ring rather than bunched together.
+fn weighted_ring(groups: &[(u32, usize)]) -> Vec<u32> {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    let used = || groups.iter().filter(|(weight, n)| *weight > 0 && *n > 0).map(|(weight, n)| (u64::from(*weight), *n as u64));
+    // Turns per endpoint that give exact shares: weight / n, over a common denominator.
+    let common = used().try_fold(1u64, |all, (_, n)| (all / gcd(all, n)).checked_mul(n));
+    let exact = common.and_then(|common| used().map(|(weight, n)| weight.checked_mul(common / n)).collect::<Option<Vec<u64>>>());
+    let exact = exact.map(|turns| {
+        let shared = turns.iter().fold(0, |all, t| gcd(all, *t)).max(1);
+        turns.into_iter().map(|t| t / shared).collect::<Vec<u64>>()
+    });
+    let fits = |turns: &Vec<u64>| turns.iter().zip(used()).map(|(t, (_, n))| t.saturating_mul(n)).fold(0, u64::saturating_add) <= MAX_RING;
+    let total: u64 = used().map(|(weight, _)| weight).sum();
+    let rounded = || used().map(|(weight, n)| ((weight * MAX_RING + total * n / 2) / (total * n)).max(1)).collect();
+    let turns = exact.filter(fits).unwrap_or_else(rounded);
+
+    let mut slots = Vec::new();
+    let mut endpoint = 0u32;
+    for (turns, (_, n)) in turns.iter().zip(used()) {
+        for _ in 0..n {
+            slots.extend((0..*turns).map(|turn| ((turn as f64 + 0.5) / *turns as f64, endpoint)));
+            endpoint += 1;
+        }
+    }
+    slots.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    slots.into_iter().map(|(_, endpoint)| endpoint).collect()
+}
+
 impl BackendSet {
     pub fn new(id: impl Into<String>, addrs: Vec<SocketAddr>, policy: LbPolicy, protocol: Protocol) -> Self {
-        let endpoints: Vec<Endpoint> = addrs
+        Self::from_groups(id, vec![(1, addrs)], 0, policy, protocol)
+    }
+
+    /// Weighted groups. Each `(weight, addrs)` is one backend; weight 0 sends no traffic.
+    /// `refused` is the weight of backends that cannot be used: their share of requests is
+    /// answered 500 (see [`BackendSet::refuses`]) instead of going to the others.
+    pub fn from_groups(
+        id: impl Into<String>,
+        groups: Vec<(u32, Vec<SocketAddr>)>,
+        refused: u32,
+        policy: LbPolicy,
+        protocol: Protocol,
+    ) -> Self {
+        let ring = weighted_ring(&groups.iter().map(|(weight, addrs)| (*weight, addrs.len())).collect::<Vec<_>>());
+        let total = groups.iter().map(|(weight, _)| u64::from(*weight)).sum::<u64>() + u64::from(refused);
+        let endpoints = groups
             .into_iter()
-            .map(|addr| Endpoint { addr, weight: 1, fails: AtomicU32::new(0), down_until: AtomicU64::new(0), inflight: Arc::default() })
+            .filter(|(weight, _)| *weight > 0)
+            .flat_map(|(weight, addrs)| addrs.into_iter().map(move |addr| (weight, addr)))
+            .map(|(weight, addr)| Endpoint {
+                addr,
+                weight,
+                fails: AtomicU32::new(0),
+                down_until: AtomicU64::new(0),
+                inflight: Arc::default(),
+            })
             .collect();
-        let ring: Vec<u16> = (0..endpoints.len() as u16).collect();
         Self {
             id: id.into(),
             endpoints,
             ring,
+            refused: (u64::from(refused), total),
+            refusals: AtomicU64::new(0),
             policy,
             max_fails: 1,
             fail_timeout: Duration::from_secs(10),
@@ -735,47 +861,14 @@ impl BackendSet {
         }
     }
 
-    /// Weighted groups. Each `(weight, addrs)` is one backend. Weight 0 sends no traffic.
-    /// Slots are split across that backend's addresses so the group keeps its weight.
-    pub fn from_groups(id: impl Into<String>, groups: Vec<(u32, Vec<SocketAddr>)>, policy: LbPolicy, protocol: Protocol) -> Self {
-        let scaled = scale_weights(&groups);
-        let mut endpoints = Vec::new();
-        let mut ring = Vec::new();
-        for ((raw, addrs), weight) in groups.into_iter().zip(scaled) {
-            let weight = if weight == 0 && raw > 0 { 1 } else { weight };
-            if weight == 0 || addrs.is_empty() {
-                continue;
-            }
-            let start = endpoints.len();
-            let n = addrs.len();
-            for addr in addrs {
-                endpoints.push(Endpoint {
-                    addr,
-                    weight,
-                    fails: AtomicU32::new(0),
-                    down_until: AtomicU64::new(0),
-                    inflight: Arc::default(),
-                });
-            }
-            let base = weight / n as u32;
-            let rem = weight % n as u32;
-            for i in 0..n {
-                let slots = base + u32::from((i as u32) < rem);
-                for _ in 0..slots {
-                    ring.push((start + i) as u16);
-                }
-            }
+    /// Whether this request falls into the share of a backend that cannot be used.
+    pub fn refuses(&self) -> bool {
+        let (refused, total) = self.refused;
+        if refused == 0 {
+            return false;
         }
-        Self {
-            id: id.into(),
-            endpoints,
-            ring,
-            policy,
-            max_fails: 1,
-            fail_timeout: Duration::from_secs(10),
-            cursor: AtomicUsize::new(0),
-            protocol,
-        }
+        let turn = self.refusals.fetch_add(1, Ordering::Relaxed) % total;
+        (turn + 1) * refused / total != turn * refused / total
     }
 
     /// Count a request to endpoint `index` until the guard drops. `None` unless the policy
@@ -860,14 +953,6 @@ impl BackendSet {
         };
         Some(index)
     }
-}
-
-fn scale_weights(groups: &[(u32, Vec<SocketAddr>)]) -> Vec<u32> {
-    let max = groups.iter().map(|(weight, _)| *weight).max().unwrap_or(0);
-    if max <= 10_000 {
-        return groups.iter().map(|(weight, _)| *weight).collect();
-    }
-    groups.iter().map(|(weight, _)| if *weight == 0 { 0 } else { ((*weight as u64 * 1000) / max as u64).max(1) as u32 }).collect()
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1421,9 +1506,75 @@ mod tests {
     fn weighted_groups_keep_their_share() {
         let addr1: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addr2: SocketAddr = "127.0.0.1:2".parse().unwrap();
-        let set = BackendSet::from_groups("g", vec![(1, vec![addr1]), (3, vec![addr2])], LbPolicy::RoundRobin, Protocol::Http);
+        let set = BackendSet::from_groups("g", vec![(1, vec![addr1]), (3, vec![addr2])], 0, LbPolicy::RoundRobin, Protocol::Http);
         assert_eq!(set.ring.iter().filter(|idx| **idx == 0).count(), 1);
         assert_eq!(set.ring.iter().filter(|idx| **idx == 1).count(), 3);
+    }
+
+    #[test]
+    fn a_group_is_shared_by_all_its_endpoints() {
+        assert_eq!(weighted_ring(&[(1, 3)]), [0, 1, 2], "one Service, default weight, three pods");
+        assert_eq!(weighted_ring(&[(100, 3)]), [0, 1, 2], "the same shares need the same ring");
+        assert_eq!(weighted_ring(&[(0, 2), (5, 2)]), [0, 1], "weight 0 has no endpoints in the set");
+        assert_eq!(weighted_ring(&[(1, 0)]), [0u32; 0]);
+        // 90/10 between 7 and 3 pods, and shares too fine for the ring.
+        for groups in [vec![(90u32, 7usize), (10, 3)], vec![(999_983, 7), (17, 11)], vec![(1_000_000, 97), (1, 89), (333_333, 83)]] {
+            let ring = weighted_ring(&groups);
+            assert!(ring.len() as u64 <= MAX_RING + 300, "{}", ring.len());
+            let total: f64 = groups.iter().map(|(w, _)| f64::from(*w)).sum();
+            let mut first = 0u32;
+            for (weight, n) in &groups {
+                let ends = first..first + *n as u32;
+                let share = ring.iter().filter(|e| ends.contains(e)).count() as f64 / ring.len() as f64;
+                assert!((share - f64::from(*weight) / total).abs() < 0.03, "{groups:?}: {share}");
+                assert!(ends.clone().all(|e| ring.contains(&e)), "every pod gets traffic");
+                first = ends.end;
+            }
+        }
+    }
+
+    #[test]
+    fn weights_are_spread_not_bunched() {
+        let ring = weighted_ring(&[(90, 1), (10, 1)]);
+        assert_eq!(ring.len(), 10);
+        for weight in [10, 30, 50] {
+            let mut rolls: Vec<u32> = (0..100).map(|n| n * 61 % 100).collect();
+            let hits: Vec<usize> = (0..100).filter(|n| rolls[*n] < weight).collect();
+            assert_eq!(hits.len(), weight as usize);
+            assert!(hits.windows(2).all(|w| w[1] - w[0] <= 200 / weight as usize), "{weight}%: {hits:?}");
+            rolls.sort_unstable();
+            assert_eq!(rolls, (0..100).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_unusable_backend_keeps_its_share() {
+        let set = BackendSet::from_groups("g", vec![(3, vec!["127.0.0.1:1".parse().unwrap()])], 1, LbPolicy::RoundRobin, Protocol::Http);
+        assert_eq!((0..400).filter(|_| set.refuses()).count(), 100);
+        let all = BackendSet::from_groups("g", vec![], 2, LbPolicy::RoundRobin, Protocol::Http);
+        assert!((0..5).all(|_| all.refuses()));
+    }
+
+    #[test]
+    fn cors_answers_with_the_one_origin_that_asked() {
+        let cors = |list: &str| Cors { allow_origins: Cors::parse_origins(list), ..Cors::default() };
+        let list = cors("https://a.com, https://*.b.com ,http://C.com");
+        for (origin, ok) in [
+            ("https://a.com", true),
+            ("https://A.com", true),
+            ("http://c.com", true),
+            ("https://x.b.com", true),
+            ("https://b.com", false),
+            ("https://x.y.b.com", false),
+            ("https://evil.com/.b.com", false),
+            ("https://a.com.evil.com", false),
+            ("http://x.b.com", false),
+        ] {
+            assert_eq!(list.allowed(Some(origin)), ok.then(|| origin.to_string()), "{origin}");
+        }
+        assert_eq!(list.allowed(None), None);
+        assert_eq!(list.headers(Some("https://evil.com")), [("vary", "Origin".to_string())]);
+        assert_eq!(cors("*").allowed(None).as_deref(), Some("*"));
     }
 
     #[test]

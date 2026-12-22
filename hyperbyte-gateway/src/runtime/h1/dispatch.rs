@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::{self, RouteMetrics};
-use crate::plan::{self, match_on, Cors, HashKey, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
+use crate::plan::{self, match_on, HashKey, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
 use crate::runtime::h1::framing::{normalize_path, BodyKind, RequestHead};
 
 pub(crate) enum Action {
@@ -23,6 +23,8 @@ pub(crate) enum Action {
         body_limit: u64,
         head_limit: usize,
         metrics: Arc<RouteMetrics>,
+        /// Admitted here, so Pingora does not count the request against the limits again.
+        limit: Option<LimitSlot>,
     },
 }
 
@@ -103,8 +105,10 @@ fn decide<'a>(
         send: rule.and_then(|r| r.send_timeout).unwrap_or(plan.send_timeout),
     };
     let head_limit = rule.and_then(|r| r.proxy_buffer_size).unwrap_or(plan.proxy_buffer_size);
-    // The order is nginx's: redirects and CORS preflights (rewrite phase) come before allow
-    // lists and passwords (access phase), so nobody is asked for a password over cleartext.
+    let origin = header_value(&header_refs, "origin");
+    // The order is nginx's. Redirects and CORS preflights come first (rewrite phase), so
+    // nobody is asked for a password over cleartext; then rate limits (preaccess), so they
+    // slow down password guessing; then allow lists and passwords (access).
     if let Some(rule) = rule {
         if rule.denied {
             return reply(503, "service unavailable\n");
@@ -117,8 +121,8 @@ fn decide<'a>(
             }
         }
         if req.method.eq_ignore_ascii_case("OPTIONS") {
-            if let Some(cors) = &rule.cors {
-                return Action::Reply { status: 204, body: "", extra: cors_headers(cors) };
+            if let Some(cors) = rule.cors.as_ref().filter(|cors| cors.allowed(origin).is_some()) {
+                return Action::Reply { status: 204, body: "", extra: cors.headers(origin) };
             }
         }
     }
@@ -132,7 +136,12 @@ fn decide<'a>(
         let loc = plan::https_location(plan, req.host, req.target);
         return Action::Reply { status: 308, body: "", extra: vec![("location", loc)] };
     }
+    let mut limit = None;
     if let Some(rule) = rule {
+        limit = rule.limits.acquire(client_ip);
+        if limit.is_none() {
+            return reply(429, "too many requests\n");
+        }
         if !rule.whitelist.is_empty() && !rule.whitelist.iter().any(|net| net.contains(&client_ip)) {
             return reply(403, "forbidden\n");
         }
@@ -148,7 +157,7 @@ fn decide<'a>(
                 // A bcrypt hash would hold up every connection of this worker.
                 None if can_handoff => {
                     let head = handoff_head(req, client_ip, None, secure);
-                    return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route) };
+                    return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
                 }
                 None => auth.check(header),
             };
@@ -184,7 +193,7 @@ fn decide<'a>(
             }
         }
         if let Some(cors) = &rule.cors {
-            response_headers.extend(cors_headers(cors).into_iter().map(|(k, v)| (k.to_string(), v)));
+            response_headers.extend(cors.headers(origin).into_iter().map(|(k, v)| (k.to_string(), v)));
         }
     }
     if backend_id.is_empty() {
@@ -194,9 +203,13 @@ fn decide<'a>(
         return reply(500, "no backend\n");
     };
     let set = handle.set.load();
+    // The backends behind these protocols are Ingress ones, which have no refused share.
     if set.protocol != Protocol::Http {
         let head = handoff_head(req, client_ip, use_canary, secure);
-        return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route) };
+        return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
+    }
+    if set.refuses() {
+        return reply(500, "no backend\n");
     }
     let target = match rule.and_then(|r| r.rewrite.as_deref()) {
         Some(rewrite) => plan::apply_rewrite(rewrite, &found.captures, req.query),
@@ -210,13 +223,10 @@ fn decide<'a>(
     };
     let addr = set.endpoints[index].addr;
     if let Some(affinity) = rule.and_then(|r| r.affinity.as_ref()) {
-        if sticky.is_none() {
+        // Also when the endpoint in the cookie is gone: the client settles on this one.
+        if sticky != Some(addr) {
             response_headers.push(("set-cookie".into(), affinity.set_cookie(&addr.to_string())));
         }
-    }
-    let limit = rule.and_then(|r| r.limits.acquire(client_ip));
-    if rule.is_some() && limit.is_none() {
-        return reply(429, "too many requests\n");
     }
     Action::Proxy(ProxyTarget {
         addr,
@@ -254,7 +264,7 @@ fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>
 /// Pingora writes the forwarded headers from the ones only the handoff socket may carry.
 fn handoff_head(req: &RequestHead<'_>, client: IpAddr, canary: Option<bool>, secure: bool) -> Vec<u8> {
     let client = client.to_string();
-    let mut extra = vec![("X-Hb-Client-Addr", client.as_str())];
+    let mut extra = vec![("X-Hb-Client-Addr", client.as_str()), ("X-Hb-Admitted", "1")];
     if secure {
         extra.push(("X-Hb-Forwarded-Proto", "https"));
     }
@@ -308,22 +318,6 @@ fn write_head<'a>(req: &'a RequestHead<'_>, target: &str, rule: Option<&plan::Pa
 
 fn header_value<'a>(headers: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value)
-}
-
-fn cors_headers(cors: &Cors) -> Vec<(&'static str, String)> {
-    let mut headers = vec![
-        ("access-control-allow-origin", cors.allow_origin.clone()),
-        ("access-control-allow-methods", cors.allow_methods.clone()),
-        ("access-control-allow-headers", cors.allow_headers.clone()),
-        ("access-control-max-age", cors.max_age.clone()),
-    ];
-    if !cors.expose_headers.is_empty() {
-        headers.push(("access-control-expose-headers", cors.expose_headers.clone()));
-    }
-    if cors.allow_credentials {
-        headers.push(("access-control-allow-credentials", "true".into()));
-    }
-    headers
 }
 
 fn canary_hit(headers: &[(&str, &str)], canary: &plan::Canary) -> bool {

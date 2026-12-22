@@ -17,7 +17,7 @@ use super::framing::{
 use super::pool::{Peer, Pool};
 use super::ServeOptions;
 use crate::metrics::{self, Outcome, RouteMetrics};
-use crate::plan::{InFlight, LimitSlot, NextUpstream, Plan};
+use crate::plan::{self, InFlight, LimitSlot, NextUpstream, Plan};
 
 /// Per-direction buffer high-water mark: above it the producing socket is not read.
 const HIGH_WATER: usize = 64 * 1024;
@@ -309,11 +309,11 @@ impl Conn {
             }
             return Err(());
         }
-        let connecting = ex.connect_start.is_some() && self.up.is_some_and(|id| pool.get(id).is_some_and(|u| !u.connected));
-        if connecting && now - ex.connect_start.unwrap() >= ex.timeouts.connect {
+        let connecting = ex.connect_start.filter(|_| self.up.is_some_and(|id| pool.get(id).is_some_and(|u| !u.connected)));
+        if connecting.is_some_and(|since| now - since >= ex.timeouts.connect) {
             return self.upstream_failed(ex, registry, pool, now, plan, Failure::Timeout);
         }
-        let waiting_up = self.up.is_some() && !matches!(ex.resp, RespBody::Done) && !connecting;
+        let waiting_up = self.up.is_some() && !matches!(ex.resp, RespBody::Done) && connecting.is_none();
         if waiting_up {
             let sending = ex.out_pos < ex.out.len();
             let limit = if sending { ex.timeouts.send } else { ex.timeouts.read };
@@ -371,7 +371,7 @@ impl Conn {
             _ => false,
         };
         let ClientIo::Sniff(mut tcp) = std::mem::replace(&mut self.client, ClientIo::Gone) else {
-            unreachable!("checked above");
+            return Err(());
         };
         if let (true, Some(h2)) = (h2, &self.opts.h2) {
             let _ = registry.deregister(&mut tcp);
@@ -563,7 +563,7 @@ impl Conn {
                 return Ok(true);
             }
             Action::Proxy(target) => target,
-            Action::Handoff { head, timeouts, body_limit, head_limit, metrics } => {
+            Action::Handoff { head, timeouts, body_limit, head_limit, metrics, limit } => {
                 if self.opts.handoff.is_none() {
                     metrics.count(502);
                     self.local_reply(502, "upstream protocol is not http\n", &[], true, now);
@@ -573,7 +573,7 @@ impl Conn {
                     addr: SocketAddr::from(([0, 0, 0, 0], 0)),
                     head,
                     response_headers: Vec::new(),
-                    limit: None,
+                    limit,
                     inflight: None,
                     metrics,
                     timeouts,
@@ -1190,7 +1190,10 @@ fn client_head(ex: &Exchange, rh: &ResponseHead<'_>, framing: HeadFraming) -> Ve
         out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     };
-    for (name, value) in &rh.headers {
+    // Ours replace the backend's: two CORS answers are as good as none to a browser.
+    let replaced =
+        |name: &str| !plan::adds_to_upstream(name) && ex.response_headers.iter().any(|(ours, _)| ours.eq_ignore_ascii_case(name));
+    for (name, value) in rh.headers.iter().filter(|(name, _)| !replaced(name)) {
         push(&mut out, name, value);
     }
     for (name, value) in &ex.response_headers {
