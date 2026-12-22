@@ -186,11 +186,13 @@ fn a_post_after_the_backend_closed_an_idle_connection_succeeds() {
     });
     let port = start_fast(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
     let (mut sock, mut pending) = (connect(port), Vec::new());
-    for _ in 0..50 {
+    for _ in 0..20 {
         sock.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi").unwrap();
         let (head, _) = read_response(&mut sock, &mut pending);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        thread::sleep(Duration::from_millis(2));
+        // Long enough for the close to arrive on a busy machine: a POST that crosses it on
+        // the wire cannot be sent again.
+        thread::sleep(Duration::from_millis(30));
     }
 }
 

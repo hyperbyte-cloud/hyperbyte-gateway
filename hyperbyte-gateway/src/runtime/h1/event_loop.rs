@@ -10,7 +10,8 @@ use arc_swap::ArcSwap;
 use mio::{Events, Interest, Poll, Token};
 use slab::Slab;
 
-use super::conn::{Conn, TOKENS_PER_CONN};
+use super::conn::Conn;
+use super::pool::{upstream_id, Pool};
 use super::{net, ServeOptions};
 use crate::plan::Plan;
 
@@ -25,6 +26,7 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
     let mut listener = net::listen_reuse(port)?;
     poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
     let mut conns: Slab<Conn> = Slab::new();
+    let mut pool = Pool::default();
     let mut scratch = vec![0u8; 64 * 1024];
     let mut next_tick = Instant::now() + TICK;
     let mut accept_pending = false;
@@ -44,17 +46,23 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
                 accept_pending = true;
                 continue;
             }
-            let slot = event.token().0 / TOKENS_PER_CONN;
-            let sub = event.token().0 % TOKENS_PER_CONN;
             let readable = event.is_readable() || event.is_read_closed() || event.is_error();
             let writable = event.is_writable() || event.is_write_closed() || event.is_error();
-            let Some(conn) = conns.get_mut(slot) else {
-                continue;
+            let slot = match upstream_id(event.token()) {
+                Some(id) => match pool.on_event(id, readable, writable) {
+                    Some(owner) => owner,
+                    None => continue,
+                },
+                None => {
+                    let slot = event.token().0;
+                    if let Some(conn) = conns.get_mut(slot) {
+                        conn.client_ready(readable, writable);
+                    }
+                    slot
+                }
             };
-            let alive = isolate(|| conn.on_event(poll.registry(), sub, readable, writable, now, &snapshot, &mut scratch));
-            if !alive {
-                conns.remove(slot);
-            }
+            run_conn(&mut conns, slot, |conn| conn.run(poll.registry(), &mut pool, now, &snapshot, &mut scratch), &mut dead);
+            close_dead(&mut conns, &mut pool, &mut dead);
         }
         if accept_pending {
             accept_pending = false;
@@ -65,11 +73,14 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
                         let slot = entry.key();
                         match Conn::new(poll.registry(), slot, stream, peer, Arc::clone(opts), now) {
                             Ok(conn) => {
-                                let conn = entry.insert(conn);
-                                let alive = isolate(|| conn.on_event(poll.registry(), 0, true, true, now, &snapshot, &mut scratch));
-                                if !alive {
-                                    conns.remove(slot);
-                                }
+                                entry.insert(conn);
+                                run_conn(
+                                    &mut conns,
+                                    slot,
+                                    |conn| conn.run(poll.registry(), &mut pool, now, &snapshot, &mut scratch),
+                                    &mut dead,
+                                );
+                                close_dead(&mut conns, &mut pool, &mut dead);
                             }
                             Err(err) => log::debug!("register: {err}"),
                         }
@@ -90,13 +101,32 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
         if now >= next_tick {
             next_tick = now + TICK;
             for (slot, conn) in conns.iter_mut() {
-                if !isolate(|| conn.on_tick(poll.registry(), now, &snapshot, &mut scratch)) {
+                if !isolate(|| conn.on_tick(poll.registry(), &mut pool, now, &snapshot, &mut scratch)) {
                     dead.push(slot);
                 }
             }
-            for slot in dead.drain(..) {
-                conns.remove(slot);
-            }
+            close_dead(&mut conns, &mut pool, &mut dead);
+            pool.expire(now);
+        }
+    }
+}
+
+/// Run `work` on the client in `slot`, noting it in `dead` when it is finished.
+fn run_conn(conns: &mut Slab<Conn>, slot: usize, work: impl FnOnce(&mut Conn) -> bool, dead: &mut Vec<usize>) {
+    let Some(conn) = conns.get_mut(slot) else {
+        return;
+    };
+    if !isolate(|| work(conn)) {
+        dead.push(slot);
+    }
+}
+
+/// Remove finished clients, each with the backend connection it was still using: a client
+/// that left mid-exchange leaves that connection in the middle of a message.
+fn close_dead(conns: &mut Slab<Conn>, pool: &mut Pool, dead: &mut Vec<usize>) {
+    for slot in dead.drain(..) {
+        if let Some(id) = conns.remove(slot).upstream() {
+            pool.close(id);
         }
     }
 }

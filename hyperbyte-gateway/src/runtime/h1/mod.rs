@@ -9,6 +9,7 @@ pub(crate) mod dispatch;
 mod event_loop;
 pub mod framing;
 mod net;
+mod pool;
 
 use std::path::PathBuf;
 use std::sync::Arc;

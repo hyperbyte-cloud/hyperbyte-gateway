@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "hyperbyte-gateway"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "arc-swap",
