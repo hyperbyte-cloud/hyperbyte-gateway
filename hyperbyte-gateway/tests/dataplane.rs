@@ -165,6 +165,33 @@ fn dot_segments_cannot_skip_a_protected_path() {
     }
 }
 
+/// nginx ends the path at `#`. Matching `/admin#/../public` as `/public` while sending it on
+/// as it is lets a backend that drops the fragment serve `/admin`.
+#[test]
+fn a_fragment_cannot_skip_a_protected_path() {
+    let origin = support::RecordingOrigin::start(vec![support::OK2.to_vec()]);
+    let fast = support::start_fast(admin_and_public(origin.addr()));
+    let pingora = support::start_pingora(admin_and_public(origin.addr()));
+    for (engine, port) in [("fast", fast), ("pingora", pingora)] {
+        for sneaky in
+            ["/admin#/../public", "/admin/x#/../../public", "/admin#", "/admin?a#/../public", "http://app.example/admin#/../public"]
+        {
+            let line = status_line(port, sneaky);
+            assert!(line.contains(" 403"), "{engine}: {sneaky} -> {line}");
+        }
+        let before = origin.received_text().len();
+        assert!(status_line(port, "/public/a?b=1#c/../d").contains(" 200"), "{engine}");
+        let seen = origin.received_text()[before..].to_string();
+        assert!(seen.starts_with("GET /public/a?b=1 HTTP/1.1\r\n"), "{engine}: {seen}");
+        let before = origin.received_text().len();
+        assert!(status_line(port, "/public/a%23b").contains(" 200"), "{engine}");
+        assert!(
+            origin.received_text()[before..].starts_with("GET /public/a%23b HTTP/1.1\r\n"),
+            "{engine}: an encoded # is part of the path"
+        );
+    }
+}
+
 #[test]
 fn binary_listens_on_the_handoff_socket() {
     use std::os::unix::fs::PermissionsExt;

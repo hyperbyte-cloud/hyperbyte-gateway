@@ -661,3 +661,62 @@ fn large_transfers_do_not_pause() {
         assert!(took < LATE + Duration::from_millis(200), "{size} bytes took {took:?}");
     }
 }
+
+/// Two backends: the first dies after reading some of the body. Returns their addresses and
+/// how many body bytes the second received.
+fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addrs = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+    let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&stored);
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for listener in [first, second] {
+        let (seen, served) = (Arc::clone(&seen), Arc::clone(&served));
+        thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let dies = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
+                let (mut buf, mut got) = (vec![0; 65536], Vec::new());
+                while let Ok(n) = sock.read(&mut buf) {
+                    got.extend_from_slice(&buf[..n]);
+                    if n == 0 || dies && got.len() > 150_000 || got.ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                if !dies {
+                    seen.lock().unwrap().push(got.iter().filter(|b| **b == b'@').count());
+                    let _ = sock.write_all(OK2);
+                }
+            }
+        });
+    }
+    (addrs, stored)
+}
+
+/// Pingora keeps 64 KB of a request body to send again. Past that a retry would send only
+/// what the client had left, and the backend would store the tail as the whole.
+#[test]
+fn a_partly_sent_upload_is_not_retried() {
+    for (size, retried) in [(400_000, false), (20_000, true)] {
+        let (addrs, stored) = dying_backend_and_another();
+        // The small one fails before any answer, when the backend stops reading.
+        let port = start_pingora(hyperbyte_gateway::static_plan("a", "/", addrs.to_vec(), 443));
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"PUT /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        for _ in 0..size / 10_000 {
+            let mut chunk = b"2710\r\n".to_vec();
+            chunk.resize(chunk.len() + 10_000, b'@');
+            chunk.extend_from_slice(b"\r\n");
+            if client.write_all(&chunk).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = client.write_all(b"0\r\n\r\n");
+        let resp = text(&read_until_quiet(&mut client));
+        let stored = stored.lock().unwrap().clone();
+        assert!(stored.iter().all(|n| *n == size), "{size} bytes sent, {stored:?} stored, answer {resp:?}");
+        assert_eq!(resp.starts_with("HTTP/1.1 200"), retried, "{size}: {resp:?}");
+    }
+}

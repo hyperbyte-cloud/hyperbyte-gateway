@@ -117,9 +117,11 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     }
 
     let mut defaults = Vec::new();
+    let mut unclaimed = Vec::new();
     for ing in primaries {
-        push_ingress(&mut plan, view, ing, &mut defaults, &mut rejected);
+        push_ingress(&mut plan, view, ing, &mut defaults, &mut unclaimed, &mut rejected);
     }
+    install_unclaimed_certs(&mut plan, unclaimed);
     attach_canaries(&mut plan, view, &canaries);
     // A default backend is a `/` rule that loses to every path an Ingress spells out: the
     // first rule wins a tie, so these go last. Being a rule, it carries its Ingress's
@@ -313,6 +315,7 @@ fn push_ingress(
     view: &ClusterView<'_>,
     ing: &Ingress,
     defaults: &mut Vec<(String, PathRule)>,
+    unclaimed: &mut Vec<(String, Arc<CertifiedKey>)>,
     rejected: &mut Vec<String>,
 ) {
     let ingress_name = ing.metadata.name.clone().unwrap_or_default();
@@ -321,8 +324,7 @@ fn push_ingress(
         Some(spec) => spec,
         None => return,
     };
-    let tls_hosts = tls_host_set(spec);
-    let certs = install_certs(plan, view, &namespace, spec);
+    let certs = listed_certs(view, &namespace, spec);
 
     let access = access_of(view, ing, rejected);
     let default_rule = spec.default_backend.as_ref().map(|backend| {
@@ -330,6 +332,9 @@ fn push_ingress(
         finish_rule(ing, &namespace, &ingress_name, "/", PathKind::Prefix("/".into()), id, &access)
     });
     let rules = spec.rules.as_deref().unwrap_or(&[]);
+    for (hosts, cert) in &certs {
+        unclaimed.extend(hosts.iter().map(|host| (host.clone(), Arc::clone(cert))));
+    }
     if rules.is_empty() {
         if let Some(rule) = default_rule {
             ingress_host(plan, "");
@@ -348,16 +353,10 @@ fn push_ingress(
                 paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, &access, rejected));
             }
         }
+        install_cert(plan, &host, &certs);
         // Every host of an Ingress with a tls section is served over HTTPS and redirected to
         // it, with the default certificate if nothing better is found.
         let tls = spec.tls.as_ref().is_some_and(|tls| !tls.is_empty());
-        if !tls_hosts.contains(&host) && !host.is_empty() {
-            // Not listed under `tls`, or nothing is: any of its certificates that is valid
-            // for the host will do, as in ingress-nginx. Wildcards usually come this way.
-            if let Some(cert) = certs.iter().find(|cert| cert.covers(&host)) {
-                plan.certs.insert(host.clone(), Arc::clone(cert));
-            }
-        }
         let route = ingress_host(plan, &host);
         route.paths.extend(paths);
         route.tls |= tls;
@@ -649,35 +648,53 @@ fn service_port(svc: Option<&Service>, backend: Option<&k8s_openapi::api::networ
     Some(WantedPort { name: Some(found.name.clone().unwrap_or_default()), number })
 }
 
-/// Serve the certificates of `spec.tls` for the hosts listed with them. Returns them all.
-fn install_certs(
-    plan: &mut Plan,
+/// The certificates of an Ingress's `tls` section, each with the hosts it is listed for.
+fn listed_certs(
     view: &ClusterView<'_>,
     namespace: &str,
     spec: &k8s_openapi::api::networking::v1::IngressSpec,
-) -> Vec<Arc<CertifiedKey>> {
+) -> Vec<(Vec<String>, Arc<CertifiedKey>)> {
     let mut certs = Vec::new();
     for tls in spec.tls.iter().flatten() {
-        let Some(secret_name) = tls.secret_name.as_ref() else {
+        let Some(secret) = tls.secret_name.as_ref().and_then(|name| {
+            view.secrets.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_ref() == Some(name))
+        }) else {
             continue;
         };
-        let Some(secret) = view
-            .secrets
-            .iter()
-            .find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(secret_name.as_str()))
-        else {
-            continue;
-        };
-        let Some(cert) = secret_cert(secret) else {
-            continue;
-        };
-        let cert = Arc::new(cert);
-        for host in tls.hosts.as_deref().unwrap_or(&[]) {
-            plan.certs.insert(host.to_ascii_lowercase(), Arc::clone(&cert));
+        if let Some(cert) = secret_cert(secret) {
+            certs.push((tls.hosts.iter().flatten().map(|host| host.to_ascii_lowercase()).collect(), Arc::new(cert)));
         }
-        certs.push(cert);
     }
     certs
+}
+
+/// Give `host` its Ingress's certificate, unless an older Ingress already gave it one:
+/// Ingresses share hosts across namespaces, and a newer one must not replace what the host
+/// is known by.
+fn install_cert(plan: &mut Plan, host: &str, certs: &[(Vec<String>, Arc<CertifiedKey>)]) {
+    if host.is_empty() || plan.certs.contains_key(host) {
+        return;
+    }
+    let listed = |name: &str| certs.iter().find(|(hosts, _)| hosts.iter().any(|h| h == name)).map(|(_, cert)| cert);
+    // Not listed under `tls`, or nothing is: any that is valid for the host will do, as in
+    // ingress-nginx. Wildcards usually come this way.
+    let valid = || certs.iter().map(|(_, cert)| cert).find(|cert| cert.covers(host));
+    let wildcard = || listed(&format!("*.{}", host.split_once('.')?.1));
+    if let Some(cert) = listed(host).or_else(valid).or_else(wildcard) {
+        plan.certs.insert(host.to_string(), Arc::clone(cert));
+    }
+}
+
+/// Certificates listed for hosts their Ingress has no rule for. They serve only names that
+/// nobody has a rule or a certificate for.
+fn install_unclaimed_certs(plan: &mut Plan, unclaimed: Vec<(String, Arc<CertifiedKey>)>) {
+    for (host, cert) in unclaimed {
+        let wildcard = host.split_once('.').map(|(_, parent)| format!("*.{parent}"));
+        let taken = |name: &str| plan.certs.contains_key(name) || plan.hosts.iter().any(|route| route.name == name);
+        if !taken(&host) && !wildcard.is_some_and(|name| taken(&name)) {
+            plan.certs.insert(host, cert);
+        }
+    }
 }
 
 pub(crate) fn secret_cert(secret: &Secret) -> Option<CertifiedKey> {
@@ -692,16 +709,6 @@ fn secret_auth(secret: &Secret) -> Option<BasicAuth> {
     let raw = data.get("auth")?.0.clone();
     let text = String::from_utf8(raw).ok()?;
     Some(BasicAuth::from_htpasswd(&text))
-}
-
-fn tls_host_set(spec: &k8s_openapi::api::networking::v1::IngressSpec) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for tls in spec.tls.as_deref().unwrap_or(&[]) {
-        for host in tls.hosts.as_deref().unwrap_or(&[]) {
-            set.insert(host.to_ascii_lowercase());
-        }
-    }
-    set
 }
 
 fn index_hosts(plan: &mut Plan) {
