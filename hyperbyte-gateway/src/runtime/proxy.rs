@@ -106,6 +106,7 @@ impl ProxyHttp for IngressProxy {
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let plan = Arc::clone(&ctx.plan);
         join_cookies(session.req_header_mut());
+        let target_ok = settle_target(session.req_header_mut())?;
         fill_request(session, ctx);
         // The port-80 engine hands requests over a local Unix socket and names the client
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
@@ -134,6 +135,14 @@ impl ProxyHttp for IngressProxy {
         if session.req_header().method == http::Method::TRACE {
             return respond(session, 405, "method not allowed\n").await.map(|_| true);
         }
+        if !target_ok {
+            return respond(session, 400, "bad request\n").await.map(|_| true);
+        }
+        if let Some((status, body)) = too_large(session.req_header()) {
+            return respond(session, status, body).await.map(|_| true);
+        }
+        // Many programs take `Proxy` for the HTTP_PROXY variable (httpoxy).
+        session.req_header_mut().remove_header("proxy");
         drop_odd_headers(session.req_header_mut(), plan.underscores_in_headers);
         // nginx matches locations on the normalized path and forwards the original URI.
         match crate::runtime::h1::framing::normalize_path(&ctx.path) {
@@ -558,6 +567,38 @@ async fn check_slowly(auth: &Arc<BasicAuth>, header: Option<&str>) -> Option<boo
 fn path_rule<'a>(plan: &'a Plan, ctx: &Ctx) -> Option<&'a PathRule> {
     let idx = ctx.path_idx?;
     plan.hosts.get(ctx.host_idx)?.paths.get(idx)
+}
+
+/// Accept the targets the HTTP/1 engine accepts: a path, or a whole URL whose authority
+/// replaces `Host`, which the backend then gets as a path. HTTP/1.1 also needs a host.
+/// False when the request is to be refused.
+fn settle_target(req: &mut RequestHeader) -> Result<bool> {
+    if req.version > http::Version::HTTP_11 {
+        return Ok(req.uri.path().starts_with('/'));
+    }
+    let Ok(raw) = std::str::from_utf8(req.raw_path()).map(str::to_string) else {
+        return Ok(false);
+    };
+    let (host, target) = crate::runtime::h1::framing::split_absolute(&raw);
+    if !target.starts_with('/') {
+        return Ok(false);
+    }
+    if let Some(host) = host {
+        req.set_raw_path(target.as_bytes())?;
+        header(req, "host", host)?;
+    }
+    Ok(req.version != http::Version::HTTP_11 || req.headers.contains_key("host"))
+}
+
+/// The HTTP/1 engine's limits, which are nginx's, for HTTP/2.
+fn too_large(req: &RequestHeader) -> Option<(u16, &'static str)> {
+    use crate::runtime::h1::framing::{MAX_HEADER_BLOCK, MAX_LINE};
+    if req.uri.path_and_query().is_some_and(|pq| pq.as_str().len() > MAX_LINE) {
+        return Some((414, "request-uri too large\n"));
+    }
+    // A name, a colon, a space and a value, as they would be on the wire.
+    let lines = || req.headers.iter().map(|(name, value)| name.as_str().len() + value.len() + 4);
+    (lines().any(|line| line > MAX_LINE) || lines().sum::<usize>() > MAX_HEADER_BLOCK).then_some((400, "bad request\n"))
 }
 
 /// See [`crate::plan::forwards_header`].

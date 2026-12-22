@@ -524,3 +524,47 @@ fn small_things_ingress_nginx_does() {
         assert!(text(&exchange(port, &get("/", ""), WAIT)).starts_with("HTTP/1.1 503"), "{engine}: no pods");
     }
 }
+
+#[test]
+fn both_engines_drop_proxy_and_limit_the_head() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    for (engine, port) in both_engines(|| hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443)) {
+        let before = origin.received_text().len();
+        exchange(port, &get("/", "Proxy: http://evil:1\r\n"), WAIT);
+        assert!(!origin.received_text()[before..].contains("evil"), "{engine}");
+        let many: String = (0..9).map(|i| format!("X-{i}: {}\r\n", "a".repeat(4000))).collect();
+        for (target, extra, status) in [
+            (format!("/{}", "a".repeat(9000)), String::new(), "414"),
+            ("/".into(), format!("X-Long: {}\r\n", "a".repeat(9000)), "400"),
+            ("/".into(), many, "400"),
+            (format!("/{}", "a".repeat(7000)), format!("X-Long: {}\r\n", "a".repeat(7000)), "200"),
+        ] {
+            let resp = text(&exchange(port, &get(&target, &extra), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine}: {} byte target, {} byte headers", target.len(), extra.len());
+        }
+    }
+}
+
+#[test]
+fn both_engines_take_the_same_request_targets() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    for (engine, port) in both_engines(|| hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443)) {
+        for (head, status) in [
+            ("GET / HTTP/1.1\r\n", "400"),
+            ("GET ?x=1 HTTP/1.1\r\nHost: a\r\n", "400"),
+            ("OPTIONS * HTTP/1.1\r\nHost: a\r\n", "400"),
+            ("GET http://a/abs?q=1 HTTP/1.1\r\nHost: a\r\n", "200"),
+            ("GET http://b/abs HTTP/1.1\r\nHost: b\r\n", "404"),
+            // The URL's host wins in our engine; Pingora refuses two hosts that disagree.
+            ("GET http://a/abs?q=1 HTTP/1.1\r\nHost: b\r\n", if engine == "pingora" { "400" } else { "200" }),
+        ] {
+            let before = origin.received_text().len();
+            let resp = text(&exchange(port, format!("{head}Connection: close\r\n\r\n").as_bytes(), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine}: {head}{resp}");
+            if status == "200" {
+                let seen = origin.received_text()[before..].to_lowercase();
+                assert!(seen.starts_with("get /abs?q=1 http/1.1\r\n") && seen.contains("host: a\r\n"), "{engine}: {seen}");
+            }
+        }
+    }
+}

@@ -420,7 +420,8 @@ fn finish_rule(
         kind,
         path_label: path.to_string(),
         backend,
-        rewrite: annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target"),
+        // A target equal to the path changes nothing, not even what follows the path.
+        rewrite: annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").filter(|target| target != path),
         app_root: annotation(ing, "nginx.ingress.kubernetes.io/app-root"),
         force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect").is_some_and(|v| truthy(&v)),
         ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/ssl-redirect").map(|v| truthy(&v)),

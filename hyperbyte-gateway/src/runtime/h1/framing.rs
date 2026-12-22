@@ -266,7 +266,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
 }
 
 /// `http://host/path` → (`Some(host)`, `/path`). Origin-form passes through.
-fn split_absolute(target: &str) -> (Option<&str>, &str) {
+pub fn split_absolute(target: &str) -> (Option<&str>, &str) {
     // Compare bytes: slicing the str at a fixed index could split a multi-byte character.
     // After an ASCII prefix matched, the index is a character boundary.
     let bytes = target.as_bytes();
