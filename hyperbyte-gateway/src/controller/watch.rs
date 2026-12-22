@@ -5,7 +5,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -14,7 +14,8 @@ use kube::Client;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
-use crate::controller::compile::{apply_basic_auth, compile, secret_auth, ClusterView, WatchConfig};
+use crate::controller::changes::{Changes, Kind};
+use crate::controller::compile::{compile, ClusterView, WatchConfig};
 use crate::controller::events;
 use crate::controller::gateway::{self, Gateway, GatewayClass, GatewayReport, HTTPRoute, ReferenceGrant};
 use crate::controller::status::{publish_addresses, status_changed, status_from_addresses};
@@ -81,7 +82,7 @@ pub struct Controller {
 
 #[async_trait]
 impl BackgroundService for Controller {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
+    async fn start(&self, shutdown: ShutdownWatch) {
         if self.flags.gateway.is_some() {
             self.run_dataplane(shutdown).await;
             return;
@@ -93,7 +94,95 @@ impl BackgroundService for Controller {
                 return;
             }
         };
-        let changed = crate::controller::changes::spawn(&client, false);
+        self.run_controller(client, shutdown).await;
+    }
+}
+
+/// Reconcile at least this often, for what no event announces: drift in provisioned
+/// objects, status written by others.
+const RESYNC: Duration = Duration::from_secs(30);
+
+/// The cluster as last listed. Each kind is listed again only once it has changed.
+#[derive(Default)]
+struct Cluster {
+    ingresses: Vec<Ingress>,
+    services: Vec<Service>,
+    slices: Vec<EndpointSlice>,
+    /// Only Secrets that can hold a certificate or users; the rest are not kept in memory.
+    secrets: Vec<Secret>,
+    classes: Vec<GatewayClass>,
+    gateways: Vec<Gateway>,
+    routes: Vec<HTTPRoute>,
+    grants: Vec<ReferenceGrant>,
+    namespaces: Vec<Namespace>,
+}
+
+/// List `into`'s kind again if it changed. On failure it stays marked and keeps its items.
+async fn refresh<T>(client: &Client, changes: &Changes, kind: Kind, optional: bool, into: &mut Vec<T>) -> Result<(), anyhow::Error>
+where
+    T: kube::Resource + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+    T::DynamicType: Default,
+{
+    if !changes.take(kind) {
+        return Ok(());
+    }
+    let api = Api::<T>::all(client.clone());
+    let listed =
+        if optional { list_optional(api).await } else { api.list(&ListParams::default()).await.map(|list| list.items).map_err(Into::into) };
+    match listed {
+        Ok(mut items) => {
+            items.iter_mut().for_each(|item| item.meta_mut().managed_fields = None);
+            *into = items;
+            Ok(())
+        }
+        Err(err) => {
+            changes.put_back(kind);
+            Err(err.context(format!("list {kind:?}")))
+        }
+    }
+}
+
+impl Cluster {
+    async fn refresh(&mut self, client: &Client, changes: &Changes) -> Result<(), anyhow::Error> {
+        refresh(client, changes, Kind::Ingress, false, &mut self.ingresses).await?;
+        refresh(client, changes, Kind::Service, false, &mut self.services).await?;
+        refresh(client, changes, Kind::EndpointSlice, false, &mut self.slices).await?;
+        refresh(client, changes, Kind::Secret, false, &mut self.secrets).await?;
+        self.secrets.retain(|s| s.data.as_ref().is_some_and(|d| d.contains_key("tls.crt") || d.contains_key("auth")));
+        refresh(client, changes, Kind::GatewayClass, true, &mut self.classes).await?;
+        refresh(client, changes, Kind::Gateway, true, &mut self.gateways).await?;
+        refresh(client, changes, Kind::HttpRoute, true, &mut self.routes).await?;
+        refresh(client, changes, Kind::ReferenceGrant, true, &mut self.grants).await?;
+        refresh(client, changes, Kind::Namespace, true, &mut self.namespaces).await?;
+        Ok(())
+    }
+}
+
+/// `items`' object named by `spec` (`namespace/name`).
+fn find_ref<'a, T: kube::Resource>(items: &'a [T], spec: Option<&str>) -> Result<Option<&'a T>, anyhow::Error> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let (ns, name) = split_ref(spec)?;
+    Ok(items.iter().find(|i| i.meta().namespace.as_deref() == Some(ns) && i.meta().name.as_deref() == Some(name)))
+}
+
+impl Controller {
+    async fn run_controller(&self, client: Client, mut shutdown: ShutdownWatch) {
+        let changes = crate::controller::changes::spawn(&client);
+        for kind in [
+            Kind::Ingress,
+            Kind::Service,
+            Kind::EndpointSlice,
+            Kind::Secret,
+            Kind::GatewayClass,
+            Kind::Gateway,
+            Kind::HttpRoute,
+            Kind::ReferenceGrant,
+            Kind::Namespace,
+        ] {
+            changes.mark(kind);
+        }
         let push = if self.flags.gateway_mode == GatewayMode::Provisioned {
             tokio::select! {
                 state = start_config_channel(&client, &self.flags) => Some(state),
@@ -102,6 +191,10 @@ impl BackgroundService for Controller {
         } else {
             None
         };
+        let mut cluster = Cluster::default();
+        let mut config: Option<ConfigMap> = None;
+        // When the last reconcile succeeded, and whether this replica led then.
+        let mut done: Option<(tokio::time::Instant, bool)> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut renew = tokio::time::interval(Duration::from_secs(5));
         loop {
@@ -110,47 +203,59 @@ impl BackgroundService for Controller {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
-                }
-                _ = tick.tick() => {
-                    if let Err(err) = self.reconcile(&client, push.as_ref()).await {
-                        log::warn!("reconcile: {err:#}");
-                    }
-                }
-                _ = changed.notified() => {
-                    // Let a burst of related changes land before compiling.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    if let Err(err) = self.reconcile(&client, push.as_ref()).await {
-                        log::warn!("reconcile: {err:#}");
-                    }
+                    continue;
                 }
                 _ = renew.tick() => {
                     match renew_lease(&client, &self.flags).await {
                         Ok(leader) => self.leader.store(leader, Ordering::Relaxed),
                         Err(err) => log::warn!("lease: {err:#}"),
                     }
+                    continue;
                 }
+                _ = tick.tick() => {}
+                // Let a burst of related changes land before compiling.
+                _ = changes.notified() => tokio::time::sleep(Duration::from_millis(50)).await,
             }
+            // One small object, and not worth a watch: read it every time.
+            let latest = match load_configmap(&client, self.flags.configmap.as_deref()).await {
+                Ok(latest) => latest,
+                Err(err) => {
+                    log::warn!("reconcile: {err:#}");
+                    continue;
+                }
+            };
+            let leader = self.leader.load(Ordering::Relaxed);
+            let current = done.is_some_and(|(at, led)| at.elapsed() < RESYNC && led == leader);
+            if current && !changes.any() && latest == config {
+                continue;
+            }
+            config = latest;
+            let result = match cluster.refresh(&client, &changes).await {
+                Ok(()) => self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await,
+                Err(err) => Err(err),
+            };
+            done = match result {
+                Ok(()) => Some((tokio::time::Instant::now(), leader)),
+                Err(err) => {
+                    log::warn!("reconcile: {err:#}");
+                    None
+                }
+            };
         }
     }
-}
 
-impl Controller {
-    async fn reconcile(&self, client: &Client, push: Option<&PushState>) -> Result<(), anyhow::Error> {
-        let ingresses: Api<Ingress> = Api::all(client.clone());
-        let services: Api<Service> = Api::all(client.clone());
-        let slices: Api<EndpointSlice> = Api::all(client.clone());
-        let secrets: Api<Secret> = Api::all(client.clone());
-        let ingress_list = ingresses.list(&ListParams::default()).await?;
-        let service_list = services.list(&ListParams::default()).await?;
-        let slice_list = slices.list(&ListParams::default()).await?;
-        let secret_list = secrets.list(&ListParams::default()).await?;
-        let config = load_configmap(client, self.flags.configmap.as_deref()).await?;
-        let default_secret = load_secret(client, self.flags.default_ssl_certificate.as_deref()).await?;
-        let classes = list_optional(Api::<GatewayClass>::all(client.clone())).await?;
-        let gateways = list_optional(Api::<Gateway>::all(client.clone())).await?;
-        let routes = list_optional(Api::<HTTPRoute>::all(client.clone())).await?;
-        let grants = list_optional(Api::<ReferenceGrant>::all(client.clone())).await?;
-        let namespaces = list_optional(Api::<k8s_openapi::api::core::v1::Namespace>::all(client.clone())).await?;
+    /// Compile and serve `cluster`, then publish what follows from it. Serving comes first:
+    /// no failed write to the API may keep new routes from traffic. An error means some
+    /// write failed; the caller retries.
+    async fn reconcile(
+        &self,
+        client: &Client,
+        push: Option<&PushState>,
+        cluster: &Cluster,
+        config: Option<&ConfigMap>,
+    ) -> Result<(), anyhow::Error> {
+        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces } = cluster;
+        let default_secret = find_ref(secrets, self.flags.default_ssl_certificate.as_deref())?;
         let cfg = WatchConfig {
             class_name: self.flags.ingress_class.clone(),
             controller_name: self.flags.controller_class.clone(),
@@ -161,35 +266,19 @@ impl Controller {
             serve_gateways: self.flags.gateway_mode == GatewayMode::Shared,
         };
         let view = ClusterView {
-            ingresses: &ingress_list.items,
-            services: &service_list.items,
-            slices: &slice_list.items,
-            secrets: &secret_list.items,
-            config: config.as_ref(),
-            default_secret: default_secret.as_ref(),
-            gateway_classes: &classes,
-            gateways: &gateways,
-            http_routes: &routes,
-            grants: &grants,
-            namespaces: &namespaces,
+            ingresses,
+            services,
+            slices,
+            secrets,
+            config,
+            default_secret,
+            gateway_classes: classes,
+            gateways,
+            http_routes: routes,
+            grants,
+            namespaces,
         };
         let mut compiled = compile(&cfg, &view);
-        for ing in &ingress_list.items {
-            let Some(secret_name) = annotation(ing, "nginx.ingress.kubernetes.io/auth-secret") else {
-                continue;
-            };
-            let namespace = ing.metadata.namespace.clone().unwrap_or_default();
-            let (ns, name) = split_ns(&namespace, &secret_name);
-            if let Some(secret) = secret_list
-                .items
-                .iter()
-                .find(|s| s.metadata.namespace.as_deref() == Some(ns.as_str()) && s.metadata.name.as_deref() == Some(name.as_str()))
-            {
-                if let Some(auth) = secret_auth(secret) {
-                    apply_basic_auth(&mut compiled.plan, ing, auth);
-                }
-            }
-        }
         for line in &compiled.rejected {
             log::error!("{line}");
         }
@@ -200,26 +289,28 @@ impl Controller {
             classes.len(),
             compiled.gateway.gateways.len()
         );
-        if leader {
-            report_annotations(client, &ingress_list.items, &cfg, &self.flags.identity).await;
-        }
-        let from_service = match self.flags.publish_service.as_deref() {
-            Some(svc_ref) => service_addresses(client, svc_ref).await?,
+        let publish_service = self.flags.publish_service.as_deref();
+        let from_service = match find_ref(services, publish_service)? {
+            Some(svc) => service_addresses(svc),
             None => Vec::new(),
         };
+        if let (Some(name), true) = (publish_service, from_service.is_empty()) {
+            log::debug!("publish Service {name} is missing or has no address");
+        }
         let status_address = self.flags.status_address.as_deref();
         let addresses = crate::controller::status::with_status_address(from_service, status_address);
-        // Ingress status is written only when something says what to publish.
-        if leader && (self.flags.publish_service.is_some() || status_address.is_some()) {
-            update_statuses(client, &ingress_list.items, &cfg, &addresses).await?;
-        }
-        let previous = self.plan.load();
-        reuse_handles(&previous, &mut compiled.plan);
-        compiled.plan.https_port = self.flags.https_port;
         let provisioned = self.flags.gateway_mode == GatewayMode::Provisioned;
+        if !provisioned {
+            gateway::bind_gateway_addresses(&mut compiled.plan, &mut compiled.gateway, &addresses);
+        }
+        compiled.plan.https_port = self.flags.https_port;
+        reuse_handles(&self.plan.load(), &mut compiled.plan);
+        self.plan.store(Arc::new(compiled.plan));
+        let mut report = compiled.gateway;
+
         if let Some(push) = push {
             // Every replica serves the channel, so every replica publishes; only the leader provisions.
-            let snapshots = crate::controller::provision::gateways_to_provision(&classes, &gateways, &cfg.controller_name)
+            let snapshots = crate::controller::provision::gateways_to_provision(classes, gateways, &cfg.controller_name)
                 .into_iter()
                 .map(|gw| {
                     (
@@ -230,24 +321,26 @@ impl Controller {
                 .collect();
             push.store.publish(snapshots);
         }
-        if let (true, Some(push)) = (provisioned && leader, push) {
+        if !leader {
+            return Ok(());
+        }
+        report_annotations(client, ingresses, &cfg, &self.flags.identity).await;
+        // Ingress status is written only when something says what to publish.
+        let mut failed = 0;
+        if publish_service.is_some() || status_address.is_some() {
+            failed += update_statuses(client, ingresses, &cfg, &addresses).await;
+        }
+        if let (true, Some(push)) = (provisioned, push) {
             match &self.flags.dataplane_image {
                 Some(image) => {
-                    let by_gateway =
-                        provision_dataplanes(client, &classes, &gateways, &service_list.items, &cfg, image, &push.endpoint).await;
-                    gateway::bind_provisioned_addresses(&mut compiled.gateway, &by_gateway);
+                    let by_gateway = provision_dataplanes(client, classes, gateways, services, &cfg, image, &push.endpoint).await;
+                    gateway::bind_provisioned_addresses(&mut report, &by_gateway);
                 }
                 None => log::warn!("--dataplane-image is not set; Gateways are not provisioned"),
             }
-        } else if !provisioned {
-            gateway::bind_gateway_addresses(&mut compiled.plan, &mut compiled.gateway, &addresses);
         }
-        let report = compiled.gateway.clone();
-        self.plan.store(Arc::new(compiled.plan));
-
-        if leader {
-            apply_gateway_status(client, &report, &self.flags.controller_class).await?;
-        }
+        failed += apply_gateway_status(client, &report, &self.flags.controller_class).await;
+        anyhow::ensure!(failed == 0, "{failed} status updates failed");
         Ok(())
     }
 }
@@ -469,12 +562,14 @@ where
     }
 }
 
-async fn apply_gateway_status(client: &Client, report: &GatewayReport, controller: &str) -> Result<(), anyhow::Error> {
+/// Returns how many writes failed; one failure does not hold up the others.
+async fn apply_gateway_status(client: &Client, report: &GatewayReport, controller: &str) -> usize {
+    let mut failed = 0;
     for item in &report.classes {
         let api: Api<GatewayClass> = Api::all(client.clone());
         let current = api.get(&item.name).await.ok().and_then(|c| c.status);
         if let Some(status) = status_to_write(item.status.clone(), current.as_ref()) {
-            patch_status(&api, &item.name, &status).await?;
+            failed += patch_status(&api, &item.name, &status).await;
         }
     }
     for item in &report.gateways {
@@ -485,7 +580,7 @@ async fn apply_gateway_status(client: &Client, report: &GatewayReport, controlle
         let current = api.get(&item.name).await.ok().and_then(|c| c.status);
         let status = keep_foreign_conditions(item.status.clone(), current.as_ref());
         if let Some(status) = status_to_write(status, current.as_ref()) {
-            patch_status(&api, &item.name, &status).await?;
+            failed += patch_status(&api, &item.name, &status).await;
         }
     }
     for item in &report.routes {
@@ -496,10 +591,10 @@ async fn apply_gateway_status(client: &Client, report: &GatewayReport, controlle
         let current = api.get(&item.name).await.ok().and_then(|c| c.status);
         let status = keep_foreign_parents(item.status.clone(), current.as_ref(), controller);
         if let Some(status) = status_to_write(status, current.as_ref()) {
-            patch_status(&api, &item.name, &status).await?;
+            failed += patch_status(&api, &item.name, &status).await;
         }
     }
-    Ok(())
+    failed
 }
 
 fn keep_foreign_conditions(mut status: serde_json::Value, current: Option<&serde_json::Value>) -> serde_json::Value {
@@ -596,18 +691,18 @@ fn keep_times(new: Option<&mut serde_json::Value>, old: Option<&serde_json::Valu
     }
 }
 
-async fn patch_status<T>(api: &Api<T>, name: &str, status: &serde_json::Value) -> Result<(), anyhow::Error>
+/// Merge `status` into `name`. Returns 1 when it failed in a way worth retrying, else 0.
+async fn patch_status<T>(api: &Api<T>, name: &str, status: &impl serde::Serialize) -> usize
 where
     T: kube::Resource + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
 {
     let patch = serde_json::json!({ "status": status });
     match api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch)).await {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(err)) if err.code == 404 || err.code == 403 => {
+        Ok(_) => 0,
+        Err(err) => {
             log::warn!("status {name}: {err}");
-            Ok(())
+            usize::from(!matches!(&err, kube::Error::Api(status) if status.code == 404 || status.code == 403))
         }
-        Err(err) => Err(err.into()),
     }
 }
 
@@ -624,43 +719,26 @@ async fn load_configmap(client: &Client, spec: Option<&str>) -> Result<Option<Co
     }
 }
 
-async fn load_secret(client: &Client, spec: Option<&str>) -> Result<Option<Secret>, anyhow::Error> {
-    let Some(spec) = spec else {
-        return Ok(None);
-    };
-    let (ns, name) = split_ref(spec)?;
-    let api: Api<Secret> = Api::namespaced(client.clone(), ns);
-    match api.get(name).await {
-        Ok(obj) => Ok(Some(obj)),
-        Err(kube::Error::Api(err)) if err.code == 404 => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
 fn split_ref(spec: &str) -> Result<(&str, &str), anyhow::Error> {
     spec.split_once('/').ok_or_else(|| anyhow::anyhow!("expected namespace/name, got {spec}"))
 }
 
-async fn service_addresses(
-    client: &Client,
-    spec: &str,
-) -> Result<Vec<k8s_openapi::api::networking::v1::IngressLoadBalancerIngress>, anyhow::Error> {
-    let (ns, name) = spec.split_once('/').ok_or_else(|| anyhow::anyhow!("publish-service expects namespace/name"))?;
-    let api: Api<Service> = Api::namespaced(client.clone(), ns);
-    let svc = api.get(name).await?;
-    let ingresses = svc.status.as_ref().and_then(|s| s.load_balancer.as_ref()).and_then(|lb| lb.ingress.clone()).unwrap_or_default();
-    Ok(publish_addresses(&ingresses))
+fn service_addresses(svc: &Service) -> Vec<k8s_openapi::api::networking::v1::IngressLoadBalancerIngress> {
+    let ingresses = svc.status.as_ref().and_then(|s| s.load_balancer.as_ref()).and_then(|lb| lb.ingress.as_deref());
+    publish_addresses(ingresses.unwrap_or_default())
 }
 
+/// Returns how many writes failed; one failure does not hold up the others.
 async fn update_statuses(
     client: &Client,
     ingresses: &[Ingress],
     cfg: &WatchConfig,
     addresses: &[k8s_openapi::api::networking::v1::IngressLoadBalancerIngress],
-) -> Result<(), anyhow::Error> {
+) -> usize {
     if addresses.is_empty() {
-        return Ok(());
+        return 0;
     }
+    let mut failed = 0;
     let status = status_from_addresses(addresses.to_vec());
     for ing in ingresses {
         let class = ing.spec.as_ref().and_then(|s| s.ingress_class_name.as_deref());
@@ -678,10 +756,9 @@ async fn update_statuses(
             continue;
         };
         let api: Api<Ingress> = Api::namespaced(client.clone(), ns);
-        let patch = serde_json::json!({ "status": status });
-        api.patch_status(name, &PatchParams::default(), &Patch::Merge(&patch)).await?;
+        failed += patch_status(&api, name, &status).await;
     }
-    Ok(())
+    failed
 }
 
 async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Error> {
@@ -778,14 +855,6 @@ mod tests {
     }
 }
 
-fn split_ns(default_ns: &str, value: &str) -> (String, String) {
-    if let Some((ns, name)) = value.split_once('/') {
-        (ns.to_string(), name.to_string())
-    } else {
-        (default_ns.to_string(), value.to_string())
-    }
-}
-
 #[cfg(test)]
 mod status_tests {
     use super::status_to_write;
@@ -817,5 +886,157 @@ mod status_tests {
         let current = json!({"parents": [parent("T1")]});
         assert_eq!(status_to_write(json!({"parents": [parent("T2")]}), Some(&current)), None);
         assert!(status_to_write(json!({"parents": [parent("T2")]}), None).is_some(), "no current status: write");
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    /// Counts requests by "METHOD path"; watches of a kind in `events` get one event after 3 s.
+    type Seen = Arc<Mutex<HashMap<String, usize>>>;
+
+    /// A Kubernetes API with one Ingress and its Service, where every status write fails.
+    async fn api(seen: Seen, event: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut sock = BufReader::new(sock);
+                    loop {
+                        let (mut head, mut length) = (Vec::new(), 0usize);
+                        loop {
+                            let mut line = String::new();
+                            if sock.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap();
+                            }
+                            head.push(line);
+                        }
+                        let mut body = vec![0; length];
+                        sock.read_exact(&mut body).await.unwrap();
+                        let mut request = head[0].split(' ');
+                        let (method, target) = (request.next().unwrap(), request.next().unwrap());
+                        let path = target.split('?').next().unwrap();
+                        let kind = path.rsplit('/').next().unwrap();
+                        if target.contains("watch=") {
+                            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n").await.unwrap();
+                            if kind == event {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                let line = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"PartialObjectMetadata\",\"metadata\":{\"name\":\"x\"}}}\n";
+                                sock.write_all(line.as_bytes()).await.unwrap();
+                            }
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            return;
+                        }
+                        // The watch's own look at the version asks for one object.
+                        if !target.contains("limit=1") {
+                            *seen.lock().unwrap().entry(format!("{method} {path}")).or_default() += 1;
+                        }
+                        let meta = |name: &str| serde_json::json!({"name": name, "namespace": "shop"});
+                        let items = match kind {
+                            "ingresses" => serde_json::json!([{"metadata": meta("i"), "spec": {"ingressClassName": "nginx", "rules": [{
+                                "host": "a", "http": {"paths": [{"path": "/", "pathType": "Prefix",
+                                    "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}}]),
+                            _ => serde_json::json!([]),
+                        };
+                        let (code, answer) = if method == "GET" {
+                            ("200 OK", serde_json::json!({"metadata": {"resourceVersion": "1"}, "items": items}))
+                        } else {
+                            (
+                                "500 Internal Server Error",
+                                serde_json::json!({"kind": "Status", "apiVersion": "v1", "metadata": {},
+                                "status": "Failure", "message": "webhook says no", "reason": "InternalError", "code": 500}),
+                            )
+                        };
+                        let answer = answer.to_string();
+                        let head = format!("HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", answer.len());
+                        sock.write_all((head + &answer).as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    fn controller(status_address: Option<&str>) -> Arc<Controller> {
+        Arc::new(Controller {
+            flags: Flags {
+                ingress_class: "nginx".into(),
+                controller_class: "hyperbyte.cloud/ingress".into(),
+                configmap: None,
+                publish_service: None,
+                default_ssl_certificate: None,
+                watch_ingress_without_class: false,
+                election_id: "e".into(),
+                election_namespace: "n".into(),
+                http_port: 80,
+                https_port: 443,
+                identity: "me".into(),
+                status_address: status_address.map(Into::into),
+                gateway: None,
+                gateway_mode: GatewayMode::Shared,
+                dataplane_image: None,
+                config_port: 0,
+                config_service: "n/s".into(),
+                controller: None,
+                controller_token: "/none".into(),
+            },
+            plan: Arc::new(ArcSwap::from_pointee(Plan::empty())),
+            leader: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    fn client(url: &str) -> Client {
+        Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn routes_are_served_even_when_status_writes_fail() {
+        let seen = Seen::default();
+        let client = client(&api(Arc::clone(&seen), "none").await);
+        let controller = controller(Some("192.0.2.1"));
+        let changes = Changes::default();
+        changes.mark(Kind::Ingress);
+        let mut cluster = Cluster::default();
+        cluster.refresh(&client, &changes).await.unwrap();
+        let result = controller.reconcile(&client, None, &cluster, None).await;
+        assert!(result.is_err(), "the caller has to know to retry");
+        let writes = seen.lock().unwrap().iter().filter(|(k, _)| k.starts_with("PATCH") && k.ends_with("ingresses/i/status")).count();
+        assert_eq!(writes, 1, "{:?}", seen.lock().unwrap());
+        assert!(controller.plan.load().find_host("a").is_some());
+    }
+
+    #[tokio::test]
+    async fn only_what_changed_is_listed_again() {
+        let seen = Seen::default();
+        let client = client(&api(Arc::clone(&seen), "endpointslices").await);
+        let controller = controller(None);
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn({
+            let controller = Arc::clone(&controller);
+            async move { controller.run_controller(client, shutdown).await }
+        });
+        let count = |kind: &str| seen.lock().unwrap().iter().filter(|(k, _)| k.ends_with(kind)).map(|(_, n)| n).sum::<usize>();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(controller.plan.load().find_host("a").is_some());
+        let before = (count("/secrets"), count("/endpointslices"));
+        assert!(before.0 >= 1 && before.0 <= 2, "{before:?}");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(count("/secrets"), before.0, "nothing changed, nothing listed");
+        assert_eq!(count("/endpointslices"), before.1 + 1, "one event, one list");
+        running.abort();
     }
 }

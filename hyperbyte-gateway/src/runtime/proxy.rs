@@ -13,7 +13,7 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::Error;
 use pingora::Result;
 
-use crate::plan::{apply_rewrite, match_on, mono_ms, PathRule, Plan};
+use crate::plan::{apply_rewrite, https_location, match_on, mono_ms, BasicAuth, InFlight, LimitSlot, Limits, PathRule, Plan};
 use crate::runtime::log::AccessLog;
 use crate::runtime::upstream::{build_peer, choose_endpoint};
 
@@ -23,13 +23,15 @@ pub struct IngressProxy {
 }
 
 pub struct Ctx {
+    /// The plan this request was matched on, used to its end: `host_idx` and `path_idx`
+    /// mean nothing in a newer one.
+    plan: Arc<Plan>,
     /// The fast engine handed this request over from an HTTPS connection.
     handoff_https: bool,
     matched: bool,
     host_idx: usize,
     path_idx: Option<usize>,
     backend_id: String,
-    endpoint: Option<usize>,
     addr: Option<SocketAddr>,
     tried: Vec<SocketAddr>,
     captures: Vec<String>,
@@ -40,7 +42,10 @@ pub struct Ctx {
     use_canary: bool,
     sticky: Option<SocketAddr>,
     set_cookie: Option<String>,
-    held_conn: bool,
+    /// Held for its `Drop`: the request's place under `limit-connections`.
+    _limit: Option<LimitSlot>,
+    /// Held for its `Drop`: the request counted against its endpoint.
+    _inflight: Option<InFlight>,
     body_bytes: usize,
     body_limit: usize,
     connect_timeout: Duration,
@@ -52,15 +57,15 @@ pub struct Ctx {
     path_label: String,
 }
 
-impl Default for Ctx {
-    fn default() -> Self {
+impl Ctx {
+    fn new(plan: Arc<Plan>) -> Self {
         Self {
+            plan,
             handoff_https: false,
             matched: false,
             host_idx: 0,
             path_idx: None,
             backend_id: String::new(),
-            endpoint: None,
             addr: None,
             tried: Vec::new(),
             captures: Vec::new(),
@@ -71,7 +76,8 @@ impl Default for Ctx {
             use_canary: false,
             sticky: None,
             set_cookie: None,
-            held_conn: false,
+            _limit: None,
+            _inflight: None,
             body_bytes: 0,
             body_limit: 1024 * 1024,
             connect_timeout: Duration::from_secs(60),
@@ -90,18 +96,21 @@ impl ProxyHttp for IngressProxy {
     type CTX = Ctx;
 
     fn new_ctx(&self) -> Self::CTX {
-        Ctx::default()
+        // Pingora calls this once the request head has been read.
+        Ctx::new(self.plan.load_full())
     }
 
     fn init_downstream_modules(&self, _modules: &mut pingora::modules::http::HttpModules) {}
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
-        let plan = self.plan.load();
+        let plan = Arc::clone(&ctx.plan);
         fill_request(session, ctx);
         // The port-80 engine hands requests over a local Unix socket and names the client
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
         let from_handoff = session.downstream_session.server_addr().is_some_and(|addr| addr.as_unix().is_some());
+        let mut decided_canary = None;
         if from_handoff {
+            decided_canary = session.req_header().headers.get("x-hb-canary").map(|v| v.as_bytes() == b"1");
             if let Some(ip) = session
                 .req_header()
                 .headers
@@ -116,6 +125,7 @@ impl ProxyHttp for IngressProxy {
         }
         session.req_header_mut().remove_header("x-hb-client-addr");
         session.req_header_mut().remove_header("x-hb-forwarded-proto");
+        session.req_header_mut().remove_header("x-hb-canary");
         // nginx matches locations on the normalized path and forwards the original URI.
         match crate::runtime::h1::framing::normalize_path(&ctx.path) {
             Ok(std::borrow::Cow::Owned(normal)) => ctx.path = normal,
@@ -169,6 +179,10 @@ impl ProxyHttp for IngressProxy {
             if let Some(t) = rule.send_timeout {
                 ctx.send_timeout = t;
             }
+            // Same order as the fast engine's `dispatch`.
+            if rule.denied {
+                return respond(session, 503, "service unavailable\n").await.map(|_| true);
+            }
             if let Some(root) = rule.app_root.as_deref() {
                 if ctx.path == "/" {
                     // nginx's `rewrite ... redirect` answers with an absolute URL.
@@ -176,6 +190,18 @@ impl ProxyHttp for IngressProxy {
                     let loc = format!("{scheme}://{}{root}", ctx.host);
                     return redirect(session, 302, &loc).await.map(|_| true);
                 }
+            }
+            if let Some(cors) = &rule.cors {
+                if session.req_header().method == http::Method::OPTIONS {
+                    let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, None)?;
+                    apply_cors(&mut resp, cors)?;
+                    session.write_response_header(Box::new(resp), true).await?;
+                    return Ok(true);
+                }
+            }
+            if wants_redirect(&plan, session, ctx) {
+                let loc = https_location(&plan, &ctx.host, &raw_target(session));
+                return redirect(session, 308, &loc).await.map(|_| true);
             }
             if !rule.whitelist.is_empty() {
                 let ok = ctx.remote.parse::<std::net::IpAddr>().ok().is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
@@ -188,12 +214,19 @@ impl ProxyHttp for IngressProxy {
                     crate::plan::PathKind::Prefix(prefix) => prefix.clone(),
                     _ => String::new(),
                 };
-                let (status, loc) = crate::plan::redirect_location(redir, &ctx.host, &ctx.path, &ctx.query, &prefix);
+                let (status, loc) = crate::plan::redirect_location(redir, &ctx.host, session.req_header().uri.path(), &ctx.query, &prefix);
                 return redirect(session, status, &loc).await.map(|_| true);
             }
             if let Some(auth) = &rule.auth {
                 let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
-                if !auth.check(header) {
+                let allowed = match auth.check_quick(header) {
+                    Some(allowed) => allowed,
+                    None => match check_slowly(auth, header).await {
+                        Some(allowed) => allowed,
+                        None => return respond(session, 503, "service unavailable\n").await.map(|_| true),
+                    },
+                };
+                if !allowed {
                     let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
                     resp.insert_header("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))?;
                     session.write_response_header(Box::new(resp), false).await?;
@@ -203,12 +236,12 @@ impl ProxyHttp for IngressProxy {
             }
             // ctx.remote is the socket peer, or the fast engine's client on a handoff.
             let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-            if !rule.limits.try_acquire(client) {
+            let Some(slot) = rule.limits.acquire(client) else {
                 return respond(session, 429, "too many requests\n").await.map(|_| true);
-            }
-            ctx.held_conn = true;
+            };
+            ctx._limit = Some(slot);
             if let Some(canary) = &rule.canary {
-                ctx.use_canary = canary_selected(session, canary);
+                ctx.use_canary = decided_canary.unwrap_or_else(|| canary_selected(session, canary));
                 if ctx.use_canary {
                     ctx.backend_id = canary.backend.clone();
                     ctx.service = canary.backend.clone();
@@ -219,20 +252,6 @@ impl ProxyHttp for IngressProxy {
             }
         }
 
-        if wants_redirect(&plan, session, ctx) {
-            let loc = https_location(&plan, &ctx.host, &ctx.path, &ctx.query);
-            return redirect(session, 308, &loc).await.map(|_| true);
-        }
-        if let Some(rule) = path_rule(&plan, ctx) {
-            if let Some(cors) = &rule.cors {
-                if session.req_header().method == http::Method::OPTIONS {
-                    let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, None)?;
-                    apply_cors(&mut resp, cors)?;
-                    session.write_response_header(Box::new(resp), true).await?;
-                    return Ok(true);
-                }
-            }
-        }
         if let Some(len) = content_length(session.req_header()) {
             if len > ctx.body_limit {
                 return respond(session, 413, "payload too large\n").await.map(|_| true);
@@ -251,14 +270,14 @@ impl ProxyHttp for IngressProxy {
         if let Some(chunk) = body {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len());
             if ctx.body_bytes > ctx.body_limit {
-                return Err(Error::explain(pingora::ErrorType::InvalidHTTPHeader, "request body exceeds proxy-body-size"));
+                return Err(Error::explain(pingora::ErrorType::HTTPStatus(413), "request body exceeds proxy-body-size"));
             }
         }
         Ok(())
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
-        let plan = self.plan.load();
+        let plan = Arc::clone(&ctx.plan);
         let handle = plan
             .backends
             .get(&ctx.backend_id)
@@ -267,8 +286,8 @@ impl ProxyHttp for IngressProxy {
         let set = handle.set.load();
         let choice = choose_endpoint(&set, session, &ctx.tried, ctx.sticky)
             .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, "no healthy endpoint"))?;
-        ctx.endpoint = Some(choice.index);
         ctx.addr = Some(choice.addr);
+        ctx._inflight = choice.inflight;
         if let Some(rule) = path_rule(&plan, ctx) {
             if let Some(affinity) = &rule.affinity {
                 if ctx.sticky.is_none() {
@@ -286,25 +305,19 @@ impl ProxyHttp for IngressProxy {
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        let plan = self.plan.load();
+        let plan = &ctx.plan;
         let scheme = if is_https(session, ctx) { "https" } else { "http" };
         let port = if is_https(session, ctx) { plan.https_port.to_string() } else { "80".into() };
         let host = ctx.host.clone();
         header(upstream_request, "Host", &host)?;
         header(upstream_request, "X-Real-IP", &ctx.remote)?;
-        let xff = session
-            .req_header()
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .map(|prev| format!("{prev}, {}", ctx.remote))
-            .unwrap_or_else(|| ctx.remote.clone());
-        header(upstream_request, "X-Forwarded-For", &xff)?;
+        // The client's own value is replaced, not extended: backends would trust it.
+        header(upstream_request, "X-Forwarded-For", &ctx.remote)?;
         header(upstream_request, "X-Forwarded-Host", &host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
 
-        if let Some(rule) = path_rule(&plan, ctx) {
+        if let Some(rule) = path_rule(plan, ctx) {
             // ingress-nginx does not pass basic-auth credentials to the upstream.
             if rule.auth.is_some() {
                 upstream_request.remove_header("authorization");
@@ -325,10 +338,9 @@ impl ProxyHttp for IngressProxy {
                     .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {err}")))?;
             }
         }
-        if let Some(rule) = path_rule(&plan, ctx) {
+        if let Some(rule) = path_rule(plan, ctx) {
             if let Some(target) = &rule.rewrite {
-                let path = apply_rewrite(target, &ctx.captures);
-                let raw = if ctx.query.is_empty() { path } else { format!("{path}?{}", ctx.query) };
+                let raw = apply_rewrite(target, &ctx.captures, &ctx.query);
                 let uri: http::Uri = raw.parse().map_err(|_| Error::explain(pingora::ErrorType::InvalidHTTPHeader, "bad rewrite uri"))?;
                 upstream_request.set_uri(uri);
             }
@@ -337,8 +349,7 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn response_filter(&self, _session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
-        let plan = self.plan.load();
-        if let Some(rule) = path_rule(&plan, ctx) {
+        if let Some(rule) = path_rule(&ctx.plan, ctx) {
             if let Some(cors) = &rule.cors {
                 apply_cors(upstream_response, cors)?;
             }
@@ -379,31 +390,32 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
-        let plan = self.plan.load();
-        if let (Some(handle), Some(index)) = (plan.backends.get(&ctx.backend_id), ctx.endpoint) {
+        let plan = &ctx.plan;
+        if let (None, Some(handle), Some(addr)) = (e, plan.backends.get(&ctx.backend_id), ctx.addr) {
+            // Membership may have changed since: the index would name another endpoint.
             let set = handle.set.load();
-            if let Some(ep) = set.endpoints.get(index) {
-                ep.inflight.fetch_sub(1, Ordering::Relaxed);
-                if e.is_none() {
-                    set.note_success(index);
-                }
-            }
-        }
-        if ctx.held_conn {
-            if let Some(rule) = path_rule(&plan, ctx) {
-                rule.limits.release();
+            if let Some(index) = set.endpoints.iter().position(|ep| ep.addr == addr) {
+                set.note_success(index);
             }
         }
         let status = response_status(session).unwrap_or(if e.is_some() { 502 } else { 0 });
         if status == 200 {
-            if let Some(rule) = path_rule(&plan, ctx) {
+            if let Some(rule) = path_rule(plan, ctx) {
                 rule.requests_ok.inc();
             }
         } else {
             crate::metrics::record(&ctx.ingress, &ctx.namespace, &ctx.service, status, &ctx.path_label);
         }
         if let Some(access) = &self.access {
-            access.record(format!("{} [{}] {} {} {} {}", ctx.remote, ctx.host, session.req_header().method, ctx.path, status, mono_ms()));
+            access.record(format!(
+                "{} [{}] {} {} {} {}",
+                ctx.remote,
+                ctx.host,
+                session.req_header().method,
+                session.req_header().uri.path(),
+                status,
+                mono_ms()
+            ));
         }
     }
 }
@@ -417,21 +429,18 @@ impl IngressProxy {
         if !count_failure {
             return;
         }
-        let plan = self.plan.load();
-        let Some(handle) = plan.backends.get(&ctx.backend_id) else {
+        let Some(handle) = ctx.plan.backends.get(&ctx.backend_id) else {
             return;
         };
         let set = handle.set.load();
-        if let Some(index) = ctx.endpoint {
-            if set.endpoints.get(index).is_some_and(|ep| ep.addr == addr) {
-                set.note_failure(index);
-            }
+        if let Some(index) = set.endpoints.iter().position(|ep| ep.addr == addr) {
+            set.note_failure(index);
         }
     }
 
     fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool) -> bool {
-        let plan = self.plan.load();
-        let next = path_rule(&plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
+        let plan = &ctx.plan;
+        let next = path_rule(plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
         let reason_ok = if timeout { next.timeout } else { next.error };
         if !reason_ok {
             return false;
@@ -446,6 +455,26 @@ impl IngressProxy {
         let set = handle.set.load();
         next.allows(ctx.tried.len(), set.endpoints.len()) && set.endpoints.iter().any(|ep| !ctx.tried.contains(&ep.addr))
     }
+}
+
+/// Path and query as the client sent them.
+fn raw_target(session: &Session) -> String {
+    session.req_header().uri.path_and_query().map_or("/", |pq| pq.as_str()).to_string()
+}
+
+/// Check a bcrypt password off the event loop, a few at a time so guesses cannot take the
+/// whole machine. `None` when no turn came up in time.
+async fn check_slowly(auth: &Arc<BasicAuth>, header: Option<&str>) -> Option<bool> {
+    static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let turn = tokio::time::timeout(Duration::from_secs(10), TURNS.acquire()).await.ok()?.ok()?;
+    let (auth, header) = (Arc::clone(auth), header.map(str::to_string));
+    // The turn moves into the task: it ends with the hash, not with the client.
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        auth.check(header.as_deref())
+    })
+    .await
+    .ok()
 }
 
 fn path_rule<'a>(plan: &'a Plan, ctx: &Ctx) -> Option<&'a PathRule> {
@@ -499,16 +528,6 @@ fn wants_redirect(plan: &Plan, session: &Session, ctx: &Ctx) -> bool {
         }
     }
     plan.ssl_redirect && host_tls
-}
-
-fn https_location(plan: &Plan, host: &str, path: &str, query: &str) -> String {
-    let name = host.split(':').next().unwrap_or(host);
-    let authority = if plan.https_port == 443 { name.to_string() } else { format!("{name}:{}", plan.https_port) };
-    if query.is_empty() {
-        format!("https://{authority}{path}")
-    } else {
-        format!("https://{authority}{path}?{query}")
-    }
 }
 
 fn content_length(req: &RequestHeader) -> Option<usize> {
@@ -583,17 +602,40 @@ fn is_connect_error(err: &Error) -> bool {
     )
 }
 
+/// Carry running state from the plan being replaced: backends with their health and
+/// in-flight counts, and rate and connection limits.
 pub fn reuse_handles(previous: &Plan, next: &mut Plan) {
     for (id, handle) in &mut next.backends {
-        if let Some(old) = previous.backends.get(id) {
-            let new_set = handle.set.load();
-            let old_set = old.set.load();
-            if same_addrs(&old_set, &new_set) {
-                *handle = Arc::clone(old);
-            } else {
-                copy_health(&old_set, &new_set);
-                old.set.store(Arc::clone(&new_set));
-                *handle = Arc::clone(old);
+        let Some(old) = previous.backends.get(id) else {
+            continue;
+        };
+        let mut set = std::mem::replace(handle, Arc::clone(old)).set.load_full();
+        let old_set = old.set.load();
+        if same_addrs(&old_set, &set) {
+            continue;
+        }
+        // Just compiled, so nothing else holds it.
+        if let Some(set) = Arc::get_mut(&mut set) {
+            copy_state(&old_set, set);
+        }
+        old.set.store(set);
+    }
+    reuse_limits(previous, next);
+}
+
+/// Without this every reconcile would hand each client a fresh allowance.
+fn reuse_limits(previous: &Plan, next: &mut Plan) {
+    let mut old = std::collections::HashMap::new();
+    for host in &previous.hosts {
+        for rule in host.paths.iter().filter(|r| r.limits.limits != Limits::default()) {
+            old.insert((&host.gateway, &host.name, &rule.namespace, &rule.ingress, &rule.path_label), &rule.limits);
+        }
+    }
+    for host in &mut next.hosts {
+        for rule in &mut host.paths {
+            let key = (&host.gateway, &host.name, &rule.namespace, &rule.ingress, &rule.path_label);
+            if let Some(state) = old.get(&key).filter(|state| state.limits == rule.limits.limits) {
+                rule.limits = Arc::clone(state);
             }
         }
     }
@@ -606,11 +648,57 @@ fn same_addrs(a: &crate::plan::BackendSet, b: &crate::plan::BackendSet) -> bool 
         && a.protocol == b.protocol
 }
 
-fn copy_health(old: &crate::plan::BackendSet, new: &crate::plan::BackendSet) {
-    for ep in &new.endpoints {
+fn copy_state(old: &crate::plan::BackendSet, new: &mut crate::plan::BackendSet) {
+    for ep in &mut new.endpoints {
         if let Some(prev) = old.endpoints.iter().find(|p| p.addr == ep.addr) {
             ep.fails.store(prev.fails.load(Ordering::Relaxed), Ordering::Relaxed);
+            ep.inflight = Arc::clone(&prev.inflight);
             ep.down_until.store(prev.down_until.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{BackendHandle, BackendSet, LbPolicy, LimitState, Protocol};
+
+    fn plan(limits: Limits, addrs: &[&str]) -> Plan {
+        let mut plan = crate::static_plan("a", "/", vec!["127.0.0.1:1".parse().unwrap()], 443);
+        plan.hosts[0].paths[0].limits = Arc::new(LimitState::from_limits(limits));
+        let addrs = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        let set = BackendSet::new("static/upstream", addrs, LbPolicy::LeastConn, Protocol::Http);
+        plan.backends.insert("static/upstream".into(), BackendHandle::new(set));
+        plan
+    }
+
+    #[test]
+    fn a_new_plan_does_not_refill_rate_limits() {
+        let limits = Limits { rpm: Some(5), burst_multiplier: Some(1), ..Limits::default() };
+        let client = "203.0.113.1".parse().unwrap();
+        let mut current = plan(limits, &["127.0.0.1:1"]);
+        let mut allowed = 0;
+        for _ in 0..5 {
+            allowed += (0..10).filter(|_| current.hosts[0].paths[0].limits.acquire(client).is_some()).count();
+            let mut next = plan(limits, &["127.0.0.1:1"]);
+            reuse_handles(&current, &mut next);
+            current = next;
+        }
+        assert_eq!(allowed, 6, "rate plus burst, once");
+        let mut raised = plan(Limits { rpm: Some(50), ..limits }, &["127.0.0.1:1"]);
+        reuse_handles(&current, &mut raised);
+        assert!(raised.hosts[0].paths[0].limits.acquire(client).is_some(), "a changed limit starts over");
+    }
+
+    #[test]
+    fn requests_in_flight_survive_a_membership_change() {
+        let old = plan(Limits::default(), &["127.0.0.1:1", "127.0.0.1:2"]);
+        let held = old.backends["static/upstream"].set.load().track(1);
+        let mut next = plan(Limits::default(), &["127.0.0.1:2", "127.0.0.1:3"]);
+        reuse_handles(&old, &mut next);
+        let count = || next.backends["static/upstream"].set.load().endpoints[0].inflight.load(Ordering::Relaxed);
+        assert_eq!(count(), 1);
+        drop(held);
+        assert_eq!(count(), 0);
     }
 }

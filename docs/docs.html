@@ -86,7 +86,7 @@
         <div class="facts">
           <div><span>Controller name</span><code>hyperbyte.cloud/ingress</code></div>
           <div><span>Default IngressClass</span><code>nginx</code></div>
-          <div><span>Image</span><code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.2</code> · amd64 and arm64</div>
+          <div><span>Image</span><code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.3</code> · amd64 and arm64</div>
           <div><span>Ports</span><code>80</code> HTTP · <code>443</code> HTTPS · <code>10254</code> health and metrics</div>
           <div><span>License</span>Apache-2.0</div>
         </div>
@@ -222,7 +222,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>ssl-redirect</code></td><td><code>true</code> when the host has TLS</td><td>Redirects HTTP to HTTPS with 308.</td></tr>
             <tr><td><code>force-ssl-redirect</code></td><td><code>false</code></td><td>Redirects even when the host has no TLS section.</td></tr>
             <tr><td><code>rewrite-target</code></td><td>Path, may use <code>$1</code>…</td><td>Rewrites the path sent upstream. Use with <code>use-regex</code> for capture groups.</td></tr>
-            <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions.</td></tr>
+            <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions, matched from the start of the path and ignoring case. The longest pattern that matches wins.</td></tr>
             <tr><td><code>app-root</code></td><td>Path</td><td>Redirects <code>/</code> to this path (302, absolute URL).</td></tr>
             <tr><td><code>proxy-connect-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream connect timeout.</td></tr>
             <tr><td><code>proxy-read-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream read timeout.</td></tr>
@@ -234,7 +234,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates.</td></tr>
             <tr><td><code>backend-protocol</code></td><td><code>HTTP</code>, <code>HTTPS</code>, <code>GRPC</code>, <code>GRPCS</code></td><td>Protocol spoken to the backend.</td></tr>
             <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret with key <code>auth</code></td><td>Basic authentication. See <a href="#access-control">Allow lists and basic auth</a>.</td></tr>
-            <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs</td><td>Other client addresses get 403.</td></tr>
+            <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs or addresses</td><td>Other client addresses get 403. An invalid entry answers 503 to everyone.</td></tr>
             <tr><td><code>limit-rps</code>, <code>limit-rpm</code></td><td>Number</td><td>Requests per second or minute, per client IP. See <a href="#rate-limiting">Rate limiting</a>.</td></tr>
             <tr><td><code>limit-burst-multiplier</code></td><td>Number, default <code>5</code></td><td>Burst is the rate times this.</td></tr>
             <tr><td><code>limit-connections</code></td><td>Number</td><td>Concurrent requests for the path (across all clients for now).</td></tr>
@@ -289,6 +289,7 @@ kubectl create secret generic basic-auth --from-file=auth
 #   nginx.ingress.kubernetes.io/auth-type: basic
 #   nginx.ingress.kubernetes.io/auth-secret: basic-auth</code></pre>
         <p>Password hashes may be bcrypt (<code>$2y$</code>), Apache MD5 (<code>$apr1$</code>, the <code>htpasswd</code> default) or <code>{SHA}</code>. Wrong or missing credentials get <code>401</code> with realm <code>ingress</code>. As on ingress-nginx, the <code>Authorization</code> header is not passed to the backend.</p>
+        <p>Access control never fails open: if the Secret is missing, <code>auth-type</code> is anything but <code>basic</code>, or an allow list has an invalid entry, the Ingress answers <code>503</code> and the controller logs why.</p>
       </section>
 
       <section id="tls">
@@ -298,7 +299,7 @@ kubectl create secret generic basic-auth --from-file=auth
           <li><code>--default-ssl-certificate=&lt;namespace/name&gt;</code> answers clients that send no SNI or an unknown name.</li>
           <li>TLS 1.2 and 1.3 are accepted (Mozilla's intermediate profile). ALPN offers HTTP/2 and HTTP/1.1.</li>
           <li>Hosts with TLS redirect HTTP to HTTPS with <code>308</code> unless <code>ssl-redirect: "false"</code>. A request that arrived over TLS is never redirected.</li>
-          <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, with the client's address and the scheme and port it connected to.</li>
+          <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, with the client's address and the scheme and port it connected to. Values the client sends for them are replaced.</li>
         </ul>
       </section>
 
@@ -471,7 +472,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
 
   <footer class="site-footer">
     <div class="wrap legal">
-      <span>hyperbyte-gateway 0.1.2</span>
+      <span>hyperbyte-gateway 0.1.3</span>
       <a href="./">Home</a>
       <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">GitHub</a>
       <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>

@@ -1,23 +1,20 @@
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use crate::plan::{BackendSet, HashKey, Protocol};
+use crate::plan::{BackendSet, HashKey, InFlight, Protocol};
 
 pub struct PeerChoice {
-    pub index: usize,
     pub addr: SocketAddr,
+    pub inflight: Option<InFlight>,
 }
 
 pub fn choose_endpoint(set: &BackendSet, session: &Session, tried: &[SocketAddr], sticky: Option<SocketAddr>) -> Option<PeerChoice> {
     let key = hash_material(set, session);
     let index = set.select(key.as_deref(), tried, sticky)?;
-    let addr = set.endpoints[index].addr;
-    set.endpoints[index].inflight.fetch_add(1, Ordering::Relaxed);
-    Some(PeerChoice { index, addr })
+    Some(PeerChoice { addr: set.endpoints[index].addr, inflight: set.track(index) })
 }
 
 fn hash_material(set: &BackendSet, session: &Session) -> Option<Vec<u8>> {

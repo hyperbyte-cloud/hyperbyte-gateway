@@ -15,7 +15,7 @@ use super::framing::{
     encode_chunk, parse_request, parse_response, BodyKind, Chunk, ChunkedDecoder, ResponseHead, CHUNK_END, MAX_HEADER_BLOCK, MAX_LINE,
 };
 use super::ServeOptions;
-use crate::plan::{LimitState, NextUpstream, Plan};
+use crate::plan::{InFlight, LimitSlot, NextUpstream, Plan};
 
 /// Token layout: `slot * TOKENS_PER_CONN` is the client, `+ 1 + k` is upstream cache entry `k`.
 pub(super) const TOKENS_PER_CONN: usize = 8;
@@ -106,6 +106,19 @@ enum RespBody {
     Done,
 }
 
+impl Upstream {
+    /// Whether an idle connection is still open, asked of the kernel: the event that says
+    /// it closed may still be waiting behind the one being handled.
+    fn still_open(&self) -> bool {
+        let sock = match &self.stream {
+            Stream::Tcp(s) => socket2::SockRef::from(s),
+            Stream::Unix(s) => socket2::SockRef::from(s),
+        };
+        // Readable while idle means closed, or bytes nobody asked for.
+        matches!(sock.peek(&mut [std::mem::MaybeUninit::uninit()]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
 /// One proxied request.
 struct Exchange {
     peer: Peer,
@@ -117,6 +130,8 @@ struct Exchange {
     out_pos: usize,
     head_len: usize,
     replayable: bool,
+    /// Sending the request twice is harmless, or `proxy-next-upstream` allows it.
+    repeatable: bool,
     req: ReqBody,
     req_done: bool,
     body_bytes: u64,
@@ -140,18 +155,13 @@ struct Exchange {
     tried: Vec<SocketAddr>,
     backend: String,
     response_headers: Vec<(String, String)>,
-    limit: Option<Arc<LimitState>>,
+    /// Held for its `Drop`: the request's place under `limit-connections`.
+    _limit: Option<LimitSlot>,
+    /// Held for its `Drop`: the request counted against its endpoint.
+    inflight: Option<InFlight>,
     close_upstream: bool,
     last_client_read: Instant,
     last_up_io: Instant,
-}
-
-impl Drop for Exchange {
-    fn drop(&mut self) {
-        if let Some(limit) = self.limit.take() {
-            limit.release();
-        }
-    }
 }
 
 enum State {
@@ -588,7 +598,7 @@ impl Conn {
         let head_method = head.method.eq_ignore_ascii_case("HEAD");
         let upgrade = head.upgrade;
         let idempotent = matches!(head.method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE");
-        let action = dispatch(plan, &head, self.client_ip, self.local_ip, self.client.is_tls(), None, &[]);
+        let action = dispatch(plan, &head, self.client_ip, self.local_ip, self.client.is_tls(), self.opts.handoff.is_some());
         drop(head);
         self.inbuf.drain(..head_len);
         let target = match action {
@@ -602,7 +612,7 @@ impl Conn {
                 return Ok(true);
             }
             Action::Proxy(target) => target,
-            Action::Handoff { head } => {
+            Action::Handoff { head, timeouts, body_limit, head_limit } => {
                 if self.opts.handoff.is_none() {
                     self.local_reply(502, "upstream protocol is not http\n", &[], true, now);
                     return Ok(true);
@@ -612,10 +622,11 @@ impl Conn {
                     head,
                     response_headers: Vec::new(),
                     limit: None,
-                    timeouts: Timeouts { connect: plan.connect_timeout, read: plan.read_timeout, send: plan.send_timeout },
+                    inflight: None,
+                    timeouts,
                     next_upstream: NextUpstream { error: false, timeout: false, non_idempotent: false, tries: 1 },
-                    body_limit: plan.body_limit as u64,
-                    head_limit: plan.proxy_buffer_size,
+                    body_limit,
+                    head_limit,
                     backend: String::new(),
                     close_upstream: false,
                 }
@@ -631,7 +642,8 @@ impl Conn {
             _ => ReqBody::None,
         };
         let mut next_upstream = target.next_upstream;
-        if !idempotent && !next_upstream.non_idempotent {
+        let repeatable = idempotent || next_upstream.non_idempotent;
+        if !repeatable {
             next_upstream.error = false;
             next_upstream.timeout = false;
         }
@@ -645,6 +657,7 @@ impl Conn {
             out_pos: 0,
             head_len: head_len_out,
             replayable: true,
+            repeatable,
             req_done: matches!(req, ReqBody::None),
             req,
             body_bytes: 0,
@@ -665,7 +678,8 @@ impl Conn {
             tried: Vec::new(),
             backend: target.backend,
             response_headers: target.response_headers,
-            limit: target.limit,
+            _limit: target.limit,
+            inflight: target.inflight,
             close_upstream: target.close_upstream,
             last_client_read: now,
             last_up_io: now,
@@ -776,7 +790,13 @@ impl Conn {
 
     fn connect(&mut self, ex: &mut Exchange, registry: &Registry, now: Instant) -> Result<(), ()> {
         ex.last_up_io = now;
-        if let Some(k) = self.upstreams.iter().position(|u| u.as_ref().is_some_and(|u| !u.busy && u.peer == ex.peer)) {
+        while let Some(k) = self.upstreams.iter().position(|u| u.as_ref().is_some_and(|u| !u.busy && u.peer == ex.peer)) {
+            // A request that must not be sent twice cannot be replayed if this connection
+            // turns out to be closed, so look first.
+            if !ex.repeatable && !self.upstreams[k].as_ref().is_some_and(Upstream::still_open) {
+                self.upstreams[k] = None;
+                continue;
+            }
             let up = self.upstreams[k].as_mut().unwrap();
             up.busy = true;
             ex.up = Some(k);
@@ -1048,7 +1068,10 @@ impl Conn {
         if ex.started {
             return Err(());
         }
-        let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty();
+        // The upstream may have acted on a request it was sent before it closed, so once any
+        // byte is out only a repeatable request is replayed (as nginx's non_idempotent rule).
+        let unsent = ex.out_pos == 0;
+        let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty() && (ex.repeatable || unsent);
         self.drop_upstream(&mut ex);
         ex.out_pos = 0;
         ex.up_eof = false;
@@ -1084,12 +1107,13 @@ impl Conn {
             Failure::Timeout => ex.next_upstream.timeout,
         };
         let retry = reason_ok && ex.replayable && ex.req_done && ex.next_upstream.allows(ex.tried.len(), set.endpoints.len());
-        let next = if retry { set.select(None, &ex.tried, None).map(|i| set.endpoints[i].addr) } else { None };
+        let next = if retry { set.select(None, &ex.tried, None).map(|i| (set.endpoints[i].addr, set.track(i))) } else { None };
         drop(set);
-        let Some(next) = next else {
+        let Some((next, inflight)) = next else {
             return self.fail(ex, status);
         };
         ex.peer = Peer::Tcp(next);
+        ex.inflight = inflight;
         match self.connect(&mut ex, registry, now) {
             Ok(()) => {
                 self.state = State::Proxy(ex);

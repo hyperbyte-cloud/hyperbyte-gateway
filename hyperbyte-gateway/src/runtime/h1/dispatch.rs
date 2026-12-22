@@ -1,10 +1,9 @@
 //! Routing for the port-80 engine: one parsed request head in, one action out.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
-use crate::plan::{self, match_on, Cors, HashKey, LbPolicy, LimitState, NextUpstream, Plan, Protocol};
+use crate::plan::{self, match_on, Cors, HashKey, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
 use crate::runtime::h1::framing::{normalize_path, BodyKind, RequestHead};
 
 pub(crate) enum Action {
@@ -14,9 +13,13 @@ pub(crate) enum Action {
         extra: Vec<(&'static str, String)>,
     },
     Proxy(ProxyTarget),
-    /// The backend speaks HTTPS or gRPC: send `head` to the local Pingora listener.
+    /// The backend speaks HTTPS or gRPC, or the login needs a bcrypt hash: send `head`, the
+    /// client's own request, to the local Pingora listener, which applies the route.
     Handoff {
         head: Vec<u8>,
+        timeouts: Timeouts,
+        body_limit: u64,
+        head_limit: usize,
     },
 }
 
@@ -25,7 +28,8 @@ pub(crate) struct ProxyTarget {
     /// Complete upstream request head, body framing headers included.
     pub head: Vec<u8>,
     pub response_headers: Vec<(String, String)>,
-    pub limit: Option<Arc<LimitState>>,
+    pub limit: Option<LimitSlot>,
+    pub inflight: Option<InFlight>,
     pub timeouts: Timeouts,
     pub next_upstream: NextUpstream,
     pub body_limit: u64,
@@ -52,8 +56,7 @@ pub(crate) fn dispatch(
     client_ip: IpAddr,
     local_ip: Option<IpAddr>,
     secure: bool,
-    pinned: Option<SocketAddr>,
-    tried: &[SocketAddr],
+    can_handoff: bool,
 ) -> Action {
     let Ok(path) = normalize_path(req.path) else {
         return reply(400, "bad request\n");
@@ -68,28 +71,23 @@ pub(crate) fn dispatch(
     let host_tls = plan.hosts.get(found.host_idx).is_some_and(|h| h.tls);
     let rule = found.path_idx.and_then(|idx| plan.hosts.get(found.host_idx)?.paths.get(idx));
     let body_limit = rule.and_then(|r| r.body_limit).unwrap_or(plan.body_limit) as u64;
+    let timeouts = Timeouts {
+        connect: rule.and_then(|r| r.connect_timeout).unwrap_or(plan.connect_timeout),
+        read: rule.and_then(|r| r.read_timeout).unwrap_or(plan.read_timeout),
+        send: rule.and_then(|r| r.send_timeout).unwrap_or(plan.send_timeout),
+    };
+    let head_limit = rule.and_then(|r| r.proxy_buffer_size).unwrap_or(plan.proxy_buffer_size);
+    // The order is nginx's: redirects and CORS preflights (rewrite phase) come before allow
+    // lists and passwords (access phase), so nobody is asked for a password over cleartext.
     if let Some(rule) = rule {
+        if rule.denied {
+            return reply(503, "service unavailable\n");
+        }
         if let Some(root) = rule.app_root.as_deref() {
             if path == "/" {
                 // nginx's `rewrite ... redirect` answers with an absolute URL.
-                return Action::Reply { status: 302, body: "", extra: vec![("location", format!("http://{}{root}", req.host))] };
-            }
-        }
-        if !rule.whitelist.is_empty() && !rule.whitelist.iter().any(|net| net.contains(&client_ip)) {
-            return reply(403, "forbidden\n");
-        }
-        if let BodyKind::Length(len) = req.body {
-            if len > body_limit {
-                return reply(413, "payload too large\n");
-            }
-        }
-        if let Some(auth) = &rule.auth {
-            if !auth.check(header_value(&header_refs, "authorization")) {
-                return Action::Reply {
-                    status: 401,
-                    body: "unauthorized\n",
-                    extra: vec![("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))],
-                };
+                let scheme = if secure { "https" } else { "http" };
+                return Action::Reply { status: 302, body: "", extra: vec![("location", format!("{scheme}://{}{root}", req.host))] };
             }
         }
         if req.method.eq_ignore_ascii_case("OPTIONS") {
@@ -105,10 +103,37 @@ pub(crate) fn dispatch(
             .or_else(|| rule.and_then(|r| r.ssl_redirect).map(|flag| flag && host_tls))
             .unwrap_or(plan.ssl_redirect && host_tls);
     if redirect {
-        let name = req.host.split(':').next().unwrap_or(req.host);
-        let port = if plan.https_port == 443 { String::new() } else { format!(":{}", plan.https_port) };
-        let loc = format!("https://{name}{port}{path}{}", query_suffix(req.query));
+        let loc = plan::https_location(plan, req.host, req.target);
         return Action::Reply { status: 308, body: "", extra: vec![("location", loc)] };
+    }
+    if let Some(rule) = rule {
+        if !rule.whitelist.is_empty() && !rule.whitelist.iter().any(|net| net.contains(&client_ip)) {
+            return reply(403, "forbidden\n");
+        }
+        if let BodyKind::Length(len) = req.body {
+            if len > body_limit {
+                return reply(413, "payload too large\n");
+            }
+        }
+        if let Some(auth) = &rule.auth {
+            let header = header_value(&header_refs, "authorization");
+            let allowed = match auth.check_quick(header) {
+                Some(allowed) => allowed,
+                // A bcrypt hash would hold up every connection of this worker.
+                None if can_handoff => {
+                    let head = handoff_head(req, client_ip, None, secure);
+                    return Action::Handoff { head, timeouts, body_limit, head_limit };
+                }
+                None => auth.check(header),
+            };
+            if !allowed {
+                return Action::Reply {
+                    status: 401,
+                    body: "unauthorized\n",
+                    extra: vec![("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))],
+                };
+            }
+        }
     }
     if let Some(redir) = rule.and_then(|item| item.redirect.as_ref()) {
         let prefix = rule
@@ -117,14 +142,17 @@ pub(crate) fn dispatch(
                 _ => None,
             })
             .unwrap_or("");
-        let (status, loc) = plan::redirect_location(redir, req.host, path, req.query, prefix);
+        let (status, loc) = plan::redirect_location(redir, req.host, req.path, req.query, prefix);
         return Action::Reply { status, body: "", extra: vec![("location", loc)] };
     }
     let mut backend_id = found.backend_id.as_str();
     let mut response_headers = Vec::new();
+    let mut use_canary = None;
     if let Some(rule) = rule {
         if let Some(canary) = &rule.canary {
-            if canary_hit(&header_refs, canary) {
+            let hit = canary_hit(&header_refs, canary);
+            use_canary = Some(hit);
+            if hit {
                 backend_id = canary.backend.as_str();
             }
         }
@@ -139,52 +167,43 @@ pub(crate) fn dispatch(
         return reply(500, "no backend\n");
     };
     let set = handle.set.load();
+    if set.protocol != Protocol::Http {
+        let head = handoff_head(req, client_ip, use_canary, secure);
+        return Action::Handoff { head, timeouts, body_limit, head_limit };
+    }
     let target = match rule.and_then(|r| r.rewrite.as_deref()) {
-        Some(rewrite) => {
-            let rewritten = plan::apply_rewrite(rewrite, &found.captures);
-            format!("{rewritten}{}", query_suffix(req.query))
-        }
+        Some(rewrite) => plan::apply_rewrite(rewrite, &found.captures, req.query),
         None => req.target.to_string(),
     };
     let client = client_ip.to_string();
-    if set.protocol != Protocol::Http {
-        let head = build_head(req, &target, rule, &client, Some(&client), plan, secure);
-        return Action::Handoff { head };
-    }
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
     let hash = hash_material(set.policy, req, &client);
-    let addr = pinned
-        .filter(|addr| !tried.contains(addr) && set.endpoints.iter().any(|ep| ep.addr == *addr))
-        .or_else(|| set.select(hash.as_deref(), tried, sticky).map(|index| set.endpoints[index].addr));
-    let Some(addr) = addr else {
+    let Some(index) = set.select(hash.as_deref(), &[], sticky) else {
         return reply(502, "no backend\n");
     };
+    let addr = set.endpoints[index].addr;
     if let Some(affinity) = rule.and_then(|r| r.affinity.as_ref()) {
         if sticky.is_none() {
             response_headers.push(("set-cookie".into(), affinity.set_cookie(&addr.to_string())));
         }
     }
-    let limit = rule.filter(|r| r.limits.try_acquire(client_ip)).map(|r| Arc::clone(&r.limits));
+    let limit = rule.and_then(|r| r.limits.acquire(client_ip));
     if rule.is_some() && limit.is_none() {
         return reply(429, "too many requests\n");
     }
     if let Some(rule) = rule {
         rule.requests_ok.inc();
     }
-    let timeouts = Timeouts {
-        connect: rule.and_then(|r| r.connect_timeout).unwrap_or(plan.connect_timeout),
-        read: rule.and_then(|r| r.read_timeout).unwrap_or(plan.read_timeout),
-        send: rule.and_then(|r| r.send_timeout).unwrap_or(plan.send_timeout),
-    };
     Action::Proxy(ProxyTarget {
         addr,
-        head: build_head(req, &target, rule, &client, None, plan, secure),
+        head: build_head(req, &target, rule, &client, plan, secure),
         response_headers,
         limit,
+        inflight: set.track(index),
         timeouts,
         next_upstream: rule.map(|r| r.next_upstream).unwrap_or_default(),
         body_limit,
-        head_limit: rule.and_then(|r| r.proxy_buffer_size).unwrap_or(plan.proxy_buffer_size),
+        head_limit,
         backend: backend_id.to_string(),
         close_upstream: false,
     })
@@ -192,30 +211,38 @@ pub(crate) fn dispatch(
 
 /// Upstream request head with the headers ingress-nginx sets. No `Connection` header:
 /// HTTP/1.1 is persistent by default, as with ingress-nginx's keepalive upstreams.
-fn build_head(
-    req: &RequestHead<'_>,
-    target: &str,
-    rule: Option<&plan::PathRule>,
-    client: &str,
-    handoff_client: Option<&str>,
-    plan: &Plan,
-    secure: bool,
-) -> Vec<u8> {
-    use crate::runtime::h1::framing::write_request_head;
+fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, client: &str, plan: &Plan, secure: bool) -> Vec<u8> {
     let https_port = plan.https_port.to_string();
     let (port, proto) = if secure { (https_port.as_str(), "https") } else { ("80", "http") };
-    // A handoff carries only the client address; Pingora writes the forwarded headers itself.
-    let mut extra: Vec<(&str, &str)> = match handoff_client {
-        Some(_) => Vec::new(),
-        None => vec![
-            ("X-Real-IP", client),
-            ("X-Forwarded-For", client),
-            ("X-Forwarded-Host", req.host),
-            ("X-Forwarded-Port", port),
-            ("X-Forwarded-Proto", proto),
-        ],
-    };
+    let extra = vec![
+        ("X-Real-IP", client),
+        ("X-Forwarded-For", client),
+        ("X-Forwarded-Host", req.host),
+        ("X-Forwarded-Port", port),
+        ("X-Forwarded-Proto", proto),
+    ];
+    write_head(req, target, rule, extra)
+}
+
+/// The client's own request for Pingora, which matches the route again and applies all of
+/// it: sending a rewritten path or a stripped password would apply the route twice.
+/// Pingora writes the forwarded headers from the ones only the handoff socket may carry.
+fn handoff_head(req: &RequestHead<'_>, client: IpAddr, canary: Option<bool>, secure: bool) -> Vec<u8> {
+    let client = client.to_string();
+    let mut extra = vec![("X-Hb-Client-Addr", client.as_str())];
+    if secure {
+        extra.push(("X-Hb-Forwarded-Proto", "https"));
+    }
+    if let Some(hit) = canary {
+        extra.push(("X-Hb-Canary", if hit { "1" } else { "0" }));
+    }
+    write_head(req, req.target, None, extra)
+}
+
+fn write_head<'a>(req: &'a RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, extra: Vec<(&'a str, &'a str)>) -> Vec<u8> {
+    use crate::runtime::h1::framing::write_request_head;
     let length;
+    let mut extra: Vec<(&str, &str)> = extra;
     match req.body {
         BodyKind::Length(n) => {
             length = n.to_string();
@@ -227,12 +254,6 @@ fn build_head(
     }
     if req.upgrade {
         extra.push(("Connection", "upgrade"));
-    }
-    if let Some(addr) = handoff_client {
-        extra.push(("X-Hb-Client-Addr", addr));
-        if secure {
-            extra.push(("X-Hb-Forwarded-Proto", "https"));
-        }
     }
     let mut head = Vec::with_capacity(256 + req.headers.len() * 32);
     let host = [("Host", req.host.as_bytes())];
@@ -262,14 +283,6 @@ fn build_head(
 
 fn header_value<'a>(headers: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| *value)
-}
-
-fn query_suffix(query: &str) -> String {
-    if query.is_empty() {
-        String::new()
-    } else {
-        format!("?{query}")
-    }
 }
 
 fn cors_headers(cors: &Cors) -> Vec<(&'static str, String)> {
@@ -386,7 +399,7 @@ mod tests {
 
     fn run_on(plan: &Plan, raw: &str, secure: bool) -> Action {
         let head = parse_request(raw.as_bytes()).unwrap().unwrap();
-        dispatch(plan, &head, CLIENT.parse().unwrap(), None, secure, None, &[])
+        dispatch(plan, &head, CLIENT.parse().unwrap(), None, secure, true)
     }
 
     #[test]
@@ -406,7 +419,7 @@ mod tests {
             "nginx.ingress.kubernetes.io/limit-burst-multiplier": "1"
         }))]);
         let head = parse_request(b"GET / HTTP/1.1\r\nHost: app.example\r\n\r\n").unwrap().unwrap();
-        let from = |ip: &str| dispatch(&plan, &head, ip.parse().unwrap(), None, false, None, &[]);
+        let from = |ip: &str| dispatch(&plan, &head, ip.parse().unwrap(), None, false, true);
         let limited = |a: &Action| matches!(a, Action::Reply { status: 429, .. });
         assert!(!limited(&from("198.51.100.1")));
         assert!(!limited(&from("198.51.100.1")), "burst 1");
@@ -418,7 +431,7 @@ mod tests {
     fn a_handoff_from_tls_tells_pingora_the_client_used_https() {
         let plan = plan_for(&[simple(serde_json::json!({"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS"}))]);
         for (secure, want) in [(true, true), (false, false)] {
-            let Action::Handoff { head } = run_on(&plan, "GET / HTTP/1.1\r\nHost: app.example\r\n\r\n", secure) else {
+            let Action::Handoff { head, .. } = run_on(&plan, "GET / HTTP/1.1\r\nHost: app.example\r\n\r\n", secure) else {
                 panic!("HTTPS backends are handed off");
             };
             let head = String::from_utf8(head).unwrap();
@@ -529,7 +542,7 @@ mod tests {
         for protocol in ["HTTPS", "GRPC", "GRPCS"] {
             let plan = plan_for(&[simple(serde_json::json!({"nginx.ingress.kubernetes.io/backend-protocol": protocol}))]);
             match run(&plan, "GET / HTTP/1.1\r\nHost: app.example\r\nX-Hb-Client-Addr: 6.6.6.6\r\n\r\n") {
-                Action::Handoff { head } => {
+                Action::Handoff { head, .. } => {
                     let head = String::from_utf8(head).unwrap();
                     assert!(head.contains("X-Hb-Client-Addr: 10.1.0.9\r\n"), "{protocol}: {head}");
                     assert!(!head.contains("6.6.6.6"), "{protocol}: {head}");

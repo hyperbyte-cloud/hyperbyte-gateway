@@ -106,7 +106,7 @@ fn parse_length(v: &[u8]) -> Option<u64> {
 
 /// Headers the proxy drops from a request because they are hop-by-hop or because it sets them.
 fn dropped_request_header(name: &str, upgrade: bool) -> bool {
-    const DROP: [&str; 12] = [
+    const DROP: [&str; 13] = [
         "connection",
         "keep-alive",
         "te",
@@ -116,6 +116,7 @@ fn dropped_request_header(name: &str, upgrade: bool) -> bool {
         "proxy",
         "x-hb-client-addr",
         "x-hb-forwarded-proto",
+        "x-hb-canary",
         "x-real-ip",
         "x-forwarded-for",
         "x-forwarded-host",
