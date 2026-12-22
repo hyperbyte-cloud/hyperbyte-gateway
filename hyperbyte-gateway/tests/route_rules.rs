@@ -568,3 +568,59 @@ fn both_engines_take_the_same_request_targets() {
         }
     }
 }
+
+/// A gRPC backend without TLS: HTTP/2 from the first byte, a message, then the trailers.
+/// Returns its address and the `te` header of each request.
+fn grpc_origin() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Option<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, requests) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else { return };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let _ = seen.send(req.headers().get("te").map(|v| v.to_str().unwrap().to_string()));
+                        let head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap();
+                        let mut body = respond.send_response(head, false).unwrap();
+                        body.send_data(bytes::Bytes::from_static(b"message"), false).unwrap();
+                        body.send_trailers(http::HeaderMap::from_iter([("grpc-status".parse().unwrap(), "0".parse().unwrap())])).unwrap();
+                    }
+                });
+            }
+        });
+    });
+    (addr, requests)
+}
+
+#[test]
+fn a_grpc_backend_without_tls_is_spoken_to_in_http2() {
+    let (addr, requests) = grpc_origin();
+    let port = start_pingora(plan_for_ingresses(ingress("/", json!({"backend-protocol": "GRPC"}), false), addr));
+    let resp = text(&exchange(port, &get("/pkg.Service/Method", "TE: trailers\r\n"), WAIT));
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("message"), "{resp}");
+    assert_eq!(requests.recv_timeout(WAIT).unwrap().as_deref(), Some("trailers"));
+}
+
+/// The request buffer once had a gap, as wide as the request head, between "full" and
+/// "enough to connect": an upload that paused inside it hung.
+#[test]
+fn an_upload_that_pauses_near_the_buffer_size_goes_through() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let port = start_fast(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
+    for short in [0, 1, 50, 100, 200, 300] {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\nConnection: close\r\n\r\n").unwrap();
+        let first = 65536 - short;
+        client.write_all(&vec![b'x'; first]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        client.write_all(&vec![b'x'; 200_000 - first]).unwrap();
+        let resp = text(&read_until_quiet(&mut client));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{short} bytes short of the buffer: {resp:?}");
+    }
+}

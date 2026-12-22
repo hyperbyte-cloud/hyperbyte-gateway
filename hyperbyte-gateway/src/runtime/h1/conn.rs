@@ -96,6 +96,13 @@ struct Exchange {
 }
 
 impl Exchange {
+    /// No more of the request is taken from the client until some of it is sent, so this is
+    /// also when a backend connection is due: a gap between the two would leave the request
+    /// waiting for good.
+    fn request_buffer_full(&self) -> bool {
+        self.out.len() - self.out_pos >= HIGH_WATER
+    }
+
     /// The backend's response head arrived. Pingora's own records cover a handoff.
     fn answered(&mut self, status: u16, now: Instant) {
         if self.peer != Peer::Handoff {
@@ -672,7 +679,7 @@ impl Conn {
         // Once the response is complete the connection is gone for good, even while the client
         // is still being sent the rest: taking another would write this request's leftovers to it.
         let finished = matches!(ex.resp, RespBody::Done);
-        if self.up.is_none() && !finished && (ex.req_done || ex.out.len() >= ex.head_len + HIGH_WATER) {
+        if self.up.is_none() && !finished && (ex.req_done || ex.request_buffer_full()) {
             if self.connect(&mut ex, registry, pool, now).is_err() {
                 return self.upstream_failed(ex, registry, pool, now, plan, Failure::Error);
             }
@@ -726,7 +733,7 @@ impl Conn {
     /// Request body bytes from the client buffer into the upstream buffer, re-chunked.
     fn move_request_body(&mut self, ex: &mut Exchange) -> Result<bool, u16> {
         let mut progress = false;
-        while !ex.req_done && !self.inbuf.is_empty() && ex.out.len() - ex.out_pos < HIGH_WATER {
+        while !ex.req_done && !self.inbuf.is_empty() && !ex.request_buffer_full() {
             match &mut ex.req {
                 ReqBody::None => ex.req_done = true,
                 ReqBody::Length(remaining) => {

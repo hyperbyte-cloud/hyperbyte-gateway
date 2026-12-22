@@ -59,7 +59,9 @@ pub fn build_peer(
     peer.options.verify_cert = verify;
     peer.options.verify_hostname = verify;
     if protocol.h2() {
-        peer.options.set_http_version(2, 0);
+        // At least HTTP/2: without TLS there is no ALPN to settle it, and Pingora would
+        // otherwise speak HTTP/1.1.
+        peer.options.set_http_version(2, 2);
     }
     peer.group_key = worker_index();
     Ok(Box::new(peer))
