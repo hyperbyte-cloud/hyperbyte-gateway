@@ -60,6 +60,14 @@ impl Stream {
         }
     }
 
+    /// Tell the backend nothing more will come, and keep reading.
+    pub(super) fn finish_writing(&self) {
+        let _ = match self {
+            Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Write),
+            Stream::Unix(s) => s.shutdown(std::net::Shutdown::Write),
+        };
+    }
+
     fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         let interest = Interest::READABLE | Interest::WRITABLE;
         match self {

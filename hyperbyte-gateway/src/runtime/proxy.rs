@@ -202,7 +202,7 @@ impl ProxyHttp for IngressProxy {
                     // nginx's `rewrite ... redirect` answers with an absolute URL.
                     let scheme = if is_https(session, ctx) { "https" } else { "http" };
                     let loc = format!("{scheme}://{}{root}", ctx.host);
-                    return redirect(session, 302, &loc).await.map(|_| true);
+                    return redirect(session, ctx, 302, &loc).await.map(|_| true);
                 }
             }
             if let Some(cors) = &rule.cors {
@@ -216,7 +216,7 @@ impl ProxyHttp for IngressProxy {
             }
             if wants_redirect(&plan, session, ctx) {
                 let loc = https_location(&plan, &ctx.host, &raw_target(session));
-                return redirect(session, 308, &loc).await.map(|_| true);
+                return redirect(session, ctx, 308, &loc).await.map(|_| true);
             }
             if !admitted {
                 let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
@@ -237,7 +237,10 @@ impl ProxyHttp for IngressProxy {
                     _ => String::new(),
                 };
                 let (status, loc) = crate::plan::redirect_location(redir, &ctx.host, session.req_header().uri.path(), &ctx.query, &prefix);
-                return redirect(session, status, &loc).await.map(|_| true);
+                return redirect(session, ctx, status, &loc).await.map(|_| true);
+            }
+            if too_long(session, ctx) {
+                return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
             }
             if let Some(auth) = &rule.auth {
                 let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
@@ -274,12 +277,10 @@ impl ProxyHttp for IngressProxy {
         let elsewhere =
             path_rule(&plan, ctx).and_then(|rule| crate::plan::rewrite_redirect(rule.rewrite.as_deref()?, &ctx.captures, &ctx.query));
         if let Some(location) = elsewhere {
-            return redirect(session, 302, &location).await.map(|_| true);
+            return redirect(session, ctx, 302, &location).await.map(|_| true);
         }
-        if let Some(len) = content_length(session.req_header()) {
-            if len > ctx.body_limit {
-                return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
-            }
+        if too_long(session, ctx) {
+            return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
         }
         Ok(false)
     }
@@ -695,10 +696,19 @@ async fn respond(session: &mut Session, status: u16, body: &'static str) -> Resu
     Ok(())
 }
 
-async fn redirect(session: &mut Session, status: u16, location: &str) -> Result<()> {
+/// The request says its body is over `proxy-body-size`.
+fn too_long(session: &Session, ctx: &Ctx) -> bool {
+    content_length(session.req_header()).is_some_and(|len| len > ctx.body_limit)
+}
+
+/// `location` may hold what the client sent, which need not be ASCII.
+async fn redirect(session: &mut Session, ctx: &Ctx, status: u16, location: &str) -> Result<()> {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
     let mut resp = ResponseHeader::build(code, None)?;
+    let location = http::HeaderValue::from_bytes(location.as_bytes())
+        .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("location: {err}")))?;
     resp.insert_header("location", location)?;
+    add_ours(&mut resp, session, ctx)?;
     session.write_response_header(Box::new(resp), true).await?;
     Ok(())
 }

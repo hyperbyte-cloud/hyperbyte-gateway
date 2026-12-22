@@ -410,10 +410,10 @@ fn finish_rule(
 ) -> PathRule {
     let service = service_name(&backend).to_string();
     let limits = Limits {
-        rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
-        rpm: annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm").and_then(|v| v.parse().ok()),
-        connections: annotation(ing, "nginx.ingress.kubernetes.io/limit-connections").and_then(|v| v.parse().ok()),
-        burst_multiplier: annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier").and_then(|v| v.parse().ok()),
+        rps: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rps")),
+        rpm: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm")),
+        connections: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-connections")),
+        burst_multiplier: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-burst-multiplier")),
     };
     PathRule {
         kind,
@@ -769,6 +769,11 @@ fn cors_of(ing: &Ingress) -> Option<Cors> {
         cors.allow_credentials = truthy(&v);
     }
     Some(cors)
+}
+
+/// A limit's value. Zero is no limit, as on ingress-nginx.
+fn above_zero(value: Option<String>) -> Option<u32> {
+    value?.trim().parse().ok().filter(|n| *n > 0)
 }
 
 /// `whitelist-source-range`: CIDRs or single addresses. One bad entry is an error, as on

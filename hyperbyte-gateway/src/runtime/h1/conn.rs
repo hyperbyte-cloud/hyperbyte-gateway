@@ -23,6 +23,10 @@ use crate::plan::{self, InFlight, LimitSlot, NextUpstream, Plan};
 const HIGH_WATER: usize = 64 * 1024;
 /// A request head may not need more than this many buffered bytes.
 const MAX_HEAD_BUFFER: usize = MAX_LINE + MAX_HEADER_BLOCK + 2;
+/// nginx's `lingering_timeout` and `lingering_time`: how long a client that is still sending
+/// is read after its answer, without anything arriving and in all.
+const LINGER_IDLE: Duration = Duration::from_secs(5);
+const LINGER: Duration = Duration::from_secs(30);
 enum ReqBody {
     None,
     Length(u64),
@@ -66,6 +70,10 @@ struct Exchange {
     /// Response body is re-chunked for the client (HTTP/1.1 client, chunked or close-delimited upstream).
     rechunk: bool,
     up_eof: bool,
+    /// The connection broke rather than ended, so an answer without a length is incomplete.
+    up_reset: bool,
+    /// The backend takes no more of the request. It may have answered already.
+    write_failed: bool,
     client_close: bool,
     /// HTTP/1.0 client: no chunked bodies, the response is close-delimited.
     client_v10: bool,
@@ -140,6 +148,12 @@ enum State {
     },
     Proxy(Box<Exchange>),
     Tunnel(Box<Exchange>),
+    /// Answered while the client was still sending. Closing now would reset the connection
+    /// and could take the answer with it, so what still comes is read and dropped.
+    Linger {
+        since: Instant,
+        last: Instant,
+    },
     /// Placeholder while an exchange is taken out of `state`.
     Taken,
 }
@@ -159,6 +173,21 @@ enum ClientIo {
 impl ClientIo {
     fn is_tls(&self) -> bool {
         matches!(self, ClientIo::Sniff(_) | ClientIo::Tls(_))
+    }
+}
+
+impl ClientIo {
+    /// Tell the client nothing more will come, and keep reading.
+    fn finish_writing(&mut self) {
+        let socket = match self {
+            ClientIo::Plain(s) => s,
+            ClientIo::Tls(s) => {
+                let _ = s.shutdown();
+                s.get_mut()
+            }
+            ClientIo::Sniff(_) | ClientIo::Gone => return,
+        };
+        let _ = socket.shutdown(std::net::Shutdown::Write);
     }
 }
 
@@ -201,6 +230,12 @@ pub(super) struct Conn {
     local_ip: Option<IpAddr>,
     c_readable: bool,
     c_writable: bool,
+    /// The client of a tunnel sends no more.
+    c_eof: bool,
+    /// Since when both that and the backend knows it.
+    tunnel_ended: Option<Instant>,
+    /// The client may still be sending the request that `State::Local` answers.
+    unread: bool,
     inbuf: Vec<u8>,
     out: Vec<u8>,
     out_pos: usize,
@@ -241,6 +276,9 @@ impl Conn {
             local_ip,
             c_readable: true,
             c_writable: true,
+            c_eof: false,
+            tunnel_ended: None,
+            unread: false,
             inbuf: Vec::new(),
             out: Vec::new(),
             out_pos: 0,
@@ -304,7 +342,16 @@ impl Conn {
                 let idle = now - ex.last_up_io.max(ex.last_client_read);
                 let limit = ex.timeouts.read;
                 self.state = State::Tunnel(ex);
-                if idle >= limit {
+                let ended = self.tunnel_ended.is_some_and(|since| now - since >= LINGER_IDLE);
+                if idle >= limit || ended {
+                    Err(())
+                } else {
+                    Ok(true)
+                }
+            }
+            State::Linger { since, last } => {
+                self.state = State::Linger { since, last };
+                if now - since >= LINGER || now - last >= LINGER_IDLE {
                     Err(())
                 } else {
                     Ok(true)
@@ -328,6 +375,13 @@ impl Conn {
         let connecting = ex.connect_start.filter(|_| self.up.is_some_and(|id| pool.get(id).is_some_and(|u| !u.connected)));
         if connecting.is_some_and(|since| now - since >= ex.timeouts.connect) {
             return self.upstream_failed(ex, registry, pool, now, plan, Failure::Timeout);
+        }
+        // The backend is not slow while the client is what holds things up: it has not taken
+        // what is here for it, or has not sent the rest of its request.
+        let client_behind = self.client_backlog() >= HIGH_WATER;
+        let client_sending = !ex.req_done && ex.out_pos == ex.out.len();
+        if client_behind || client_sending {
+            ex.last_up_io = now;
         }
         let waiting_up = self.up.is_some() && !matches!(ex.resp, RespBody::Done) && connecting.is_none();
         if waiting_up {
@@ -418,7 +472,7 @@ impl Conn {
     }
 
     fn read_client(&mut self, now: Instant, scratch: &mut [u8]) -> Alive {
-        if !self.c_readable {
+        if !self.c_readable || self.c_eof {
             return Ok(false);
         }
         let cap = match &self.state {
@@ -436,6 +490,11 @@ impl Conn {
         let mut progress = false;
         while self.inbuf.len() < cap {
             match self.client.read(scratch) {
+                Ok(0) if matches!(self.state, State::Tunnel(_)) => {
+                    // What came before is still to be delivered.
+                    self.c_eof = true;
+                    return Ok(true);
+                }
                 Ok(0) => return Err(()),
                 Ok(n) => {
                     self.inbuf.extend_from_slice(&scratch[..n]);
@@ -509,15 +568,41 @@ impl Conn {
                     return Ok(false);
                 }
                 if close {
-                    return Err(());
+                    return if self.unread { self.linger(now) } else { Err(()) };
                 }
                 self.finish_request(now);
                 Ok(true)
             }
+            State::Linger { since, last } => self.step_linger(since, last, now, scratch),
             State::Proxy(ex) => self.step_exchange(ex, registry, pool, now, plan, scratch),
             State::Tunnel(ex) => self.step_tunnel(ex, pool, now, scratch),
             State::Taken => unreachable!("state left taken"),
         }
+    }
+
+    fn linger(&mut self, now: Instant) -> Alive {
+        self.client.finish_writing();
+        self.inbuf = Vec::new();
+        self.state = State::Linger { since: now, last: now };
+        Ok(true)
+    }
+
+    fn step_linger(&mut self, since: Instant, mut last: Instant, now: Instant, scratch: &mut [u8]) -> Alive {
+        let mut progress = false;
+        if self.c_readable {
+            match self.client.read(scratch) {
+                Ok(0) => return Err(()),
+                Ok(_) => {
+                    last = now;
+                    progress = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.c_readable = false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => progress = true,
+                Err(_) => return Err(()),
+            }
+        }
+        self.state = State::Linger { since, last };
+        Ok(progress)
     }
 
     fn finish_request(&mut self, now: Instant) {
@@ -557,6 +642,7 @@ impl Conn {
                     _ => "bad request\n",
                 };
                 metrics::unmatched().count(err.status());
+                self.unread = true;
                 self.local_reply(err.status(), body, &[], true, now);
                 return Ok(true);
             }
@@ -583,6 +669,7 @@ impl Conn {
                 if close {
                     self.inbuf.clear();
                 }
+                self.unread = has_body;
                 self.local_reply(status, body, &extra, close, now);
                 return Ok(true);
             }
@@ -590,6 +677,7 @@ impl Conn {
             Action::Handoff { head, timeouts, body_limit, head_limit, metrics, limit } => {
                 if self.opts.handoff.is_none() {
                     metrics.count(502);
+                    self.unread = has_body;
                     self.local_reply(502, "upstream protocol is not http\n", &[], true, now);
                     return Ok(true);
                 }
@@ -646,6 +734,8 @@ impl Conn {
             started: false,
             rechunk: false,
             up_eof: false,
+            up_reset: false,
+            write_failed: false,
             client_close,
             client_v10: version == 0,
             head_method,
@@ -699,7 +789,14 @@ impl Conn {
         if let Some(id) = self.up {
             let io = self
                 .finish_connect(&mut ex, pool, id)
-                .and_then(|p| Ok(p | self.write_upstream(&mut ex, pool, id, now)?))
+                .map(|p| match self.write_upstream(&mut ex, pool, id, now) {
+                    Ok(wrote) => p | wrote,
+                    // It may have answered before it stopped reading: look before giving up.
+                    Err(()) => {
+                        ex.write_failed = true;
+                        true
+                    }
+                })
                 .and_then(|p| Ok(p | self.read_upstream(&mut ex, pool, id, now, scratch)?));
             match io {
                 Ok(p) => progress |= p,
@@ -728,10 +825,10 @@ impl Conn {
                 ex.client_close = true;
             }
             if self.client_backlog() == 0 {
-                let close = ex.client_close;
+                let (close, unread) = (ex.client_close, !ex.req_done);
                 drop(ex);
                 if close {
-                    return Err(());
+                    return if unread { self.linger(now) } else { Err(()) };
                 }
                 self.finish_request(now);
                 return Ok(true);
@@ -828,7 +925,7 @@ impl Conn {
 
     fn write_upstream(&mut self, ex: &mut Exchange, pool: &mut Pool, id: usize, now: Instant) -> Alive {
         let up = pool.get(id).ok_or(())?;
-        if !up.connected {
+        if !up.connected || ex.write_failed {
             return Ok(false);
         }
         let mut progress = false;
@@ -877,7 +974,13 @@ impl Conn {
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => up.readable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(()),
+                // What was read before this may be a whole answer.
+                Err(_) => {
+                    ex.up_eof = true;
+                    ex.up_reset = true;
+                    progress = true;
+                    break;
+                }
             }
         }
         Ok(progress)
@@ -992,6 +1095,7 @@ impl Conn {
         }
         if ex.up_eof && ex.resp_in.is_empty() {
             match ex.resp {
+                RespBody::Close if ex.up_reset => return Err(()),
                 RespBody::Close => {
                     if ex.rechunk {
                         self.queue_client(CHUNK_END, now);
@@ -1059,6 +1163,8 @@ impl Conn {
         self.drop_upstream(pool);
         ex.out_pos = 0;
         ex.up_eof = false;
+        ex.up_reset = false;
+        ex.write_failed = false;
         ex.resp_in.clear();
         ex.reused = false;
         ex.connect_start = None;
@@ -1119,6 +1225,7 @@ impl Conn {
         // CORS and HSTS headers, but no cookie for an endpoint that did not answer.
         let mut extra = std::mem::take(&mut ex.response_headers);
         extra.retain(|(name, _)| *name != "set-cookie");
+        self.unread = !ex.req_done;
         drop(ex);
         self.inbuf.clear();
         let body = match status {
@@ -1141,9 +1248,17 @@ impl Conn {
             self.inbuf.clear();
             progress = true;
         }
-        progress |= self.write_upstream(&mut ex, pool, id, now)?;
+        match self.write_upstream(&mut ex, pool, id, now) {
+            Ok(p) => progress |= p,
+            // It takes no more, but its last words may be here.
+            Err(()) => ex.write_failed = true,
+        }
         let backlog = self.client_backlog();
         let up = pool.get(id).ok_or(())?;
+        if self.c_eof && self.tunnel_ended.is_none() && (ex.write_failed || ex.out_pos == ex.out.len()) {
+            up.stream.finish_writing();
+            self.tunnel_ended = Some(now);
+        }
         let mut eof = false;
         let mut got = 0;
         if up.readable && backlog < HIGH_WATER {
