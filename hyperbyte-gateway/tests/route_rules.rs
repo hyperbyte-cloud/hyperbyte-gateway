@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -622,5 +622,42 @@ fn an_upload_that_pauses_near_the_buffer_size_goes_through() {
         client.write_all(&vec![b'x'; 200_000 - first]).unwrap();
         let resp = text(&read_until_quiet(&mut client));
         assert!(resp.starts_with("HTTP/1.1 200"), "{short} bytes short of the buffer: {resp:?}");
+    }
+}
+
+/// A connection gives way to others after a while. When everything it still has to move is
+/// here already nothing new wakes it, and it once waited for the next one-second tick.
+#[test]
+fn large_transfers_do_not_pause() {
+    const LATE: Duration = Duration::from_millis(200);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            // Let the upload pile up in the sockets on the way.
+            thread::sleep(LATE);
+            let (mut buf, mut seen) = (vec![0; 1 << 20], Vec::new());
+            while !seen.ends_with(b"END") {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(OK2);
+        }
+    });
+    let port = start_fast(plan_for_ingresses(ingress("/", json!({"proxy-body-size": "0"}), false), addr));
+    for size in (1..=6).map(|n| n * 3_000_000) {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut request = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").into_bytes();
+        request.resize(request.len() + size - 3, b'x');
+        request.extend_from_slice(b"END");
+        let started = Instant::now();
+        client.write_all(&request).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let took = started.elapsed();
+        println!("{size} {took:?}");
+        assert!(took < LATE + Duration::from_millis(200), "{size} bytes took {took:?}");
     }
 }

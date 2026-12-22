@@ -211,6 +211,8 @@ pub(super) struct Conn {
     head_started: Option<Instant>,
     idle_since: Instant,
     last_client_write: Instant,
+    /// Stopped with work left, to let other connections run.
+    unfinished: bool,
     opts: Arc<ServeOptions>,
 }
 
@@ -248,6 +250,7 @@ impl Conn {
             head_started: None,
             idle_since: now,
             last_client_write: now,
+            unfinished: false,
             opts,
         })
     }
@@ -338,8 +341,15 @@ impl Conn {
         Ok(true)
     }
 
-    /// Move bytes until no step makes progress.
+    /// Whether the last run stopped with work left. No event will say so: the bytes are
+    /// already here.
+    pub(super) fn is_unfinished(&self) -> bool {
+        self.unfinished
+    }
+
+    /// Move bytes until no step makes progress, or long enough for others to have a turn.
     fn drive(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
+        self.unfinished = false;
         for _ in 0..64 {
             if !self.sniff(registry, scratch)? {
                 return Ok(true);
@@ -351,6 +361,7 @@ impl Conn {
                 return Ok(true);
             }
         }
+        self.unfinished = true;
         Ok(true)
     }
 
