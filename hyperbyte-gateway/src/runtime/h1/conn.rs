@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mio::{Interest, Registry, Token};
 
@@ -14,83 +14,14 @@ use super::dispatch::{dispatch, Action, ProxyTarget, Timeouts};
 use super::framing::{
     encode_chunk, parse_request, parse_response, BodyKind, Chunk, ChunkedDecoder, ResponseHead, CHUNK_END, MAX_HEADER_BLOCK, MAX_LINE,
 };
+use super::pool::{Peer, Pool};
 use super::ServeOptions;
 use crate::plan::{InFlight, LimitSlot, NextUpstream, Plan};
 
-/// Token layout: `slot * TOKENS_PER_CONN` is the client, `+ 1 + k` is upstream cache entry `k`.
-pub(super) const TOKENS_PER_CONN: usize = 8;
-const MAX_UPSTREAMS: usize = 4;
 /// Per-direction buffer high-water mark: above it the producing socket is not read.
 const HIGH_WATER: usize = 64 * 1024;
 /// A request head may not need more than this many buffered bytes.
 const MAX_HEAD_BUFFER: usize = MAX_LINE + MAX_HEADER_BLOCK + 2;
-/// ingress-nginx `upstream-keepalive-requests` and `upstream-keepalive-timeout`.
-const UPSTREAM_KEEPALIVE_REQUESTS: u32 = 10_000;
-const UPSTREAM_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Peer {
-    Tcp(SocketAddr),
-    Handoff,
-}
-
-enum Stream {
-    Tcp(mio::net::TcpStream),
-    Unix(mio::net::UnixStream),
-}
-
-impl Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.read(buf),
-            Stream::Unix(s) => s.read(buf),
-        }
-    }
-
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.write(buf),
-            Stream::Unix(s) => s.write(buf),
-        }
-    }
-
-    fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
-        let interest = Interest::READABLE | Interest::WRITABLE;
-        match self {
-            Stream::Tcp(s) => registry.register(s, token, interest),
-            Stream::Unix(s) => registry.register(s, token, interest),
-        }
-    }
-
-    /// `None` while the non-blocking connect is still in progress.
-    fn connect_result(&self) -> Option<io::Result<()>> {
-        let (err, peer) = match self {
-            Stream::Tcp(s) => (s.take_error(), s.peer_addr().map(|_| ())),
-            Stream::Unix(s) => (s.take_error(), s.peer_addr().map(|_| ())),
-        };
-        match err {
-            Ok(Some(e)) | Err(e) => return Some(Err(e)),
-            Ok(None) => {}
-        }
-        match peer {
-            Ok(()) => Some(Ok(())),
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => None,
-            Err(e) => Some(Err(e)),
-        }
-    }
-}
-
-struct Upstream {
-    peer: Peer,
-    stream: Stream,
-    connected: bool,
-    readable: bool,
-    writable: bool,
-    busy: bool,
-    requests: u32,
-    idle_since: Instant,
-}
-
 enum ReqBody {
     None,
     Length(u64),
@@ -106,24 +37,13 @@ enum RespBody {
     Done,
 }
 
-impl Upstream {
-    /// Whether an idle connection is still open, asked of the kernel: the event that says
-    /// it closed may still be waiting behind the one being handled.
-    fn still_open(&self) -> bool {
-        let sock = match &self.stream {
-            Stream::Tcp(s) => socket2::SockRef::from(s),
-            Stream::Unix(s) => socket2::SockRef::from(s),
-        };
-        // Readable while idle means closed, or bytes nobody asked for.
-        matches!(sock.peek(&mut [std::mem::MaybeUninit::uninit()]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
-    }
-}
-
 /// One proxied request.
 struct Exchange {
     peer: Peer,
-    up: Option<usize>,
+    /// The connection came from the pool.
     reused: bool,
+    /// Do not use the pool: a pooled connection already failed this request.
+    fresh: bool,
     connect_start: Option<Instant>,
     /// Bytes for the upstream: the head, then the body. Kept whole while `replayable`.
     out: Vec<u8>,
@@ -237,7 +157,8 @@ pub(super) struct Conn {
     inbuf: Vec<u8>,
     out: Vec<u8>,
     out_pos: usize,
-    upstreams: [Option<Upstream>; MAX_UPSTREAMS],
+    /// Pool key of the backend connection the current exchange uses.
+    up: Option<usize>,
     state: State,
     requests: u32,
     head_started: Option<Instant>,
@@ -260,7 +181,7 @@ impl Conn {
     ) -> io::Result<Self> {
         let _ = client.set_nodelay(true);
         let local_ip = client.local_addr().ok().map(|a| a.ip());
-        registry.register(&mut client, Token(slot * TOKENS_PER_CONN), Interest::READABLE | Interest::WRITABLE)?;
+        registry.register(&mut client, Token(slot), Interest::READABLE | Interest::WRITABLE)?;
         let client = if opts.tls.is_some() { ClientIo::Sniff(client) } else { ClientIo::Plain(client) };
         Ok(Self {
             slot,
@@ -273,7 +194,7 @@ impl Conn {
             inbuf: Vec::new(),
             out: Vec::new(),
             out_pos: 0,
-            upstreams: Default::default(),
+            up: None,
             state: State::Head,
             requests: 0,
             head_started: None,
@@ -283,39 +204,25 @@ impl Conn {
         })
     }
 
-    /// Handle a readiness event for sub-token `sub` (0 = client, 1.. = upstream cache entry).
-    /// Returns false when the connection must be closed.
-    pub(super) fn on_event(
-        &mut self,
-        registry: &Registry,
-        sub: usize,
-        readable: bool,
-        writable: bool,
-        now: Instant,
-        plan: &Plan,
-        scratch: &mut [u8],
-    ) -> bool {
-        if sub == 0 {
-            self.c_readable |= readable;
-            self.c_writable |= writable;
-        } else if let Some(Some(up)) = self.upstreams.get_mut(sub - 1) {
-            up.readable |= readable;
-            up.writable |= writable;
-            if !up.busy && readable {
-                // An idle keep-alive upstream only becomes readable when it closes or misbehaves.
-                self.upstreams[sub - 1] = None;
-            }
-        }
-        self.drive(registry, now, plan, scratch).is_ok()
+    /// The backend connection in use, for the event loop to close with the client.
+    pub(super) fn upstream(&self) -> Option<usize> {
+        self.up
+    }
+
+    /// Record readiness of the client's socket.
+    pub(super) fn client_ready(&mut self, readable: bool, writable: bool) {
+        self.c_readable |= readable;
+        self.c_writable |= writable;
+    }
+
+    /// Run after a readiness event on either side. Returns false when the connection must
+    /// be closed.
+    pub(super) fn run(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> bool {
+        self.drive(registry, pool, now, plan, scratch).is_ok()
     }
 
     /// Timers, checked once a second. Returns false when the connection must be closed.
-    pub(super) fn on_tick(&mut self, registry: &Registry, now: Instant, plan: &Plan, scratch: &mut [u8]) -> bool {
-        for entry in self.upstreams.iter_mut() {
-            if entry.as_ref().is_some_and(|up| !up.busy && now - up.idle_since >= UPSTREAM_KEEPALIVE_TIMEOUT) {
-                *entry = None;
-            }
-        }
+    pub(super) fn on_tick(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> bool {
         let pending_out = self.out_pos < self.out.len();
         if pending_out && now - self.last_client_write >= self.opts.send_timeout {
             return false;
@@ -336,7 +243,7 @@ impl Conn {
                     Ok(true)
                 }
             }
-            State::Proxy(ex) => self.tick_exchange(ex, registry, now, plan),
+            State::Proxy(ex) => self.tick_exchange(ex, registry, pool, now, plan),
             State::Tunnel(ex) => {
                 let idle = now - ex.last_up_io.max(ex.last_client_read);
                 let limit = ex.timeouts.read;
@@ -352,23 +259,23 @@ impl Conn {
                 Ok(true)
             }
         };
-        result.is_ok() && self.drive(registry, now, plan, scratch).is_ok()
+        result.is_ok() && self.drive(registry, pool, now, plan, scratch).is_ok()
     }
 
-    fn tick_exchange(&mut self, ex: Box<Exchange>, registry: &Registry, now: Instant, plan: &Plan) -> Alive {
+    fn tick_exchange(&mut self, ex: Box<Exchange>, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan) -> Alive {
         if !ex.req_done && self.inbuf.is_empty() && now - ex.last_client_read >= self.opts.client_body_timeout {
             return Err(());
         }
-        let connecting = ex.connect_start.is_some() && ex.up.is_some_and(|k| self.upstreams[k].as_ref().is_some_and(|u| !u.connected));
+        let connecting = ex.connect_start.is_some() && self.up.is_some_and(|id| pool.get(id).is_some_and(|u| !u.connected));
         if connecting && now - ex.connect_start.unwrap() >= ex.timeouts.connect {
-            return self.upstream_failed(ex, registry, now, plan, Failure::Timeout);
+            return self.upstream_failed(ex, registry, pool, now, plan, Failure::Timeout);
         }
-        let waiting_up = ex.up.is_some() && !matches!(ex.resp, RespBody::Done) && !connecting;
+        let waiting_up = self.up.is_some() && !matches!(ex.resp, RespBody::Done) && !connecting;
         if waiting_up {
             let sending = ex.out_pos < ex.out.len();
             let limit = if sending { ex.timeouts.send } else { ex.timeouts.read };
             if now - ex.last_up_io >= limit {
-                return self.upstream_failed(ex, registry, now, plan, Failure::Timeout);
+                return self.upstream_failed(ex, registry, pool, now, plan, Failure::Timeout);
             }
         }
         self.state = State::Proxy(ex);
@@ -376,13 +283,13 @@ impl Conn {
     }
 
     /// Move bytes until no step makes progress.
-    fn drive(&mut self, registry: &Registry, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
+    fn drive(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
         for _ in 0..64 {
             if !self.sniff(registry, scratch)? {
                 return Ok(true);
             }
             let mut progress = self.read_client(now, scratch)?;
-            progress |= self.step(registry, now, plan, scratch)?;
+            progress |= self.step(registry, pool, now, plan, scratch)?;
             progress |= self.write_client(now)?;
             if !progress {
                 return Ok(true);
@@ -519,7 +426,7 @@ impl Conn {
     }
 
     /// Advance the state machine once.
-    fn step(&mut self, registry: &Registry, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
+    fn step(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
         let state = std::mem::replace(&mut self.state, State::Taken);
         match state {
             State::Head => {
@@ -540,8 +447,8 @@ impl Conn {
                 self.finish_request(now);
                 Ok(true)
             }
-            State::Proxy(ex) => self.step_exchange(ex, registry, now, plan, scratch),
-            State::Tunnel(ex) => self.step_tunnel(ex, now, scratch),
+            State::Proxy(ex) => self.step_exchange(ex, registry, pool, now, plan, scratch),
+            State::Tunnel(ex) => self.step_tunnel(ex, pool, now, scratch),
             State::Taken => unreachable!("state left taken"),
         }
     }
@@ -650,8 +557,8 @@ impl Conn {
         let head_len_out = target.head.len();
         let ex = Exchange {
             peer,
-            up: None,
             reused: false,
+            fresh: false,
             connect_start: None,
             out: target.head,
             out_pos: 0,
@@ -688,28 +595,39 @@ impl Conn {
         Ok(true)
     }
 
-    fn step_exchange(&mut self, mut ex: Box<Exchange>, registry: &Registry, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
+    fn step_exchange(
+        &mut self,
+        mut ex: Box<Exchange>,
+        registry: &Registry,
+        pool: &mut Pool,
+        now: Instant,
+        plan: &Plan,
+        scratch: &mut [u8],
+    ) -> Alive {
         let mut progress = match self.move_request_body(&mut ex) {
             Ok(p) => p,
             Err(status) => {
-                self.drop_upstream(&mut ex);
+                self.drop_upstream(pool);
                 return self.fail(ex, status);
             }
         };
-        if ex.up.is_none() && (ex.req_done || ex.out.len() >= ex.head_len + HIGH_WATER) {
-            if self.connect(&mut ex, registry, now).is_err() {
-                return self.upstream_failed(ex, registry, now, plan, Failure::Error);
+        // Once the response is complete the connection is gone for good, even while the client
+        // is still being sent the rest: taking another would write this request's leftovers to it.
+        let finished = matches!(ex.resp, RespBody::Done);
+        if self.up.is_none() && !finished && (ex.req_done || ex.out.len() >= ex.head_len + HIGH_WATER) {
+            if self.connect(&mut ex, registry, pool, now).is_err() {
+                return self.upstream_failed(ex, registry, pool, now, plan, Failure::Error);
             }
             progress = true;
         }
-        if let Some(k) = ex.up {
+        if let Some(id) = self.up {
             let io = self
-                .finish_connect(&mut ex, k)
-                .and_then(|p| Ok(p | self.write_upstream(&mut ex, k, now)?))
-                .and_then(|p| Ok(p | self.read_upstream(&mut ex, k, now, scratch)?));
+                .finish_connect(&mut ex, pool, id)
+                .and_then(|p| Ok(p | self.write_upstream(&mut ex, pool, id, now)?))
+                .and_then(|p| Ok(p | self.read_upstream(&mut ex, pool, id, now, scratch)?));
             match io {
                 Ok(p) => progress |= p,
-                Err(()) => return self.upstream_failed(ex, registry, now, plan, Failure::Error),
+                Err(()) => return self.upstream_failed(ex, registry, pool, now, plan, Failure::Error),
             }
         }
         match self.relay_response(&mut ex, now) {
@@ -720,15 +638,15 @@ impl Conn {
             }
             Err(()) if ex.started => return Err(()),
             // The upstream closed before a response head: a connection error.
-            Err(()) if ex.up_eof => return self.upstream_failed(ex, registry, now, plan, Failure::Error),
+            Err(()) if ex.up_eof => return self.upstream_failed(ex, registry, pool, now, plan, Failure::Error),
             // An invalid response head is not retried (`invalid_header` is not in the nginx default).
             Err(()) => {
-                self.drop_upstream(&mut ex);
+                self.drop_upstream(pool);
                 return self.fail(ex, 502);
             }
         }
         if matches!(ex.resp, RespBody::Done) {
-            self.release_upstream(&mut ex, now);
+            self.release_upstream(&mut ex, pool, now);
             if !ex.req_done {
                 // The rest of the request body was never read: the stream cannot be resynced.
                 ex.client_close = true;
@@ -788,58 +706,28 @@ impl Conn {
         Ok(progress)
     }
 
-    fn connect(&mut self, ex: &mut Exchange, registry: &Registry, now: Instant) -> Result<(), ()> {
+    fn connect(&mut self, ex: &mut Exchange, registry: &Registry, pool: &mut Pool, now: Instant) -> Result<(), ()> {
         ex.last_up_io = now;
-        while let Some(k) = self.upstreams.iter().position(|u| u.as_ref().is_some_and(|u| !u.busy && u.peer == ex.peer)) {
-            // A request that must not be sent twice cannot be replayed if this connection
-            // turns out to be closed, so look first.
-            if !ex.repeatable && !self.upstreams[k].as_ref().is_some_and(Upstream::still_open) {
-                self.upstreams[k] = None;
-                continue;
-            }
-            let up = self.upstreams[k].as_mut().unwrap();
-            up.busy = true;
-            ex.up = Some(k);
-            ex.reused = true;
-            ex.connect_start = None;
-            return Ok(());
+        if let Peer::Tcp(addr) = ex.peer {
+            ex.tried.push(addr);
         }
-        let mut stream = match ex.peer {
-            Peer::Tcp(addr) => {
-                ex.tried.push(addr);
-                let stream = mio::net::TcpStream::connect(addr).map_err(|_| ())?;
-                let _ = stream.set_nodelay(true);
-                Stream::Tcp(stream)
+        if !ex.fresh {
+            if let Some(id) = pool.take(ex.peer, self.slot) {
+                self.up = Some(id);
+                ex.reused = true;
+                ex.connect_start = None;
+                return Ok(());
             }
-            Peer::Handoff => {
-                let path = self.opts.handoff.as_ref().ok_or(())?;
-                Stream::Unix(mio::net::UnixStream::connect(path).map_err(|_| ())?)
-            }
-        };
-        let k = match self.upstreams.iter().position(Option::is_none) {
-            Some(k) => k,
-            None => self.upstreams.iter().position(|u| u.as_ref().is_some_and(|u| !u.busy)).ok_or(())?,
-        };
-        self.upstreams[k] = None;
-        stream.register(registry, Token(self.slot * TOKENS_PER_CONN + 1 + k)).map_err(|_| ())?;
-        self.upstreams[k] = Some(Upstream {
-            peer: ex.peer,
-            stream,
-            connected: false,
-            readable: false,
-            writable: false,
-            busy: true,
-            requests: 0,
-            idle_since: now,
-        });
-        ex.up = Some(k);
+        }
+        let id = pool.connect(registry, ex.peer, self.opts.handoff.as_deref(), self.slot, now).map_err(|_| ())?;
+        self.up = Some(id);
         ex.reused = false;
         ex.connect_start = Some(now);
         Ok(())
     }
 
-    fn finish_connect(&mut self, ex: &mut Exchange, k: usize) -> Alive {
-        let up = self.upstreams[k].as_mut().ok_or(())?;
+    fn finish_connect(&mut self, ex: &mut Exchange, pool: &mut Pool, id: usize) -> Alive {
+        let up = pool.get(id).ok_or(())?;
         if up.connected {
             return Ok(false);
         }
@@ -861,8 +749,8 @@ impl Conn {
         }
     }
 
-    fn write_upstream(&mut self, ex: &mut Exchange, k: usize, now: Instant) -> Alive {
-        let up = self.upstreams[k].as_mut().ok_or(())?;
+    fn write_upstream(&mut self, ex: &mut Exchange, pool: &mut Pool, id: usize, now: Instant) -> Alive {
+        let up = pool.get(id).ok_or(())?;
         if !up.connected {
             return Ok(false);
         }
@@ -887,9 +775,9 @@ impl Conn {
         Ok(progress)
     }
 
-    fn read_upstream(&mut self, ex: &mut Exchange, k: usize, now: Instant, scratch: &mut [u8]) -> Alive {
+    fn read_upstream(&mut self, ex: &mut Exchange, pool: &mut Pool, id: usize, now: Instant, scratch: &mut [u8]) -> Alive {
         let backlog = self.client_backlog();
-        let up = self.upstreams[k].as_mut().ok_or(())?;
+        let up = pool.get(id).ok_or(())?;
         if !up.connected || ex.up_eof || matches!(ex.resp, RespBody::Done) {
             return Ok(false);
         }
@@ -903,6 +791,8 @@ impl Conn {
                     progress = true;
                     break;
                 }
+                // Bytes before any of the request was sent answer somebody else's.
+                Ok(_) if ex.replayable && ex.out_pos == 0 => return Err(()),
                 Ok(n) => {
                     ex.resp_in.extend_from_slice(&scratch[..n]);
                     ex.last_up_io = now;
@@ -1039,32 +929,42 @@ impl Conn {
         Ok(RespStep::Continue(progress))
     }
 
-    /// Return the upstream to the idle cache when the exchange left it in a clean state.
-    fn release_upstream(&mut self, ex: &mut Exchange, now: Instant) {
-        let Some(k) = ex.up.take() else {
+    /// Give the backend connection to the pool when the exchange left it clean, else close it.
+    /// The next request on it may be another client's, so anything unfinished counts: a
+    /// request body not fully sent would swallow that request, and leftover response bytes
+    /// would answer it. HEAD is excluded because some backends send the body anyway, after
+    /// the head that ended the exchange.
+    fn release_upstream(&mut self, ex: &mut Exchange, pool: &mut Pool, now: Instant) {
+        let Some(id) = self.up.take() else {
             return;
         };
-        let reusable = ex.resp_keep_alive && ex.req_done && !ex.close_upstream && !ex.up_eof && ex.resp_in.is_empty();
-        match self.upstreams[k].as_mut() {
-            Some(up) if reusable && up.requests + 1 < UPSTREAM_KEEPALIVE_REQUESTS => {
-                up.busy = false;
-                up.requests += 1;
-                up.idle_since = now;
-            }
-            _ => self.upstreams[k] = None,
+        let sent = ex.req_done && ex.out_pos == ex.out.len();
+        let received = !ex.up_eof && ex.resp_in.is_empty();
+        if sent && received && ex.resp_keep_alive && !ex.head_method && !ex.close_upstream {
+            pool.give_back(id, now);
+        } else {
+            pool.close(id);
         }
     }
 
-    fn drop_upstream(&mut self, ex: &mut Exchange) {
-        if let Some(k) = ex.up.take() {
-            self.upstreams[k] = None;
+    fn drop_upstream(&mut self, pool: &mut Pool) {
+        if let Some(id) = self.up.take() {
+            pool.close(id);
         }
     }
 
     /// The upstream could not be reached, broke, or timed out before the response started.
     /// Replays on a fresh connection when a cached one was stale, then tries the next
     /// endpoint as `proxy-next-upstream` allows, then answers 502 or 504.
-    fn upstream_failed(&mut self, mut ex: Box<Exchange>, registry: &Registry, now: Instant, plan: &Plan, why: Failure) -> Alive {
+    fn upstream_failed(
+        &mut self,
+        mut ex: Box<Exchange>,
+        registry: &Registry,
+        pool: &mut Pool,
+        now: Instant,
+        plan: &Plan,
+        why: Failure,
+    ) -> Alive {
         if ex.started {
             return Err(());
         }
@@ -1072,23 +972,24 @@ impl Conn {
         // byte is out only a repeatable request is replayed (as nginx's non_idempotent rule).
         let unsent = ex.out_pos == 0;
         let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty() && (ex.repeatable || unsent);
-        self.drop_upstream(&mut ex);
+        self.drop_upstream(pool);
         ex.out_pos = 0;
         ex.up_eof = false;
         ex.resp_in.clear();
         ex.reused = false;
         ex.connect_start = None;
         if stale {
-            // A cached keep-alive connection the upstream had already closed: replay once on a fresh one.
+            // A pooled connection the upstream had already closed: replay once on a fresh one.
+            ex.fresh = true;
             if let Peer::Tcp(addr) = ex.peer {
                 ex.tried.retain(|a| *a != addr);
             }
-            return match self.connect(&mut ex, registry, now) {
+            return match self.connect(&mut ex, registry, pool, now) {
                 Ok(()) => {
                     self.state = State::Proxy(ex);
                     Ok(true)
                 }
-                Err(()) => self.upstream_failed(ex, registry, now, plan, Failure::Error),
+                Err(()) => self.upstream_failed(ex, registry, pool, now, plan, Failure::Error),
             };
         }
         let status = if why == Failure::Timeout { 504 } else { 502 };
@@ -1114,12 +1015,12 @@ impl Conn {
         };
         ex.peer = Peer::Tcp(next);
         ex.inflight = inflight;
-        match self.connect(&mut ex, registry, now) {
+        match self.connect(&mut ex, registry, pool, now) {
             Ok(()) => {
                 self.state = State::Proxy(ex);
                 Ok(true)
             }
-            Err(()) => self.upstream_failed(ex, registry, now, plan, Failure::Error),
+            Err(()) => self.upstream_failed(ex, registry, pool, now, plan, Failure::Error),
         }
     }
 
@@ -1140,8 +1041,8 @@ impl Conn {
         Ok(true)
     }
 
-    fn step_tunnel(&mut self, mut ex: Box<Exchange>, now: Instant, scratch: &mut [u8]) -> Alive {
-        let Some(k) = ex.up else {
+    fn step_tunnel(&mut self, mut ex: Box<Exchange>, pool: &mut Pool, now: Instant, scratch: &mut [u8]) -> Alive {
+        let Some(id) = self.up else {
             return Err(());
         };
         let mut progress = false;
@@ -1150,9 +1051,9 @@ impl Conn {
             self.inbuf.clear();
             progress = true;
         }
-        progress |= self.write_upstream(&mut ex, k, now)?;
+        progress |= self.write_upstream(&mut ex, pool, id, now)?;
         let backlog = self.client_backlog();
-        let up = self.upstreams[k].as_mut().ok_or(())?;
+        let up = pool.get(id).ok_or(())?;
         let mut eof = false;
         let mut got = 0;
         if up.readable && backlog < HIGH_WATER {
