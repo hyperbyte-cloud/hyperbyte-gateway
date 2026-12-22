@@ -214,3 +214,46 @@ fn both_engines_refuse_and_redirect_alike() {
         assert!(resp.starts_with("http/1.1 401"), "{engine}: {resp}");
     }
 }
+
+/// Without a length only the end of the connection ends a body, and a reset is not an end:
+/// the client must not take what came before it for the whole.
+#[test]
+fn a_body_cut_off_by_a_reset_is_not_passed_off_as_complete() {
+    for reset in [true, false] {
+        let addr = backend(move |mut sock, _| {
+            sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            if reset {
+                socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+            }
+        });
+        let mut sock = client(start_fast(plan(json!({}), addr)));
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        let _ = sock.read_to_end(&mut resp);
+        let resp = text(&resp);
+        assert!(resp.contains("partial"), "{resp:?}");
+        assert_eq!(resp.ends_with("0\r\n\r\n"), !reset, "reset {reset}: {resp:?}");
+    }
+}
+
+/// The backend may answer after the client's last word, but not take for ever.
+#[test]
+fn a_tunnel_ends_soon_after_its_client_stops() {
+    let addr = backend(|mut sock, _| {
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n").unwrap();
+        let _ = sock.read_to_end(&mut Vec::new());
+        sock.write_all(b"goodbye").unwrap();
+        thread::sleep(Duration::from_secs(20));
+    });
+    let mut sock = client(start_fast(plan(json!({}), addr)));
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n").unwrap();
+    let mut head = [0; 12];
+    sock.read_exact(&mut head).unwrap();
+    sock.shutdown(Shutdown::Write).unwrap();
+    let started = std::time::Instant::now();
+    let mut rest = Vec::new();
+    sock.read_to_end(&mut rest).expect("closed, not left open");
+    assert!(rest.ends_with(b"goodbye"));
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+}
