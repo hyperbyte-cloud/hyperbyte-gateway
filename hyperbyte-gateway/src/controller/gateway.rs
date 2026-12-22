@@ -459,18 +459,15 @@ fn namespace_allowed(view: &ClusterView<'_>, listener: &Listener, gw_ns: &str, r
     match from {
         "All" => true,
         "Selector" => {
-            let want = listener
-                .allowed_routes
-                .as_ref()
-                .and_then(|routes| routes.namespaces.as_ref())
-                .and_then(|ns| ns.selector.as_ref())
-                .and_then(|sel| sel.match_labels.as_ref());
-            let Some(want) = want else {
+            let selector =
+                listener.allowed_routes.as_ref().and_then(|routes| routes.namespaces.as_ref()).and_then(|ns| ns.selector.as_ref());
+            let Some(selector) = selector.filter(|s| s.match_labels.is_some() || s.match_expressions.is_some()) else {
                 return false;
             };
             let have = view.namespaces.iter().find(|ns| ns.metadata.name.as_deref() == Some(route_ns));
             let labels = have.and_then(|ns| ns.metadata.labels.as_ref());
-            want.iter().all(|(key, value)| labels.and_then(|labels| labels.get(key)) == Some(value))
+            selector.match_labels.iter().flatten().all(|(key, value)| labels.and_then(|labels| labels.get(key)) == Some(value))
+                && selector.match_expressions.iter().flatten().all(|requirement| requirement.matches(labels))
         }
         _ => gw_ns == route_ns,
     }
@@ -708,7 +705,6 @@ fn install_route(
                 tls: false,
                 multi_label,
                 paths: built.clone(),
-                default_backend: None,
             });
         }
     }
@@ -760,6 +756,7 @@ fn make_rule(
         cors: None,
         whitelist: Vec::new(),
         auth: None,
+        denied: false,
         headers,
         request_headers,
         redirect,
@@ -1030,6 +1027,30 @@ pub struct RouteNamespaces {
 #[serde(rename_all = "camelCase")]
 pub struct LabelSelector {
     pub match_labels: Option<std::collections::BTreeMap<String, String>>,
+    pub match_expressions: Option<Vec<LabelRequirement>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LabelRequirement {
+    pub key: String,
+    pub operator: String,
+    pub values: Option<Vec<String>>,
+}
+
+impl LabelRequirement {
+    /// Kubernetes label selector semantics. An unknown operator matches nothing.
+    fn matches(&self, labels: Option<&std::collections::BTreeMap<String, String>>) -> bool {
+        let have = labels.and_then(|labels| labels.get(&self.key));
+        let listed = have.is_some_and(|value| self.values.iter().flatten().any(|want| want == value));
+        match self.operator.as_str() {
+            "In" => listed,
+            "NotIn" => !listed,
+            "Exists" => have.is_some(),
+            "DoesNotExist" => have.is_none(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1445,5 +1466,46 @@ mod tests {
         let ips: Vec<_> =
             output.gateway.gateways.iter().map(|gw| gw.status["addresses"][0]["value"].as_str().unwrap().to_string()).collect();
         assert_eq!(ips, vec!["10.0.0.10".to_string(), "10.0.0.10".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn a_selector_needs_its_labels_and_its_expressions() {
+        let allowed = |selector: Value, labels: Value| {
+            let listener: Listener = serde_json::from_value(
+                json!({"name": "l", "port": 80, "protocol": "HTTP", "allowedRoutes": {"namespaces": {"from": "Selector", "selector": selector}}}),
+            )
+            .unwrap();
+            // Through the wire format data planes receive.
+            let listener: Listener = serde_json::from_value(serde_json::to_value(&listener).unwrap()).unwrap();
+            let ns = serde_json::from_value(json!({"metadata": {"name": "shop", "labels": labels}})).unwrap();
+            let view = ClusterView {
+                ingresses: &[],
+                services: &[],
+                slices: &[],
+                secrets: &[],
+                config: None,
+                default_secret: None,
+                gateway_classes: &[],
+                gateways: &[],
+                http_routes: &[],
+                grants: &[],
+                namespaces: &[ns],
+            };
+            namespace_allowed(&view, &listener, "gw", "shop")
+        };
+        let both = json!({"matchLabels": {"team": "a"}, "matchExpressions": [{"key": "env", "operator": "In", "values": ["prod"]}]});
+        assert!(allowed(both.clone(), json!({"team": "a", "env": "prod"})));
+        assert!(!allowed(both.clone(), json!({"team": "a", "env": "dev"})));
+        assert!(!allowed(both, json!({"env": "prod"})));
+        let one = |operator: &str| json!({"matchExpressions": [{"key": "env", "operator": operator, "values": ["prod"]}]});
+        assert!(allowed(one("NotIn"), json!({})) && !allowed(one("NotIn"), json!({"env": "prod"})));
+        assert!(allowed(one("Exists"), json!({"env": "x"})) && !allowed(one("Exists"), json!({})));
+        assert!(allowed(one("DoesNotExist"), json!({})) && !allowed(one("DoesNotExist"), json!({"env": "x"})));
+        assert!(!allowed(one("Near"), json!({"env": "prod"})), "an unknown operator allows nothing");
     }
 }

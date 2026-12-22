@@ -49,6 +49,7 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
             cors: None,
             whitelist: Vec::new(),
             auth: None,
+            denied: false,
             headers: Vec::new(),
             request_headers: crate::plan::HeaderMod::default(),
             redirect: None,
@@ -58,7 +59,6 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
             limits: Arc::new(LimitState::from_limits(Limits::default())),
             requests_ok: crate::metrics::counter("static", "static", "upstream", 200, path),
         }],
-        default_backend: None,
     });
     if host_name.is_empty() {
         plan.catch_alls.push(0);

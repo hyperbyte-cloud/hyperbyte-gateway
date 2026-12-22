@@ -111,12 +111,16 @@ pub struct RequestRedirect {
     pub status: u16,
 }
 
+/// `path` is the request's path as the client sent it, still percent-encoded.
 pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query: &str, matched_prefix: &str) -> (u16, String) {
     let scheme = redir.scheme.as_deref().unwrap_or("http");
     let name = redir.hostname.as_deref().unwrap_or_else(|| host.split(':').next().unwrap_or(host));
     let new_path = match &redir.path {
         Some(RedirectPath::Full(full)) => ensure_slash(full),
-        Some(RedirectPath::Prefix(repl)) => replace_prefix(path, matched_prefix, repl),
+        Some(RedirectPath::Prefix(repl)) => {
+            let normal = crate::runtime::h1::framing::normalize_path(path).unwrap_or(std::borrow::Cow::Borrowed("/"));
+            replace_prefix(&normal, matched_prefix, repl)
+        }
         None => path.to_string(),
     };
     let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
@@ -125,6 +129,13 @@ pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query:
     let loc =
         if query.is_empty() { format!("{scheme}://{authority}{new_path}") } else { format!("{scheme}://{authority}{new_path}?{query}") };
     (redir.status, loc)
+}
+
+/// Where an HTTP request for `target` (path and query as sent) goes on HTTPS.
+pub fn https_location(plan: &Plan, host: &str, target: &str) -> String {
+    let name = host.split(':').next().unwrap_or(host);
+    let port = if plan.https_port == 443 { String::new() } else { format!(":{}", plan.https_port) };
+    format!("https://{name}{port}{target}")
 }
 
 fn ensure_slash(path: &str) -> String {
@@ -139,7 +150,9 @@ fn ensure_slash(path: &str) -> String {
 
 fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
     let prefix = if prefix.is_empty() || prefix == "/" { "" } else { prefix.trim_end_matches('/') };
-    let rest = if prefix.is_empty() { path } else { path.strip_prefix(prefix).unwrap_or(path) };
+    // `path` is decoded: encode what is copied from it, or a client could end the header line.
+    let rest = encode_uri(if prefix.is_empty() { path } else { path.strip_prefix(prefix).unwrap_or(path) });
+    let rest = rest.as_str();
     let repl = ensure_slash(repl);
     if rest.is_empty() || rest == "/" {
         if repl != "/" && repl.ends_with('/') {
@@ -316,6 +329,48 @@ pub enum Password {
     Sha1(String),
 }
 
+/// bcrypt passwords that verified before, so only a login's first request pays for the
+/// hash. Keyed by a salted SHA-256 of the hash and the password: a changed hash misses.
+struct VerifiedLogins {
+    salt: [u8; 32],
+    seen: std::sync::RwLock<std::collections::HashSet<[u8; 32]>>,
+}
+
+/// Most remembered logins. Only correct passwords are remembered; when full, start over.
+const VERIFIED_LOGINS_CAP: usize = 10_000;
+
+impl VerifiedLogins {
+    fn get() -> &'static Self {
+        static LOGINS: OnceCell<VerifiedLogins> = OnceCell::new();
+        LOGINS.get_or_init(|| {
+            let mut salt = [0u8; 32];
+            openssl::rand::rand_bytes(&mut salt).expect("random salt");
+            Self { salt, seen: Default::default() }
+        })
+    }
+
+    fn key(&self, hash: &str, pass: &str) -> [u8; 32] {
+        let mut h = openssl::sha::Sha256::new();
+        h.update(&self.salt);
+        h.update(&(hash.len() as u64).to_le_bytes());
+        h.update(hash.as_bytes());
+        h.update(pass.as_bytes());
+        h.finish()
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.seen.read().unwrap_or_else(|e| e.into_inner()).contains(key)
+    }
+
+    fn insert(&self, key: [u8; 32]) {
+        let mut seen = self.seen.write().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= VERIFIED_LOGINS_CAP {
+            seen.clear();
+        }
+        seen.insert(key);
+    }
+}
+
 /// The digest part of an `$apr1$` hash (MD5-crypt with the `$apr1$` magic).
 fn apr1_digest(pw: &[u8], salt: &[u8]) -> String {
     use md5::{Digest, Md5};
@@ -417,38 +472,63 @@ impl BasicAuth {
         Self { realm: "ingress".into(), users }
     }
 
+    /// Check an `Authorization` header. May take a whole bcrypt hash (tens to hundreds of
+    /// milliseconds): event loops call [`BasicAuth::check_quick`] first.
     pub fn check(&self, header: Option<&str>) -> bool {
-        let Some(header) = header else {
-            return false;
-        };
-        let Some(encoded) = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic ")) else {
-            return false;
-        };
-        let Ok(decoded) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()) else {
-            return false;
-        };
-        let Ok(text) = std::str::from_utf8(&decoded) else {
-            return false;
-        };
-        let Some((user, pass)) = text.split_once(':') else {
-            return false;
-        };
-        self.users.iter().any(|(name, secret)| {
-            if name != user {
+        self.check_quick(header).unwrap_or_else(|| {
+            let Some((user, pass)) = header.and_then(credentials) else {
                 return false;
-            }
-            match secret {
+            };
+            self.users.iter().any(|(name, secret)| match secret {
+                Password::Bcrypt(hash) if *name == user => {
+                    let ok = bcrypt::verify(&pass, hash).unwrap_or(false);
+                    if ok {
+                        let logins = VerifiedLogins::get();
+                        logins.insert(logins.key(hash, &pass));
+                    }
+                    ok
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// The answer when it is cheap to compute. `None`: only a bcrypt hash can tell.
+    pub fn check_quick(&self, header: Option<&str>) -> Option<bool> {
+        let Some((user, pass)) = header.and_then(credentials) else {
+            return Some(false);
+        };
+        let mut slow = false;
+        for (_, secret) in self.users.iter().filter(|(name, _)| *name == user) {
+            let ok = match secret {
                 Password::Plain(expected) => ct_eq(expected.as_bytes(), pass.as_bytes()),
-                Password::Bcrypt(hash) => bcrypt::verify(pass, hash).unwrap_or(false),
+                Password::Bcrypt(hash) => {
+                    let logins = VerifiedLogins::get();
+                    let known = logins.contains(&logins.key(hash, &pass));
+                    slow |= !known;
+                    known
+                }
                 Password::Apr1 { salt, digest } => ct_eq(apr1_digest(pass.as_bytes(), salt.as_bytes()).as_bytes(), digest.as_bytes()),
                 Password::Sha1(expected) => {
                     use sha1::Digest;
                     let got = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sha1::Sha1::digest(pass.as_bytes()));
                     ct_eq(got.as_bytes(), expected.as_bytes())
                 }
+            };
+            if ok {
+                return Some(true);
             }
-        })
+        }
+        (!slow).then_some(false)
     }
+}
+
+/// User and password from an `Authorization: Basic` value.
+fn credentials(header: &str) -> Option<(String, String)> {
+    let encoded = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic "))?;
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()).ok()?;
+    let (user, pass) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    Some((user.to_string(), pass.to_string()))
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -462,7 +542,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
     pub rps: Option<u32>,
     pub rpm: Option<u32>,
@@ -545,6 +625,8 @@ impl RateLimit {
 }
 
 pub struct LimitState {
+    /// What this state was built from. A new plan keeps the state while this is unchanged.
+    pub limits: Limits,
     pub rps: Option<RateLimit>,
     pub rpm: Option<RateLimit>,
     /// `limit-connections`: in flight across all clients. ingress-nginx counts per client
@@ -557,6 +639,7 @@ impl LimitState {
     pub fn from_limits(limits: Limits) -> Self {
         let multiplier = limits.burst_multiplier.unwrap_or(DEFAULT_BURST_MULTIPLIER);
         Self {
+            limits,
             rps: limits.rps.map(|n| RateLimit::new(1_000, n, multiplier)),
             rpm: limits.rpm.map(|n| RateLimit::new(60_000, n, multiplier)),
             connections: AtomicUsize::new(0),
@@ -564,12 +647,16 @@ impl LimitState {
         }
     }
 
-    /// Returns true when `client`'s request may proceed. Connection slots are released in
-    /// [`LimitState::release`].
-    pub fn try_acquire(&self, client: IpAddr) -> bool {
+    /// Admit `client`'s request, or `None` when it is over a limit. Dropping the slot frees
+    /// its place under `limit-connections`, on the state it was taken from.
+    pub fn acquire(self: &Arc<Self>, client: IpAddr) -> Option<LimitSlot> {
+        self.try_acquire(client).then(|| LimitSlot(Arc::clone(self)))
+    }
+
+    fn try_acquire(&self, client: IpAddr) -> bool {
         if let Some(max) = self.connection_max {
             let now = self.connections.fetch_add(1, Ordering::Relaxed);
-            if now as u32 >= max {
+            if now >= max as usize {
                 self.connections.fetch_sub(1, Ordering::Relaxed);
                 return false;
             }
@@ -582,11 +669,25 @@ impl LimitState {
         }
         true
     }
+}
 
-    pub fn release(&self) {
-        if self.connection_max.is_some() {
-            self.connections.fetch_sub(1, Ordering::Relaxed);
+/// An admitted request. See [`LimitState::acquire`].
+pub struct LimitSlot(Arc<LimitState>);
+
+impl Drop for LimitSlot {
+    fn drop(&mut self) {
+        if self.0.connection_max.is_some() {
+            self.0.connections.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// One request counted against an endpoint for `least_conn`, until dropped.
+pub struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -595,7 +696,9 @@ pub struct Endpoint {
     pub weight: u32,
     pub fails: AtomicU32,
     pub down_until: AtomicU64,
-    pub inflight: AtomicUsize,
+    /// Requests in flight, counted only under `least_conn`. Shared with the endpoint that
+    /// replaces this one when the backend's membership changes.
+    pub inflight: Arc<AtomicUsize>,
 }
 
 pub struct BackendSet {
@@ -614,13 +717,7 @@ impl BackendSet {
     pub fn new(id: impl Into<String>, addrs: Vec<SocketAddr>, policy: LbPolicy, protocol: Protocol) -> Self {
         let endpoints: Vec<Endpoint> = addrs
             .into_iter()
-            .map(|addr| Endpoint {
-                addr,
-                weight: 1,
-                fails: AtomicU32::new(0),
-                down_until: AtomicU64::new(0),
-                inflight: AtomicUsize::new(0),
-            })
+            .map(|addr| Endpoint { addr, weight: 1, fails: AtomicU32::new(0), down_until: AtomicU64::new(0), inflight: Arc::default() })
             .collect();
         let ring: Vec<u16> = (0..endpoints.len() as u16).collect();
         Self {
@@ -654,7 +751,7 @@ impl BackendSet {
                     weight,
                     fails: AtomicU32::new(0),
                     down_until: AtomicU64::new(0),
-                    inflight: AtomicUsize::new(0),
+                    inflight: Arc::default(),
                 });
             }
             let base = weight / n as u32;
@@ -676,6 +773,17 @@ impl BackendSet {
             cursor: AtomicUsize::new(0),
             protocol,
         }
+    }
+
+    /// Count a request to endpoint `index` until the guard drops. `None` unless the policy
+    /// needs the count, so other policies share no counter between threads.
+    pub fn track(&self, index: usize) -> Option<InFlight> {
+        if self.policy != LbPolicy::LeastConn {
+            return None;
+        }
+        let counter = Arc::clone(&self.endpoints[index].inflight);
+        counter.fetch_add(1, Ordering::Relaxed);
+        Some(InFlight(counter))
     }
 
     pub fn healthy(&self, index: usize) -> bool {
@@ -733,7 +841,13 @@ impl BackendSet {
             return None;
         }
         let index = match self.policy {
-            LbPolicy::LeastConn => pool.into_iter().min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?,
+            LbPolicy::LeastConn => {
+                // Start somewhere else each time, so endpoints that tie take turns.
+                let mut pool = pool;
+                let turn = self.cursor.fetch_add(1, Ordering::Relaxed) % pool.len();
+                pool.rotate_left(turn);
+                pool.into_iter().min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?
+            }
             LbPolicy::Hash(_) => {
                 let key = hash_key.unwrap_or(b"");
                 let h = fnv1a(key);
@@ -802,7 +916,10 @@ pub struct PathRule {
     pub affinity: Option<Affinity>,
     pub cors: Option<Cors>,
     pub whitelist: Vec<IpNet>,
-    pub auth: Option<BasicAuth>,
+    pub auth: Option<Arc<BasicAuth>>,
+    /// The Ingress asks for access control that cannot be enforced (missing auth Secret,
+    /// invalid allow list): answer 503, as ingress-nginx does, rather than serve it open.
+    pub denied: bool,
     /// Exact header matches. Every pair must be present. Names are case-insensitive.
     pub headers: Vec<(String, String)>,
     pub request_headers: HeaderMod,
@@ -823,7 +940,6 @@ pub struct HostRoute {
     /// Gateway `*.example.com` matches every name under that suffix. Ingress wildcards stay one label.
     pub multi_label: bool,
     pub paths: Vec<PathRule>,
-    pub default_backend: Option<String>,
 }
 
 pub struct Plan {
@@ -964,11 +1080,9 @@ pub fn match_http(plan: &Plan, host: &str, path: &str, headers: &[(&str, &str)])
 pub fn match_on(plan: &Plan, gateway: Option<&str>, host: &str, path: &str, headers: &[(&str, &str)]) -> Option<RouteMatch> {
     let host_idx = plan.find_host_on(gateway, host)?;
     let route = &plan.hosts[host_idx];
-    if let Some((path_idx, captures)) = best_path(&route.paths, path, headers) {
-        let backend_id = route.paths[path_idx].backend.clone();
-        return Some(RouteMatch { host_idx, path_idx: Some(path_idx), backend_id, captures });
-    }
-    route.default_backend.clone().map(|backend_id| RouteMatch { host_idx, path_idx: None, backend_id, captures: Vec::new() })
+    let (path_idx, captures) = best_path(&route.paths, path, headers)?;
+    let backend_id = route.paths[path_idx].backend.clone();
+    Some(RouteMatch { host_idx, path_idx: Some(path_idx), backend_id, captures })
 }
 
 fn headers_match(want: &[(String, String)], have: &[(&str, &str)]) -> bool {
@@ -990,7 +1104,8 @@ fn best_path(paths: &[PathRule], path: &str, headers: &[(&str, &str)]) -> Option
                     continue;
                 };
                 let captures = (0..caps.len()).map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect();
-                (2_000_000_000 + rule.headers.len() as i64, captures)
+                // Longest pattern first, the order ingress-nginx writes its locations in.
+                (2_000_000_000 + (rule.path_label.len() as i64) * 1_000 + rule.headers.len() as i64, captures)
             }
             PathKind::Prefix(prefix) if prefix_match(path, prefix) => {
                 let len = if prefix == "/" { 0 } else { prefix.trim_end_matches('/').len() };
@@ -1017,27 +1132,62 @@ pub fn prefix_match(path: &str, prefix: &str) -> bool {
     path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
 }
 
-pub fn apply_rewrite(target: &str, captures: &[String]) -> String {
-    let mut out = String::with_capacity(target.len());
-    let bytes = target.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let n = (bytes[i + 1] - b'0') as usize;
-            if let Some(cap) = captures.get(n) {
-                out.push_str(cap);
-            }
-            i += 2;
+/// Percent-encode a decoded path: the bytes nginx escapes when it proxies a rewritten URI.
+/// `/` stays. Nothing that comes out can end a request line or a header.
+pub fn encode_uri(decoded: &str) -> String {
+    let mut out = String::with_capacity(decoded.len());
+    push_encoded(&mut out, decoded, false);
+    out
+}
+
+fn push_encoded(out: &mut String, decoded: &str, in_query: bool) {
+    use std::fmt::Write;
+    for b in decoded.bytes() {
+        let escape = matches!(b, 0..=b' ' | 0x7f..)
+            || matches!(b, b'"' | b'#' | b'%' | b'<' | b'>' | b'?' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
+            || in_query && matches!(b, b'&' | b'+');
+        if escape {
+            let _ = write!(out, "%{b:02X}");
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            out.push(b as char);
         }
     }
-    if out.is_empty() {
-        "/".into()
-    } else {
-        out
+}
+
+/// The upstream target for `rewrite-target` `target`: `$1`… replaced by captures from the
+/// decoded path, encoded again, then the client's `query`. As in nginx, arguments in
+/// `target` come before the client's, and a trailing `?` drops the client's.
+pub fn apply_rewrite(target: &str, captures: &[String], query: &str) -> String {
+    let mut out = String::with_capacity(target.len() + query.len() + 1);
+    if !target.starts_with('/') {
+        out.push('/');
     }
+    let mut in_query = false;
+    let mut chars = target.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek().and_then(|d| d.to_digit(10))) {
+            ('$', Some(n)) => {
+                chars.next();
+                let cap = captures.get(n as usize).map_or("", String::as_str);
+                // `$1` right at the start may bring its own slash.
+                let cap = if out == "/" && !target.starts_with('/') { cap.strip_prefix('/').unwrap_or(cap) } else { cap };
+                push_encoded(&mut out, cap, in_query);
+            }
+            _ if c.is_ascii_graphic() => {
+                in_query |= c == '?';
+                out.push(c);
+            }
+            // Written by the Ingress author, so `%` is kept above; only unsafe characters are encoded.
+            _ => push_encoded(&mut out, c.encode_utf8(&mut [0; 4]), in_query),
+        }
+    }
+    if out.ends_with('?') {
+        out.pop();
+    } else if !query.is_empty() {
+        out.push(if in_query { '&' } else { '?' });
+        out.push_str(query);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1166,6 +1316,7 @@ mod tests {
             cors: None,
             whitelist: Vec::new(),
             auth: None,
+            denied: false,
             headers: Vec::new(),
             request_headers: HeaderMod::default(),
             redirect: None,
@@ -1200,7 +1351,6 @@ mod tests {
                 rule(PathKind::Exact("/api".into()), "exact"),
                 rule(PathKind::Regex(Regex::new(r"^/api/v(?<n>\d+)$").unwrap()), "re"),
             ],
-            default_backend: None,
         });
         plan.exact_hosts.insert("ex.com".into(), vec![0]);
         let exact = match_request(&plan, "ex.com", "/api").unwrap();
@@ -1222,7 +1372,6 @@ mod tests {
             tls: true,
             multi_label: false,
             paths: vec![rule(PathKind::Prefix("/".into()), "wild")],
-            default_backend: None,
         });
         plan.wildcards.push(("ex.com".into(), 0, false));
         assert!(match_request(&plan, "a.ex.com", "/").is_some());
@@ -1242,7 +1391,6 @@ mod tests {
             tls: false,
             multi_label: false,
             paths: vec![broad, narrow],
-            default_backend: None,
         });
         plan.exact_hosts.insert("ex.com".into(), vec![0]);
         let plain = match_http(&plan, "ex.com", "/api", &[]).unwrap();
@@ -1276,8 +1424,72 @@ mod tests {
 
     #[test]
     fn rewrite_substitutes_captures() {
-        assert_eq!(apply_rewrite("/$2", &["all".into(), "a".into(), "b".into()]), "/b");
-        assert_eq!(apply_rewrite("/app", &[]), "/app");
+        assert_eq!(apply_rewrite("/$2", &["all".into(), "a".into(), "b".into()], ""), "/b");
+        assert_eq!(apply_rewrite("/app", &[], ""), "/app");
+    }
+
+    #[test]
+    fn rewrite_encodes_what_the_client_sent() {
+        let caps = |c: &str| ["".to_string(), c.to_string()];
+        assert_eq!(apply_rewrite("/$1", &caps("a b?c\u{e9}%"), "q=1"), "/a%20b%3Fc%C3%A9%25?q=1");
+        assert_eq!(apply_rewrite("/$1", &caps("a HTTP/1.1\r\nX-Evil: 1"), ""), "/a%20HTTP/1.1%0D%0AX-Evil:%201");
+        assert_eq!(apply_rewrite("/s?id=$1", &caps("a&b=c"), "q=1"), "/s?id=a%26b=c&q=1", "a capture cannot add arguments");
+        assert_eq!(apply_rewrite("/s?", &[], "q=1"), "/s");
+        assert_eq!(apply_rewrite("$1", &caps("/x"), ""), "/x");
+        assert_eq!(apply_rewrite("$1", &caps("x"), ""), "/x");
+        assert_eq!(apply_rewrite("/a%20b", &[], ""), "/a%20b", "the author's own encoding is kept");
+    }
+
+    #[test]
+    fn redirects_never_carry_decoded_bytes() {
+        let mut redir = RequestRedirect { scheme: None, hostname: None, path: None, port: None, status: 302 };
+        assert_eq!(redirect_location(&redir, "a", "/x%0d%0aY:%20z", "", "/").1, "http://a/x%0d%0aY:%20z");
+        redir.path = Some(RedirectPath::Prefix("/new".into()));
+        assert_eq!(redirect_location(&redir, "a", "/old/x%0d%0aY:%20z", "", "/old").1, "http://a/new/x%0D%0AY:%20z");
+    }
+
+    #[test]
+    fn least_conn_counts_requests_and_shares_ties() {
+        let addrs: Vec<SocketAddr> = (1..=3).map(|p| SocketAddr::from(([127, 0, 0, 1], p))).collect();
+        let set = BackendSet::new("b", addrs.clone(), LbPolicy::LeastConn, Protocol::Http);
+        let mut held: Vec<_> = (0..9)
+            .map(|_| {
+                let i = set.select(None, &[], None).unwrap();
+                (i, set.track(i))
+            })
+            .collect();
+        for i in 0..3 {
+            assert_eq!(held.iter().filter(|(at, _)| *at == i).count(), 3);
+        }
+        held.retain(|(at, _)| *at != 1);
+        assert_eq!(set.select(None, &[], None), Some(1), "the idle endpoint is next");
+        drop(held);
+        assert!(set.endpoints.iter().all(|ep| ep.inflight.load(Ordering::Relaxed) == 0));
+        assert!(BackendSet::new("b", addrs, LbPolicy::RoundRobin, Protocol::Http).track(0).is_none());
+    }
+
+    #[test]
+    fn a_slot_is_released_where_it_was_taken() {
+        let state = Arc::new(LimitState::from_limits(Limits { connections: Some(1), ..Limits::default() }));
+        let slot = state.acquire(ip(1)).unwrap();
+        assert!(state.acquire(ip(1)).is_none());
+        drop(slot);
+        assert!(state.acquire(ip(1)).is_some());
+        assert_eq!(state.connections.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn bcrypt_is_slow_once_per_login() {
+        let auth = BasicAuth::from_htpasswd(&format!("u:{}", bcrypt::hash("right", 4).unwrap()));
+        let (right, wrong) = (basic("u", "right"), basic("u", "wrong"));
+        assert_eq!(auth.check_quick(Some(&right)), None);
+        assert!(auth.check(Some(&right)));
+        assert_eq!(auth.check_quick(Some(&right)), Some(true));
+        assert!(!auth.check(Some(&wrong)));
+        assert_eq!(auth.check_quick(Some(&wrong)), None, "a wrong password is never remembered");
+        assert_eq!(auth.check_quick(Some(&basic("nobody", "right"))), Some(false));
+        let changed = BasicAuth::from_htpasswd(&format!("u:{}", bcrypt::hash("other", 4).unwrap()));
+        assert_eq!(changed.check_quick(Some(&right)), None, "a changed hash forgets the old login");
     }
 
     #[test]

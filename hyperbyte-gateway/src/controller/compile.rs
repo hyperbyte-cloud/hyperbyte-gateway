@@ -9,7 +9,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use regex::Regex;
+use regex::RegexBuilder;
 
 use crate::plan::{
     Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HashKey, HostRoute, LbPolicy, Limits, NextUpstream,
@@ -114,10 +114,19 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
         }
     }
 
+    let mut defaults = Vec::new();
     for ing in primaries {
-        push_ingress(&mut plan, view, ing, &mut rejected);
+        push_ingress(&mut plan, view, ing, &mut defaults, &mut rejected);
     }
     attach_canaries(&mut plan, view, &canaries);
+    // A default backend is a `/` rule that loses to every path an Ingress spells out: the
+    // first rule wins a tie, so these go last. Being a rule, it carries its Ingress's
+    // annotations, access control included.
+    for (host, rule) in defaults {
+        if let Some(route) = plan.hosts.iter_mut().find(|h| h.gateway.is_empty() && h.name == host) {
+            route.paths.push(rule);
+        }
+    }
     let only: Vec<crate::controller::gateway::Gateway> = match &cfg.only_gateway {
         Some(id) => view
             .gateways
@@ -183,7 +192,70 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
     }
 }
 
-fn push_ingress(plan: &mut Plan, view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) {
+/// Who may use an Ingress, resolved once for all its paths.
+#[derive(Clone, Default)]
+struct Access {
+    whitelist: Vec<ipnet::IpNet>,
+    auth: Option<Arc<BasicAuth>>,
+    denied: bool,
+}
+
+fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) -> Access {
+    let mut out = Access::default();
+    let mut deny = |why: String| {
+        rejected.push(format!("{}: {why}; answering 503 instead of serving it unprotected", object_name(&ing.metadata)));
+        true
+    };
+    match whitelist_of(ing) {
+        Ok(nets) => out.whitelist = nets,
+        Err(why) => out.denied = deny(why),
+    }
+    match auth_of(view, ing) {
+        Ok(auth) => out.auth = auth.map(Arc::new),
+        Err(why) => out.denied = deny(why),
+    }
+    out
+}
+
+/// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
+fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
+    let kind = annotation(ing, "nginx.ingress.kubernetes.io/auth-type").unwrap_or_default().trim().to_ascii_lowercase();
+    if kind.is_empty() {
+        return Ok(None);
+    }
+    if kind != "basic" {
+        return Err(format!("auth-type {kind} is not supported"));
+    }
+    let Some(reference) = annotation(ing, "nginx.ingress.kubernetes.io/auth-secret") else {
+        return Err("auth-type is set without auth-secret".into());
+    };
+    let own = ing.metadata.namespace.as_deref().unwrap_or("");
+    let (ns, name) = reference.split_once('/').unwrap_or((own, reference.as_str()));
+    view.secrets
+        .iter()
+        .find(|s| s.metadata.namespace.as_deref() == Some(ns) && s.metadata.name.as_deref() == Some(name))
+        .and_then(secret_auth)
+        .map(Some)
+        .ok_or_else(|| format!("auth-secret {ns}/{name} is missing or has no `auth` key"))
+}
+
+/// The route for `host`, created if this is its first Ingress: every Ingress for one host
+/// shares one server, as in ingress-nginx.
+fn ingress_host<'a>(plan: &'a mut Plan, host: &str) -> &'a mut HostRoute {
+    let at = plan.hosts.iter().position(|h| h.gateway.is_empty() && h.name == host).unwrap_or_else(|| {
+        plan.hosts.push(HostRoute { name: host.into(), gateway: String::new(), tls: false, multi_label: false, paths: Vec::new() });
+        plan.hosts.len() - 1
+    });
+    &mut plan.hosts[at]
+}
+
+fn push_ingress(
+    plan: &mut Plan,
+    view: &ClusterView<'_>,
+    ing: &Ingress,
+    defaults: &mut Vec<(String, PathRule)>,
+    rejected: &mut Vec<String>,
+) {
     let ingress_name = ing.metadata.name.clone().unwrap_or_default();
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let spec = match ing.spec.as_ref() {
@@ -193,18 +265,16 @@ fn push_ingress(plan: &mut Plan, view: &ClusterView<'_>, ing: &Ingress, rejected
     let tls_hosts = tls_host_set(spec);
     install_certs(plan, view, &namespace, spec);
 
+    let access = access_of(view, ing, rejected);
+    let default_rule = spec.default_backend.as_ref().map(|backend| {
+        let id = ensure_backend(plan, view, &namespace, backend, ing);
+        finish_rule(ing, &namespace, &ingress_name, "/", PathKind::Prefix("/".into()), id, &access)
+    });
     let rules = spec.rules.as_deref().unwrap_or(&[]);
     if rules.is_empty() {
-        if let Some(backend) = spec.default_backend.as_ref() {
-            let id = ensure_backend(plan, view, &namespace, backend, ing);
-            plan.hosts.push(HostRoute {
-                name: String::new(),
-                gateway: String::new(),
-                tls: false,
-                multi_label: false,
-                paths: Vec::new(),
-                default_backend: Some(id),
-            });
+        if let Some(rule) = default_rule {
+            ingress_host(plan, "");
+            defaults.push((String::new(), rule));
         }
         return;
     }
@@ -216,21 +286,16 @@ fn push_ingress(plan: &mut Plan, view: &ClusterView<'_>, ing: &Ingress, rejected
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
                 let path_type = if path.path_type.is_empty() { "Prefix" } else { path.path_type.as_str() };
                 let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
-                paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, rejected));
+                paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, &access, rejected));
             }
         }
-        let default_backend = spec.default_backend.as_ref().map(|backend| ensure_backend(plan, view, &namespace, backend, ing));
         let tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
-        // Every Ingress for one host shares one server, as in ingress-nginx.
-        if let Some(existing) = plan.hosts.iter_mut().find(|h| h.gateway.is_empty() && h.name == host) {
-            existing.paths.extend(paths);
-            existing.tls |= tls;
-            if existing.default_backend.is_none() {
-                existing.default_backend = default_backend;
-            }
-            continue;
+        let route = ingress_host(plan, &host);
+        route.paths.extend(paths);
+        route.tls |= tls;
+        if let Some(rule) = &default_rule {
+            defaults.push((host, rule.clone()));
         }
-        plan.hosts.push(HostRoute { name: host.clone(), gateway: String::new(), tls, multi_label: false, paths, default_backend });
     }
 }
 
@@ -241,11 +306,14 @@ fn build_path_rule(
     path: &str,
     path_type: &str,
     backend: String,
+    access: &Access,
     rejected: &mut Vec<String>,
 ) -> PathRule {
     let use_regex = annotation(ing, "nginx.ingress.kubernetes.io/use-regex").is_some_and(|v| truthy(&v));
-    let kind = if use_regex || path_type == "ImplementationSpecific" && path_looks_regex(path) && use_regex {
-        match Regex::new(path) {
+    // use-regex applies to every path type. As in ingress-nginx (`location ~* "^/path"`) a
+    // pattern matches from the start of the path and ignores case.
+    let kind = if use_regex {
+        match RegexBuilder::new(&format!("^(?:{path})")).case_insensitive(true).build() {
             Ok(re) => PathKind::Regex(re),
             Err(err) => {
                 rejected.push(format!("{namespace}/{ingress_name} regex {path}: {err}"));
@@ -257,26 +325,18 @@ fn build_path_rule(
     } else {
         PathKind::Prefix(path.to_string())
     };
-    if use_regex {
-        if let PathKind::Prefix(_) = &kind {
-            if let Ok(re) = Regex::new(path) {
-                return finish_rule(ing, namespace, ingress_name, path, PathKind::Regex(re), backend);
-            }
-        }
-    }
-    // use-regex forces a regex for every path type, including Prefix.
-    let kind = if use_regex {
-        match Regex::new(path) {
-            Ok(re) => PathKind::Regex(re),
-            Err(_) => kind,
-        }
-    } else {
-        kind
-    };
-    finish_rule(ing, namespace, ingress_name, path, kind, backend)
+    finish_rule(ing, namespace, ingress_name, path, kind, backend, access)
 }
 
-fn finish_rule(ing: &Ingress, namespace: &str, ingress_name: &str, path: &str, kind: PathKind, backend: String) -> PathRule {
+fn finish_rule(
+    ing: &Ingress,
+    namespace: &str,
+    ingress_name: &str,
+    path: &str,
+    kind: PathKind,
+    backend: String,
+    access: &Access,
+) -> PathRule {
     let service = backend.clone();
     let limits = Limits {
         rps: annotation(ing, "nginx.ingress.kubernetes.io/limit-rps").and_then(|v| v.parse().ok()),
@@ -312,8 +372,9 @@ fn finish_rule(ing: &Ingress, namespace: &str, ingress_name: &str, path: &str, k
         canary: None,
         affinity: affinity_of(ing),
         cors: cors_of(ing),
-        whitelist: whitelist_of(ing),
-        auth: None,
+        whitelist: access.whitelist.clone(),
+        auth: access.auth.clone(),
+        denied: access.denied,
         headers: Vec::new(),
         request_headers: crate::plan::HeaderMod::default(),
         redirect: None,
@@ -525,7 +586,7 @@ pub(crate) fn secret_cert(secret: &Secret) -> Option<CertifiedKey> {
     CertifiedKey::from_pem(crt, key).ok()
 }
 
-pub fn secret_auth(secret: &Secret) -> Option<BasicAuth> {
+fn secret_auth(secret: &Secret) -> Option<BasicAuth> {
     let data = secret.data.as_ref()?;
     let raw = data.get("auth")?.0.clone();
     let text = String::from_utf8(raw).ok()?;
@@ -599,11 +660,21 @@ fn cors_of(ing: &Ingress) -> Option<Cors> {
     Some(cors)
 }
 
-fn whitelist_of(ing: &Ingress) -> Vec<ipnet::IpNet> {
+/// `whitelist-source-range`: CIDRs or single addresses. One bad entry is an error, as on
+/// ingress-nginx: guessing could lock users out or let everyone in.
+fn whitelist_of(ing: &Ingress) -> Result<Vec<ipnet::IpNet>, String> {
     let Some(raw) = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    raw.split(',').filter_map(|part| part.trim().parse().ok()).collect()
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse()
+                .or_else(|_| part.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                .map_err(|_| format!("whitelist-source-range entry {part:?} is not an address or CIDR"))
+        })
+        .collect()
 }
 
 pub(crate) fn ingress_selected(ing: &Ingress, cfg: &WatchConfig) -> bool {
@@ -662,21 +733,21 @@ pub fn parse_size(value: &str) -> Option<usize> {
     Some(n.saturating_mul(mult))
 }
 
-fn path_looks_regex(path: &str) -> bool {
-    path.contains('(') || path.contains('[') || path.contains('\\')
-}
-
-/// Attach htpasswd auth from a secret onto every path of an ingress that asks for basic auth.
+/// Set the users of an Ingress that asks for basic auth, for callers without its Secret.
+#[doc(hidden)]
 pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
     if annotation(ing, "nginx.ingress.kubernetes.io/auth-type").map(|v| v.to_ascii_lowercase()).as_deref() != Some("basic") {
         return;
     }
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let name = ing.metadata.name.clone().unwrap_or_default();
+    let auth = Arc::new(auth);
+    let denied = whitelist_of(ing).is_err();
     for host in &mut plan.hosts {
         for path in &mut host.paths {
             if path.namespace == namespace && path.ingress == name {
-                path.auth = Some(auth.clone());
+                path.auth = Some(Arc::clone(&auth));
+                path.denied = denied;
             }
         }
     }

@@ -354,3 +354,35 @@ fn configmap_proxy_body_size_zero_means_no_limit() {
     .plan;
     assert_eq!(plan.body_limit, usize::MAX, "ingress-nginx: 0 disables the limit");
 }
+
+#[test]
+fn regex_paths_match_from_the_start_ignoring_case_longest_first() {
+    use hyperbyte_gateway::plan::match_request;
+    let path = |p: &str| serde_json::json!({"path": p, "pathType": "ImplementationSpecific", "backend": {"service": {"name": "web", "port": {"number": 80}}}});
+    let ingress: Ingress = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": "re", "namespace": "shop", "annotations": {"nginx.ingress.kubernetes.io/use-regex": "true"}},
+        "spec": {"ingressClassName": "nginx", "rules": [{"host": "re.example", "http": {"paths": [path("/admin"), path("/admin/users|/people")]}}]}
+    }))
+    .unwrap();
+    let view = ClusterView {
+        ingresses: &[ingress],
+        services: &[],
+        slices: &[],
+        secrets: &[],
+        config: None,
+        default_secret: None,
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    let plan = compile(&WatchConfig::default(), &view).plan;
+    let label =
+        |p: &str| match_request(&plan, "re.example", p).map(|m| plan.hosts[m.host_idx].paths[m.path_idx.unwrap()].path_label.clone());
+    assert_eq!(label("/admin/x").as_deref(), Some("/admin"));
+    assert_eq!(label("/ADMIN").as_deref(), Some("/admin"));
+    assert_eq!(label("/public/admin"), None);
+    assert_eq!(label("/x/people"), None, "every alternative is anchored");
+    assert_eq!(label("/admin/users").as_deref(), Some("/admin/users|/people"));
+}
