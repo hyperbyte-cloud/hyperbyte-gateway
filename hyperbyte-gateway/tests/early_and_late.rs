@@ -326,9 +326,9 @@ fn a_backends_refusal_reaches_a_client_that_is_still_sending() {
 }
 
 /// Whether the gateway still holds its end of `sock`.
-fn held_open(sock: &TcpStream) -> bool {
-    // The gateway's end: FIN_WAIT2 while it reads on; no longer listed once it has closed.
-    let (us, peer) = (sock.local_addr().unwrap().port(), sock.peer_addr().unwrap().port());
+fn held_open(sock: &TcpStream, peer: u16) -> bool {
+    // FIN_WAIT2 while it reads on; no longer listed once it has closed.
+    let us = sock.local_addr().unwrap().port();
     let held = |table: &str| {
         std::fs::read_to_string(table).unwrap_or_default().lines().skip(1).any(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
@@ -358,7 +358,7 @@ fn a_refused_client_is_not_read_for_ever() {
         while started.elapsed() < Duration::from_secs(9) {
             thread::sleep(every.unwrap_or(Duration::from_millis(100)));
             let gone = every.is_some() && sock.write_all(b"x").is_err();
-            if gone || !held_open(&sock) {
+            if gone || !held_open(&sock, port) {
                 break;
             }
         }
