@@ -252,6 +252,9 @@ fn a_body_is_stored_whole_or_not_at_all() {
                 (70_000, 66_000),
                 (100_000, 50_000),
                 (140_000, 70_000),
+                (70_000, 70_000),
+                (100_000, 100_000),
+                (400_000, 400_000),
                 (400_000, 1),
                 (400_000, 200_000),
             ] {
@@ -262,7 +265,8 @@ fn a_body_is_stored_whole_or_not_at_all() {
                     backend(false, move |sock, head, mut got| {
                         if std::mem::replace(&mut *first.lock().unwrap(), false) {
                             let mut buf = [0; 4096];
-                            while got.len() < dies_after {
+                            // The body arrives in chunks: all of it ends with the last one.
+                            while got.len() < dies_after || dies_after == size && !got.ends_with(b"0\r\n\r\n") {
                                 match sock.read(&mut buf) {
                                     Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
                                     _ => return,
@@ -286,7 +290,8 @@ fn a_body_is_stored_whole_or_not_at_all() {
                 let stored = stored.lock().unwrap().clone();
                 let case =
                     format!("{via:?} {method} {size}, dies after {dies_after}: {} {:?}, stored {stored:?}", answer.status, answer.broken);
-                assert!(stored.iter().flatten().all(|n| *n == size), "{case}");
+                assert!(!answer.gave_up(), "left waiting: {case}");
+                assert!(stored.iter().all(|n| *n == Some(size)), "sent somewhere in part: {case}");
                 if answer.broken.is_none() && answer.status == 200 {
                     assert_eq!(stored, [Some(size)], "{case}");
                 }
@@ -327,7 +332,7 @@ fn an_answer_that_has_begun_stays_with_its_backend() {
                     let case = format!("{via:?} {status} {framing:?}: {} {:?} {body}", answer.status, answer.broken);
                     match (body.contains('A'), body.contains('B')) {
                         (true, false) => {
-                            assert!(answer.broken.is_some(), "half an answer taken for a whole one: {case}");
+                            assert!(answer.broken.is_some() && !answer.gave_up(), "half an answer taken for a whole one: {case}");
                             cut += 1;
                         }
                         (false, true) => assert_eq!((answer.broken.as_deref(), body.len()), (None, 100), "{case}"),
@@ -482,7 +487,7 @@ fn an_answer_cut_off_is_not_a_whole_one() {
                     }
                 }
                 let answer = stack.ask(via, ask);
-                assert!(answer.broken.is_some(), "{via:?} {framing:?}, upload {upload}: {} {}", answer.status, answer.text());
+                assert!(answer.broken.is_some() && !answer.gave_up(), "{via:?} {framing:?}, upload {upload}: {answer:?}");
             }
         }
     }
@@ -704,7 +709,7 @@ fn grpc_works_with_and_without_tls_to_the_backend() {
         assert_eq!((answer.status(), answer.header("grpc-status")), (200, Some("7")), "{protocol}: trailers alone");
 
         let answer = stack.ask(Via::H2, ask("/reset").body("x"));
-        assert!(answer.broken.is_some(), "{protocol}: broken off, not finished: {answer:?}");
+        assert!(answer.broken.is_some() && !answer.gave_up(), "{protocol}: broken off, not finished: {answer:?}");
 
         // Each side waits for the other's message: nothing may be held back.
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
