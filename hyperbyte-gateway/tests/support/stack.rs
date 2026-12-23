@@ -55,7 +55,8 @@ impl Stack {
         let mut handed_over = pingora::proxy::http_proxy_service(&server.configuration, proxy);
         handed_over.add_uds(socket.to_str().unwrap(), None);
         server.add_service(handed_over);
-        let (h2, service) = hyperbyte_gateway::runtime::h2_handoff::h2_handoff(Arc::clone(&plan), None, &server.configuration, Default::default()).unwrap();
+        let (h2, service) =
+            hyperbyte_gateway::runtime::h2_handoff::h2_handoff(Arc::clone(&plan), None, &server.configuration, Default::default()).unwrap();
         let mut service = background_service(hyperbyte_gateway::runtime::h2_handoff::SERVICE_NAME, service);
         service.threads = Some(1);
         server.add_service(service);

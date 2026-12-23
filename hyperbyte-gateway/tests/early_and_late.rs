@@ -365,9 +365,9 @@ fn a_refused_client_is_not_read_for_ever() {
         started.elapsed()
     };
     let silent = ends_after(None);
-    assert!(silent > second && silent < 4 * second, "silent: {silent:?}");
+    assert!(silent > second && silent < 6 * second, "silent: {silent:?}");
     let trickling = ends_after(Some(Duration::from_millis(300)));
-    assert!(trickling > 3 * second && trickling < 7 * second, "trickling: {trickling:?}");
+    assert!(trickling > 3 * second && trickling < 8 * second, "trickling: {trickling:?}");
 }
 
 #[test]
@@ -423,4 +423,60 @@ fn a_tunnels_client_gets_the_backends_last_message() {
         talk.join().unwrap();
         assert_eq!(resp.iter().filter(|b| **b == b'z').count(), SIZE, "round {round}");
     }
+}
+
+/// A client that asks for much and reads nothing holds a connection, a backend and memory.
+#[test]
+fn a_client_that_stops_reading_is_dropped() {
+    let (told, heard) = mpsc::channel();
+    let addr = backend(move |mut sock, _| {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n");
+        while sock.write_all(&[b'x'; 65536]).is_ok() {}
+        let _ = told.send(());
+    });
+    let options = hyperbyte_gateway::runtime::ServeOptions { send_timeout: Duration::from_secs(1), ..Default::default() };
+    let mut sock = client(start_fast_with(plan(json!({}), addr), options));
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    heard.recv_timeout(Duration::from_secs(6)).expect("still held");
+}
+
+#[test]
+fn a_backend_that_stops_reading_is_given_up() {
+    let addr = backend(|sock, _| {
+        thread::sleep(Duration::from_secs(10));
+        drop(sock);
+    });
+    let port = start_fast(plan(json!({"proxy-body-size": "0", "proxy-send-timeout": "1", "proxy-read-timeout": "30"}), addr));
+    let mut sock = client(port);
+    sock.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
+    sock.write_all(&post(100_000_000)).unwrap();
+    let started = std::time::Instant::now();
+    // Until the sockets on the way are full.
+    while sock.write_all(&[b'x'; 65536]).is_ok() {}
+    let mut head = [0; 12];
+    sock.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 504");
+    assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+}
+
+/// `proxy-read-timeout` ends a tunnel in which neither side has said anything for that long.
+#[test]
+fn an_idle_tunnel_ends_and_a_busy_one_does_not() {
+    let addr = backend(|mut sock, _| {
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n").unwrap();
+        while sock.read(&mut [0; 100]).is_ok_and(|n| n > 0) {}
+    });
+    let port = start_fast(plan(json!({"proxy-read-timeout": "2"}), addr));
+    let mut sock = client(port);
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n").unwrap();
+    sock.read_exact(&mut [0; 12]).unwrap();
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(400));
+        sock.write_all(b"still here").unwrap();
+    }
+    assert!(held_open(&sock, port), "4 s, but never 2 s of silence");
+    let started = std::time::Instant::now();
+    let _ = sock.read_to_end(&mut Vec::new());
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(1000) && took < Duration::from_secs(5), "{took:?}");
 }

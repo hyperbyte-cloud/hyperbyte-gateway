@@ -798,3 +798,34 @@ fn the_configmaps_allow_list_applies_where_an_ingress_has_none() {
         assert!(rejected.len() == 1 && rejected[0].contains(key), "{key}: {rejected:?}");
     }
 }
+
+/// `--default-ssl-certificate` answers for names without a certificate of their own.
+#[test]
+fn the_default_certificate_answers_for_unknown_names() {
+    use serde_json::json;
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let secret = |name: &str| -> Secret {
+        let (crt, key) = ca.issue_server(&[format!("{name}.owner")]).unwrap();
+        let b64 = |pem: &[u8]| openssl::base64::encode_block(pem);
+        obj(json!({"metadata": {"name": name, "namespace": "shop"}, "data": {"tls.crt": b64(&crt), "tls.key": b64(&key)}}))
+    };
+    let (own, default) = (secret("own"), secret("default"));
+    let view = ClusterView {
+        ingresses: &[one_ingress("a", "/", json!({}), json!([{"hosts": ["a"], "secretName": "own"}]))],
+        services: &[],
+        slices: &[],
+        secrets: &[own],
+        config: None,
+        default_secret: Some(&default),
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    let plan = compile(&WatchConfig::default(), &view).plan;
+    for (name, owner) in [("a", "own.owner"), ("unknown", "default.owner"), ("", "default.owner")] {
+        let cert = plan.cert_for(name).unwrap();
+        assert_eq!(cert.leaf.subject_alt_names().unwrap()[0].dnsname(), Some(owner), "{name:?}");
+    }
+}
