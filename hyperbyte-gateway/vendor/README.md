@@ -1,7 +1,9 @@
 # Vendored Pingora crates
 
-`pingora-core` and `pingora-runtime` 0.9.1, unchanged from crates.io except for
-`pingora-thread-affinity.patch`. `Cargo.toml` points at them with `[patch.crates-io]`.
+`pingora-core`, `pingora-runtime` and `pingora-proxy` 0.9.1, unchanged from crates.io
+except for `pingora-thread-affinity.patch` (the first two) and `pingora-proxy.patch`, and
+without the examples and benchmarks of `pingora-proxy`. `Cargo.toml` points at them with
+`[patch.crates-io]`.
 
 ## Why
 
@@ -36,6 +38,18 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
   `tests/h2_affinity.rs::upstream_connections_are_reused_across_requests` fails if the
   check rejects a valid connection. With `tracing` capped at `warn` in release builds:
   +1.5% to +4% HTTP/2 requests per CPU-second on n3.
+
+## pingora-proxy.patch
+
+Three changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
+without each of them.
+
+- A WebSocket closed after its handshake when the backend's 101 was read before the end of
+  the request, which then counted as the end of the tunnel (cloudflare/pingora issues 946,
+  1050 and 1142, open at the time of writing). Drop this once a release has a fix.
+- The read timeout ran while the client was still sending its request.
+- An answer without a length, from a backend that hung up during the request, was passed on
+  as complete.
 
 ## Upgrading Pingora
 

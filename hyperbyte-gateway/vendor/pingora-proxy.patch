@@ -1,0 +1,105 @@
+--- pingora-proxy-0.9.1/src/proxy_h1.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-proxy/src/proxy_h1.rs	2026-12-23 12:35:35.284925366 +0000
+@@ -114,6 +114,9 @@
+         }
+ 
+         session.set_upstream_h1_upgrade_request_status(is_h1_upgrade_req(&req));
++        // hyperbyte-gateway patch: see `ends_with_connection`.
++        let has_body = req.headers.contains_key(http::header::TRANSFER_ENCODING)
++            || req.headers.get(http::header::CONTENT_LENGTH).is_some_and(|len| len != "0");
+ 
+         session.upstream_compression.request_filter(&req);
+ 
+@@ -159,7 +162,7 @@
+                 &mut downstream_custom_message_reader,
+                 pipe_state.clone(),
+             ),
+-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state),
++            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, has_body),
+         );
+ 
+         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
+@@ -251,6 +254,7 @@
+         tx: mpsc::Sender<HttpTask>,
+         mut rx: mpsc::Receiver<HttpTask>,
+         pipe_state: Arc<AtomicU8>,
++        has_body: bool,
+     ) -> Result<bool>
+     where
+         SV: ProxyHttp + Send + Sync,
+@@ -261,14 +265,32 @@
+         let mut upstream_can_reuse = true;
+         let mut send_error = None;
+         let mut upgraded = false;
++        // hyperbyte-gateway patch: the read timeout is for a backend that has the request.
++        // Until then the client is what is slow, within nginx's client_body_timeout.
++        let read_timeout = client_session.read_timeout;
++        let while_sending = read_timeout.map(|limit| limit.max(CLIENT_BODY_TIMEOUT));
+ 
+         /* duplex mode, wait for either to complete */
+         while !request_done || !response_done {
++            client_session.read_timeout =
++                if request_done || client_session.was_upgraded() { read_timeout } else { while_sending };
+             tokio::select! {
+                 res = client_session.read_response_task(), if !response_done => {
+                     match res {
+                         Ok(task) => {
+                             response_done = task.is_end();
++                            // hyperbyte-gateway patch: a backend that hung up before it had the
++                            // request may have been cut off, and nothing in the answer says
++                            // where it should end.
++                            if response_done
++                                && (send_error.is_some() || !request_done)
++                                && has_body
++                                && ends_with_connection(client_session)
++                            {
++                                let cut = Error::explain(ConnectionClosed, "upstream hung up during the request");
++                                let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(cut).into_up())).await;
++                                return Ok(false);
++                            }
+                             if !upgraded && client_session.was_upgraded() {
+                                 // upgrade can only happen once
+                                 upgraded = true;
+@@ -324,12 +346,20 @@
+                 },
+ 
+                 body = rx.recv(), if !request_done => {
++                    // hyperbyte-gateway patch: the end of the request itself may still be in the
++                    // pipe when the 101 is read. It does not end the tunnel
++                    // (cloudflare/pingora issues 946, 1050 and 1142).
++                    let of_the_request = matches!(body, Some(HttpTask::Body(..)));
+                     match send_body_to1(client_session, body).await {
+                         Ok(send_done) => {
+                             request_done = send_done;
+                             // An upgraded request is terminated when either side is done
+                             if request_done && client_session.was_upgraded() {
+-                                response_done = true;
++                                if of_the_request {
++                                    request_done = false;
++                                } else {
++                                    response_done = true;
++                                }
+                             }
+                         },
+                         Err(e) => {
+@@ -1072,6 +1102,20 @@
+     }
+ }
+ 
++/// hyperbyte-gateway patch: nginx's `client_body_timeout`.
++const CLIENT_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// hyperbyte-gateway patch: only the end of the connection ends the answer.
++fn ends_with_connection(client_session: &HttpSessionV1) -> bool {
++    use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
++    !client_session.was_upgraded()
++        && client_session.resp_header().is_some_and(|resp| {
++            !resp.headers.contains_key(CONTENT_LENGTH)
++                && !resp.headers.contains_key(TRANSFER_ENCODING)
++                && !matches!(resp.status.as_u16(), 204 | 304)
++        })
++}
++
+ pub(crate) async fn send_body_to1(
+     client_session: &mut HttpSessionV1,
+     recv_task: Option<HttpTask>,

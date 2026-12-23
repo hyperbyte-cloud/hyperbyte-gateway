@@ -51,6 +51,8 @@ struct Exchange {
     out_pos: usize,
     head_len: usize,
     replayable: bool,
+    /// Some backend was sent some of the request.
+    sent: bool,
     /// Sending the request twice is harmless, or `proxy-next-upstream` allows it.
     repeatable: bool,
     req: ReqBody,
@@ -706,12 +708,8 @@ impl Conn {
             BodyKind::Chunked => ReqBody::Chunked(ChunkedDecoder::new()),
             _ => ReqBody::None,
         };
-        let mut next_upstream = target.next_upstream;
+        let next_upstream = target.next_upstream;
         let repeatable = idempotent || next_upstream.non_idempotent;
-        if !repeatable {
-            next_upstream.error = false;
-            next_upstream.timeout = false;
-        }
         let head_len_out = target.head.len();
         let ex = Exchange {
             peer,
@@ -722,6 +720,7 @@ impl Conn {
             out_pos: 0,
             head_len: head_len_out,
             replayable: true,
+            sent: false,
             repeatable,
             req_done: matches!(req, ReqBody::None),
             req,
@@ -933,6 +932,7 @@ impl Conn {
             match up.stream.write(&ex.out[ex.out_pos..]) {
                 Ok(0) => return Err(()),
                 Ok(n) => {
+                    ex.sent = true;
                     ex.out_pos += n;
                     ex.last_up_io = now;
                     progress = true;
@@ -1165,8 +1165,7 @@ impl Conn {
         }
         // The upstream may have acted on a request it was sent before it closed, so once any
         // byte is out only a repeatable request is replayed (as nginx's non_idempotent rule).
-        let unsent = ex.out_pos == 0;
-        let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty() && (ex.repeatable || unsent);
+        let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty() && (ex.repeatable || !ex.sent);
         self.drop_upstream(pool);
         ex.out_pos = 0;
         ex.up_eof = false;
@@ -1205,7 +1204,10 @@ impl Conn {
             Failure::Error => ex.next_upstream.error,
             Failure::Timeout => ex.next_upstream.timeout,
         };
-        let retry = reason_ok && ex.replayable && ex.req_done && ex.next_upstream.allows(ex.tried.len(), set.endpoints.len());
+        // An endpoint that never got a byte cannot have acted on the request, and all of it is
+        // still here.
+        let resend = !ex.sent || ex.repeatable && ex.replayable && ex.req_done;
+        let retry = reason_ok && resend && ex.next_upstream.allows(ex.tried.len(), set.endpoints.len());
         let next = if retry { set.select(None, &ex.tried, None).map(|i| (set.endpoints[i].addr, set.track(i))) } else { None };
         drop(set);
         let Some((next, inflight)) = next else {

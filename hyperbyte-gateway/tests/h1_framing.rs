@@ -290,17 +290,17 @@ fn connect_failure_retries_next_endpoint() {
 }
 
 #[test]
-fn post_is_not_retried_by_default() {
+fn a_post_goes_past_an_endpoint_that_refuses_the_connection() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
     let port = with_dead_endpoint(&origin);
-    let statuses: Vec<String> = (0..2)
+    let statuses: Vec<String> = (0..4)
         .map(|_| {
             let resp = text(&exchange(port, b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi", WAIT));
             resp.lines().next().unwrap_or("").to_string()
         })
         .collect();
-    assert_eq!(statuses.iter().filter(|s| s.contains(" 502")).count(), 1, "{statuses:?}");
-    assert_eq!(statuses.iter().filter(|s| s.contains(" 200")).count(), 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| s.contains(" 200")), "{statuses:?}");
+    assert_eq!(origin.received_text().matches("POST / ").count(), 4, "once each");
 }
 
 #[test]
