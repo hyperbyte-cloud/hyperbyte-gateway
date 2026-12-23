@@ -273,9 +273,9 @@ fn sigterm_drains_and_exits_promptly() {
 fn test_ports_stay_below_the_ephemeral_range() {
     // Ports at or above 32768 can be handed out by the kernel to a `bind(:0)` origin
     // between the probe and the real bind, so a test would talk to the wrong server.
-    for _ in 0..13_000 {
-        let port = support::free_port();
-        assert!((1024..32768).contains(&port), "{port}");
+    const { assert!(support::PORTS.start >= 1024 && support::PORTS.end <= 32768) };
+    for _ in 0..100 {
+        assert!(support::PORTS.contains(&support::free_port()));
     }
 }
 

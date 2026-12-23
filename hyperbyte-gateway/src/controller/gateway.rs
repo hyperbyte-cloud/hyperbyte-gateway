@@ -634,7 +634,8 @@ fn install_route(
                     plan.default_cert = Some(std::sync::Arc::clone(cert));
                 }
             } else {
-                plan.certs.insert(host.clone(), std::sync::Arc::clone(cert));
+                // Not in place of the one the host is known by: an Ingress's, or an older route's.
+                plan.certs.entry(host.clone()).or_insert_with(|| std::sync::Arc::clone(cert));
             }
         }
     }
