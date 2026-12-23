@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -423,7 +423,6 @@ fn an_unusable_backends_share_is_500_on_both_engines() {
 /// Two backends: the first dies after reading some of the body. Returns their addresses and
 /// how many body bytes the second received.
 fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
-    use std::io::Read;
     let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addrs = [first.local_addr().unwrap(), second.local_addr().unwrap()];
@@ -457,7 +456,6 @@ fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std
 /// the request cannot go elsewhere.
 #[test]
 fn an_answer_that_has_begun_is_not_continued_by_another_backend() {
-    use std::io::Read;
     for (kind, head, piece) in [
         ("a length", "Content-Length: 100\r\n", None),
         ("chunks", "Transfer-Encoding: chunked\r\n", Some("32\r\n")),
@@ -499,6 +497,56 @@ fn an_answer_that_has_begun_is_not_continued_by_another_backend() {
             }
             assert!(begun > 0, "{engine}, {kind}: the failing backend was never asked");
         }
+    }
+}
+
+/// A backend that answers without a length and hangs up during an upload: on Pingora too the
+/// client must not take what came for the whole.
+#[test]
+fn an_answer_cut_short_during_an_upload_is_not_complete() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 4096];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
+                if seen.starts_with(b"POST") {
+                    thread::sleep(Duration::from_millis(200));
+                    socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+                }
+            });
+        }
+    });
+    let make = || plan_for_ingresses(ingress("/", json!({"proxy-body-size": "0"}), false), addr);
+    for (engine, port) in both_engines(make) {
+        for round in 0..5 {
+            let mut client = connect(port);
+            client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100000000\r\n\r\n").unwrap();
+            let mut sender = client.try_clone().unwrap();
+            let sending = thread::spawn(move || {
+                for _ in 0..300 {
+                    if sender.write_all(&[b'x'; 60_000]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            sending.join().unwrap();
+            let resp = text(&resp);
+            assert!(resp.contains("partial") && !resp.ends_with("0\r\n\r\n"), "{engine}, round {round}: {resp:?}");
+        }
+        // Without a body to wait for, the end of the connection is the end of the answer.
+        let resp = text(&exchange(port, &get("/", ""), WAIT));
+        assert!(resp.contains("partial") && resp.ends_with("0\r\n\r\n"), "{engine}: {resp:?}");
     }
 }
 

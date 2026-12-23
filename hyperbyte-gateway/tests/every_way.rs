@@ -616,6 +616,27 @@ fn a_canary_gets_its_share() {
     }
 }
 
+/// A canary on HTTPS is served by Pingora, the main backend by the HTTP/1 engine: one of
+/// them draws, not both.
+#[test]
+fn a_canary_is_drawn_once() {
+    let main = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let canary = backend(true, |sock, _, _| {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncanary");
+    });
+    let mut plan = plan(&[("/", json!({})), ("/", json!({"canary": "true", "canary-weight": "50"}))], main.addr());
+    let id = "shop/canary/443/https".to_string();
+    plan.hosts[0].paths[0].canary.as_mut().unwrap().backend.clone_from(&id);
+    let set =
+        BackendSet::new(id.clone(), vec![canary], hyperbyte_gateway::plan::LbPolicy::RoundRobin, hyperbyte_gateway::plan::Protocol::Https);
+    plan.backends.insert(id, hyperbyte_gateway::plan::BackendHandle::new(set));
+    let stack = Stack::start(plan);
+    for via in EVERY_WAY {
+        let hits = (0..100).filter(|_| stack.get(via, "/").text() == "canary").count();
+        assert!((40..=60).contains(&hits), "{via:?}: {hits} of 100");
+    }
+}
+
 /// HTTP/1.0 knows no chunks: the end of the connection ends the answer.
 #[test]
 fn http10_clients_are_understood() {
