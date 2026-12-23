@@ -476,6 +476,24 @@ fn one_namespace_may_list_a_certificate_apart_from_the_rule() {
             vec![ingress("shop", 2025, "*.x", json!([tls("*.x", "wild"), tls("a.x", "own")]))],
             "shop.own",
         ),
+        ("a name written in capitals", vec![ingress("shop", 2025, "A.x", json!([tls("A.X", "own")]))], "shop.own"),
+        (
+            "the oldest rule's namespace, though another came later",
+            vec![
+                ingress("shop", 2024, "a.x", json!(null)),
+                ingress("other", 2025, "a.x", json!(null)),
+                ingress("shop", 2026, "z.x", json!([tls("a.x", "own")])),
+            ],
+            "shop.own",
+        ),
+        (
+            "its own certificate before the wildcard's, on another Ingress",
+            vec![
+                ingress("shop", 2024, "*.x", json!([tls("*.x", "wild")])),
+                ingress("shop", 2025, "a.x", json!([tls("*.x", "wild"), tls("a.x", "own")])),
+            ],
+            "shop.own",
+        ),
         (
             "another namespace's rule for the wildcard",
             vec![ingress("other", 2025, "*.x", json!(null)), ingress("shop", 2026, "a.x", json!([tls("a.x", "own")]))],
@@ -486,6 +504,18 @@ fn one_namespace_may_list_a_certificate_apart_from_the_rule() {
         let (name, rejected) = served(&ingresses, "a.x");
         assert_eq!(name.as_deref(), Some(want), "{case}");
         assert!(rejected.is_empty(), "{case}: {rejected:?}");
+    }
+    // Nor does a newer Ingress of another namespace win over a certificate the owner lists
+    // apart, whichever of its Ingresses is older.
+    for (rule, listed) in [(2024, 2025), (2025, 2024)] {
+        let taken = [
+            ingress("shop", rule, "a.x", json!(null)),
+            ingress("shop", listed, "z.x", json!([tls("a.x", "own")])),
+            ingress("other", 2026, "a.x", json!([tls("a.x", "own")])),
+        ];
+        let (name, rejected) = served(&taken, "a.x");
+        assert_eq!(name.as_deref(), Some("shop.own"), "rule {rule}, listed {listed}");
+        assert!(rejected.len() == 1 && rejected[0].contains("other/"), "{rejected:?}");
     }
     // Another namespace's is not used, and says so.
     let foreign = [ingress("shop", 2025, "a.x", json!(null)), ingress("other", 2026, "z.x", json!([tls("a.x", "own")]))];

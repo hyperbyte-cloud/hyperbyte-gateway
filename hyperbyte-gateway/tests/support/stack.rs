@@ -454,3 +454,76 @@ pub fn read_body(sock: &mut dyn Wire, head: &str, mut got: Vec<u8>) -> Option<Ve
 pub fn reset(sock: &dyn Wire) {
     socket2::SockRef::from(sock.tcp_stream()).set_linger(Some(Duration::ZERO)).unwrap();
 }
+
+/// A gRPC-like backend, by path: `/echo` returns each message as it comes, then trailers;
+/// `/refuse` answers with trailers alone; `/reset` breaks off after a message.
+pub fn grpc_backend(tls: bool) -> std::net::SocketAddr {
+    use pingora::tls::tokio_ssl::SslStream;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tls.then(|| {
+        use openssl::ssl::{select_next_proto, AlpnError, SslAcceptor, SslMethod};
+        let cert = any_certificate();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&cert.leaf).unwrap();
+        acceptor.set_private_key(&cert.key).unwrap();
+        acceptor.set_alpn_select_callback(|_, offered| select_next_proto(b"\x02h2", offered).ok_or(AlpnError::ALERT_FATAL));
+        acceptor.build()
+    });
+    thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((tcp, _)) = listener.accept().await {
+                match &acceptor {
+                    None => drop(tokio::spawn(serve_grpc(tcp))),
+                    Some(acceptor) => {
+                        let mut tls = SslStream::new(openssl::ssl::Ssl::new(acceptor.context()).unwrap(), tcp).unwrap();
+                        tokio::spawn(async move {
+                            if std::pin::Pin::new(&mut tls).accept().await.is_ok() {
+                                serve_grpc(tls).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    });
+    addr
+}
+
+async fn serve_grpc(io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    let Ok(mut connection) = h2::server::handshake(io).await else { return };
+    while let Some(Ok((request, mut respond))) = connection.accept().await {
+        tokio::spawn(async move {
+            let head = |status: Option<&str>| {
+                let head = http::Response::builder().header("content-type", "application/grpc");
+                let te = request.headers().get("te").map_or("none", |v| v.to_str().unwrap()).to_string();
+                let head = head.header("seen-te", te);
+                status.map_or(head, head_with).body(()).unwrap()
+            };
+            fn head_with(status: &str) -> http::response::Builder {
+                http::Response::builder().header("content-type", "application/grpc").header("grpc-status", status)
+            }
+            let path = request.uri().path().to_string();
+            if path == "/refuse" {
+                let _ = respond.send_response(head(Some("7")), true);
+                return;
+            }
+            let Ok(mut answer) = respond.send_response(head(None), false) else { return };
+            let mut body = request.into_body();
+            while let Some(Ok(message)) = body.data().await {
+                let _ = body.flow_control().release_capacity(message.len());
+                let _ = answer.send_data(message, false);
+                if path == "/reset" {
+                    answer.send_reset(h2::Reason::INTERNAL_ERROR);
+                    return;
+                }
+            }
+            let _ = answer.send_trailers(http::HeaderMap::from_iter([
+                ("grpc-status".parse().unwrap(), "0".parse().unwrap()),
+                ("grpc-message".parse().unwrap(), "fine".parse().unwrap()),
+            ]));
+        });
+    }
+}

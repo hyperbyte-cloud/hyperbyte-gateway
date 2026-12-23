@@ -274,9 +274,15 @@ fn push_ingress(
         finish_rule(ing, &namespace, &ingress_name, "/", PathKind::Prefix("/".into()), id, &access)
     });
     let rules = spec.rules.as_deref().unwrap_or(&[]);
+    let claim = |host: &str, cert: &Arc<CertifiedKey>, has_rule| CertClaim {
+        host: host.to_string(),
+        namespace: namespace.clone(),
+        ingress: ingress_name.clone(),
+        cert: Arc::clone(cert),
+        has_rule,
+    };
     for (hosts, cert) in &certs {
-        let listed = hosts.iter().map(|host| (host.clone(), namespace.clone(), ingress_name.clone(), Arc::clone(cert)));
-        host_certs.listed.extend(listed);
+        host_certs.claims.extend(hosts.iter().map(|host| claim(host, cert, false)));
     }
     if rules.is_empty() {
         if let Some(rule) = default_rule {
@@ -296,7 +302,9 @@ fn push_ingress(
                 paths.push(build_path_rule(ing, &namespace, &ingress_name, &path_str, path_type, id, &access, rejected));
             }
         }
-        install_cert(plan, &host, &certs);
+        if let Some(cert) = cert_for_rule(&host, &certs).filter(|_| !host.is_empty()) {
+            host_certs.claims.push(claim(&host, &cert, true));
+        }
         host_certs.owners.entry(host.clone()).or_insert_with(|| namespace.clone());
         let tls = tls_hosts.contains(&host) || host.is_empty() && !tls_hosts.is_empty();
         let route = ingress_host(plan, &host);
@@ -602,48 +610,68 @@ fn listed_certs(
     certs
 }
 
-/// Give `host` the certificate listed for it, unless an older Ingress already gave it one:
-/// Ingresses share hosts across namespaces, and a newer one must not replace what the host
-/// is known by.
-fn install_cert(plan: &mut Plan, host: &str, certs: &[(Vec<String>, Arc<CertifiedKey>)]) {
-    if host.is_empty() || plan.certs.contains_key(host) {
-        return;
-    }
+/// The certificate among an Ingress's `certs` for `host`, which it has a rule for.
+fn cert_for_rule(host: &str, certs: &[(Vec<String>, Arc<CertifiedKey>)]) -> Option<Arc<CertifiedKey>> {
     let listed = |name: &str| certs.iter().find(|(hosts, _)| hosts.iter().any(|h| h == name)).map(|(_, cert)| cert);
     let wildcard = || listed(&format!("*.{}", host.split_once('.')?.1));
-    if let Some(cert) = listed(host).or_else(wildcard) {
-        plan.certs.insert(host.to_string(), Arc::clone(cert));
-    }
+    listed(host).or_else(wildcard).cloned()
 }
 
-/// Who may name a host's certificate.
+/// An Ingress's certificate for a host.
+struct CertClaim {
+    host: String,
+    namespace: String,
+    ingress: String,
+    cert: Arc<CertifiedKey>,
+    /// The Ingress has a rule for the host, not only a mention under `tls`.
+    has_rule: bool,
+}
+
+/// Who may name a host's certificate. Ingresses share hosts across namespaces, and a newer
+/// one must not replace what the host is known by.
 #[derive(Default)]
 struct HostCerts {
     /// The namespace of the oldest Ingress with a rule for the host.
     owners: HashMap<String, String>,
-    /// Every host listed under some `tls`, with the listing Ingress's namespace and name.
-    listed: Vec<(String, String, String, Arc<CertifiedKey>)>,
+    /// Oldest Ingress first.
+    claims: Vec<CertClaim>,
 }
 
 impl HostCerts {
-    /// Serve the certificates listed for hosts their Ingress has no rule for: another
-    /// Ingress of the namespace may have it, or one for a wildcard. A host with rules in
-    /// other namespaces only is not this namespace's to name.
+    /// Serve each host the first certificate of its owner's namespace: from an Ingress with a
+    /// rule for it, else from one that only lists it. If the owner has none, another
+    /// namespace with a rule for the host may bring one, as on ingress-nginx.
     fn install(self, plan: &mut Plan, rejected: &mut Vec<String>) {
-        for (host, namespace, ingress, cert) in self.listed {
-            if plan.certs.contains_key(&host) {
+        let Self { owners, mut claims } = self;
+        let owner_of = |host: &str| {
+            let wildcard = || owners.get(&format!("*.{}", host.split_once('.')?.1));
+            owners.get(host).or_else(wildcard)
+        };
+        claims.sort_by_key(|claim| {
+            let owned = owner_of(&claim.host).is_none_or(|owner| *owner == claim.namespace);
+            (!owned, !claim.has_rule)
+        });
+        let mut served: HashMap<String, String> = HashMap::new();
+        let mut refuse = |line: String| {
+            // An Ingress with a rule for the host usually lists it too.
+            if !rejected.contains(&line) {
+                rejected.push(line);
+            }
+        };
+        for CertClaim { host, namespace, ingress, cert, has_rule } in claims {
+            let foreign = |by: &str| format!("{namespace}/{ingress}: its certificate for {host} is not used: namespace {by} has that host");
+            if let Some(by) = served.get(&host) {
+                if *by != namespace {
+                    refuse(foreign(by));
+                }
                 continue;
             }
-            let wildcard = host.split_once('.').map(|(_, parent)| format!("*.{parent}"));
-            let owner = self.owners.get(&host).or_else(|| self.owners.get(&wildcard?));
-            match owner.filter(|owner| **owner != namespace) {
-                None => {
-                    plan.certs.insert(host, cert);
-                }
-                Some(owner) => rejected.push(format!(
-                    "{namespace}/{ingress}: its certificate for {host} is not used: the Ingress has no rule for that host, and namespace {owner} has"
-                )),
+            if let Some(owner) = owner_of(&host).filter(|owner| **owner != namespace && !has_rule) {
+                refuse(foreign(owner));
+                continue;
             }
+            plan.certs.insert(host.clone(), cert);
+            served.insert(host, namespace);
         }
     }
 }

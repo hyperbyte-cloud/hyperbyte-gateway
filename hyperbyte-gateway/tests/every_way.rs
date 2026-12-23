@@ -11,7 +11,7 @@ use hyperbyte_gateway::plan::{BackendSet, BasicAuth, Plan};
 use serde_json::json;
 
 mod support;
-use support::stack::{backend, read_body, reset, tls_connect, Ask, Stack, Via, Wire, EVERY_WAY};
+use support::stack::{backend, grpc_backend, h2_connect, read_body, reset, tls_connect, Ask, Stack, Via, Wire, EVERY_WAY};
 use support::*;
 
 /// Ingress paths of host `a` with their annotations (names without the prefix).
@@ -402,6 +402,40 @@ fn proxy_next_upstream_says_what_is_tried_again() {
     }
 }
 
+/// An endpoint that failed is left alone for a while.
+#[test]
+fn a_failed_endpoint_is_avoided() {
+    for via in EVERY_WAY {
+        let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+        let stack = Stack::start(plan_with(json!({"proxy-next-upstream": "off"}), &[dead_endpoint(), origin.addr()]));
+        let statuses: Vec<u16> = (0..10).map(|_| stack.get(via, "/").status()).collect();
+        assert_eq!(statuses.iter().filter(|s| **s == 502).count(), 1, "{via:?}: {statuses:?}");
+    }
+}
+
+#[test]
+fn an_endpoint_that_does_not_answer_a_connection_is_given_up() {
+    // With its queue full, the kernel drops what else comes.
+    let full = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    full.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    full.listen(0).unwrap();
+    let addr = full.local_addr().unwrap().as_socket().unwrap();
+    let _waiting: Vec<_> = (0..4).map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))).collect();
+    for via in EVERY_WAY {
+        let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+        for (next, status) in [("off", 504), ("timeout", 200)] {
+            let annotations = json!({"proxy-connect-timeout": "1", "proxy-next-upstream": next});
+            let stack = Stack::start(plan_with(annotations, &[addr, origin.addr()]));
+            let started = std::time::Instant::now();
+            let mut statuses = [stack.get(via, "/").status(), stack.get(via, "/").status()];
+            statuses.sort_unstable();
+            assert_eq!(statuses, [200, status], "{via:?} {next}");
+            let took = started.elapsed();
+            assert!(took > Duration::from_millis(900) && took < Duration::from_secs(4), "{via:?} {next}: {took:?}");
+        }
+    }
+}
+
 // --- Slow and broken ---
 
 #[test]
@@ -454,7 +488,158 @@ fn an_answer_cut_off_is_not_a_whole_one() {
     }
 }
 
+/// A backend that falls silent in the middle of its answer: no other may go on with it.
+#[test]
+fn an_answer_that_stalls_is_ended() {
+    for via in EVERY_WAY {
+        let half = |letter: u8| {
+            backend(false, move |sock, _, _| {
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                let _ = sock.write_all(&[letter; 50]);
+                thread::sleep(Duration::from_secs(5));
+            })
+        };
+        let stack = Stack::start(plan_with(json!({"proxy-read-timeout": "1"}), &[half(b'A'), half(b'B')]));
+        let started = std::time::Instant::now();
+        let answer = stack.get(via, "/");
+        assert!(answer.broken.is_some() && answer.body.len() == 50, "{via:?}: {answer:?}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{via:?}: {:?}", started.elapsed());
+    }
+}
+
+/// The backend is not kept busy for a client that has left.
+#[test]
+fn a_backend_hears_of_a_client_that_left() {
+    let (told, heard) = std::sync::mpsc::channel();
+    let told = Mutex::new(told);
+    let addr = backend(false, move |sock, _, _| {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n");
+        while sock.write_all(&[b'x'; 1000]).is_ok() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        told.lock().unwrap().send(()).unwrap();
+    });
+    let stack = Stack::start(plan(&[("/", json!({}))], addr));
+    let ask = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    for via in EVERY_WAY {
+        match via {
+            Via::Http => {
+                let mut sock = connect(stack.http);
+                sock.write_all(ask).unwrap();
+                sock.read_exact(&mut [0; 100]).unwrap();
+            }
+            Via::Https => {
+                let mut sock = tls_connect(stack.https, "a", b"\x08http/1.1");
+                sock.write_all(ask).unwrap();
+                sock.read_exact(&mut [0; 100]).unwrap();
+            }
+            Via::H2 => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let mut client = h2_connect(stack.https, "a").await;
+                let (answer, _) = client.send_request(http::Request::get("https://a/").body(()).unwrap(), true).unwrap();
+                answer.await.unwrap().into_body().data().await.unwrap().unwrap();
+            }),
+        }
+        heard.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{via:?}: still sending"));
+    }
+}
+
+/// A connection is used again only when both sides are done with it and neither said close.
+#[test]
+fn only_clean_backend_connections_are_used_again() {
+    for via in EVERY_WAY {
+        for (answer, reused) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", false),
+            ("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", false),
+        ] {
+            let origin = RecordingOrigin::start(vec![answer.as_bytes().to_vec()]);
+            let stack = Stack::start(plan(&[("/", json!({}))], origin.addr()));
+            for _ in 0..4 {
+                assert_eq!(stack.get(via, "/").status(), 200, "{via:?}");
+                thread::sleep(Duration::from_millis(30));
+            }
+            // The last two are on workers that have had a connection already, if there are two.
+            let connections = origin.connections();
+            assert_eq!(connections < 4, reused, "{via:?} {answer:?}: {connections} connections for 4 requests");
+        }
+    }
+}
+
 // --- Protocols ---
+
+#[test]
+fn a_canary_gets_its_share() {
+    let (main, canary) = (
+        RecordingOrigin::start(vec![OK2.to_vec()]),
+        RecordingOrigin::start(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ncanary".to_vec()]),
+    );
+    for (annotations, header, share) in [
+        (json!({"canary": "true", "canary-weight": "0"}), None, 0..=0),
+        (json!({"canary": "true", "canary-weight": "100"}), None, 60..=60),
+        // 60 draws at 30%: outside this once in a million runs.
+        (json!({"canary": "true", "canary-weight": "30"}), None, 3..=38),
+        (json!({"canary": "true", "canary-by-header": "x-try"}), Some("always"), 60..=60),
+        (json!({"canary": "true", "canary-by-header": "x-try", "canary-weight": "100"}), Some("never"), 0..=0),
+    ] {
+        let mut plan = plan(&[("/", json!({})), ("/", annotations.clone())], main.addr());
+        // Both Ingresses name one Service; give the canary's its own endpoint.
+        let id = plan.hosts[0].paths[0].canary.as_mut().expect("a canary").backend.clone() + "/canary";
+        plan.hosts[0].paths[0].canary.as_mut().unwrap().backend.clone_from(&id);
+        let set = BackendSet::new(
+            id.clone(),
+            vec![canary.addr()],
+            hyperbyte_gateway::plan::LbPolicy::RoundRobin,
+            hyperbyte_gateway::plan::Protocol::Http,
+        );
+        plan.backends.insert(id, hyperbyte_gateway::plan::BackendHandle::new(set));
+        let stack = Stack::start(plan);
+        for via in EVERY_WAY {
+            let got = (0..60)
+                .filter(|_| {
+                    let ask = Ask::new("GET", "/");
+                    stack.ask(via, if let Some(value) = header { ask.header("x-try", value) } else { ask }).text() == "canary"
+                })
+                .count();
+            assert!(share.contains(&got), "{via:?} {annotations}: {got} of 60");
+        }
+    }
+}
+
+/// HTTP/1.0 knows no chunks: the end of the connection ends the answer.
+#[test]
+fn http10_clients_are_understood() {
+    let origin = RecordingOrigin::start(vec![
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec(),
+        OK2.to_vec(),
+    ]);
+    let stack = Stack::start(plan(&[("/", json!({}))], origin.addr()));
+    let resp = text(&exchange(stack.http, b"GET / HTTP/1.0\r\nHost: a\r\n\r\n", Duration::from_secs(3)));
+    assert!(resp.ends_with("\r\n\r\nhello") && !resp.to_lowercase().contains("chunked"), "{resp}");
+    // Closed unless asked otherwise.
+    let mut sock = connect(stack.http);
+    sock.write_all(b"GET / HTTP/1.0\r\nHost: a\r\n\r\n").unwrap();
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).expect("closed");
+    let mut sock = connect(stack.http);
+    for _ in 0..2 {
+        sock.write_all(b"GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n").unwrap();
+        assert!(read_response(&mut sock, &mut Vec::new()).0.starts_with("HTTP/1.1 200"));
+    }
+}
+
+/// A 101 that nobody asked for would turn the connection into a tunnel for the next request.
+#[test]
+fn an_upgrade_nobody_asked_for_is_refused() {
+    let addr = backend(false, |sock, _, _| {
+        let _ = sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nsurprise");
+        thread::sleep(Duration::from_millis(500));
+    });
+    let stack = Stack::start(plan(&[("/", json!({}))], addr));
+    for via in EVERY_WAY {
+        let answer = stack.get(via, "/");
+        assert!(answer.status() >= 400 && !answer.text().contains("surprise"), "{via:?}: {answer:?}");
+    }
+}
 
 #[test]
 fn websockets_work_to_both_kinds_of_backend() {
@@ -495,6 +680,91 @@ fn websockets_work_to_both_kinds_of_backend() {
                     assert_eq!(echo, message, "{case}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn grpc_works_with_and_without_tls_to_the_backend() {
+    for (protocol, tls) in [("GRPC", false), ("GRPCS", true)] {
+        let annotations = json!({"backend-protocol": protocol, "proxy-body-size": "0"});
+        let stack = Stack::start(plan(&[("/", annotations)], grpc_backend(tls)));
+        let ask = |path: &str| Ask::new("POST", path).header("content-type", "application/grpc").header("te", "trailers").undeclared();
+
+        let answer = stack.ask(Via::H2, ask("/echo").body("one").then(Duration::from_millis(50), "two"));
+        assert_eq!((answer.status(), answer.text().as_str()), (200, "onetwo"), "{protocol}");
+        assert_eq!(answer.header("seen-te"), Some("trailers"), "{protocol}: servers insist on it");
+        let trailers: Vec<(&str, &str)> = answer.trailers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(trailers, [("grpc-status", "0"), ("grpc-message", "fine")], "{protocol}");
+
+        let answer = stack.ask(Via::H2, ask("/echo").body(vec![b'g'; 1_000_000]));
+        assert_eq!((answer.status(), answer.body.len()), (200, 1_000_000), "{protocol}");
+
+        let answer = stack.ask(Via::H2, ask("/refuse").body("x"));
+        assert_eq!((answer.status(), answer.header("grpc-status")), (200, Some("7")), "{protocol}: trailers alone");
+
+        let answer = stack.ask(Via::H2, ask("/reset").body("x"));
+        assert!(answer.broken.is_some(), "{protocol}: broken off, not finished: {answer:?}");
+
+        // Each side waits for the other's message: nothing may be held back.
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut client = h2_connect(stack.https, "a").await;
+            let request = http::Request::post("https://a/echo").header("content-type", "application/grpc").body(()).unwrap();
+            let (answer, mut send) = client.send_request(request, false).unwrap();
+            send.send_data("ping0".into(), false).unwrap();
+            let mut stream = answer.await.unwrap().into_body();
+            for i in 1..20 {
+                let got = tokio::time::timeout(Duration::from_secs(5), stream.data()).await.expect("held back").unwrap().unwrap();
+                assert_eq!(got, format!("ping{}", i - 1), "{protocol}");
+                send.send_data(format!("ping{i}").into(), i == 19).unwrap();
+            }
+        });
+    }
+}
+
+// --- Certificates ---
+
+/// The names on the certificate a client is shown, and how many certificates come with it.
+fn shown(stack: &Stack, via: Via, name: Option<&str>) -> (Vec<String>, usize) {
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    connector.set_alpn_protos(if via == Via::H2 { b"\x02h2" } else { b"\x08http/1.1" }).unwrap();
+    let config = connector.build().configure().unwrap().verify_hostname(false).use_server_name_indication(name.is_some());
+    let tls = config.connect(name.unwrap_or("none"), connect(stack.https)).unwrap();
+    let agreed = tls.ssl().selected_alpn_protocol().map(text);
+    assert_eq!(agreed.as_deref(), Some(if via == Via::H2 { "h2" } else { "http/1.1" }));
+    let names = tls.ssl().peer_certificate().unwrap().subject_alt_names().unwrap();
+    (names.iter().filter_map(|n| n.dnsname().map(str::to_string)).collect(), tls.ssl().peer_cert_chain().unwrap().len())
+}
+
+#[test]
+fn each_name_gets_its_certificate_with_its_chain() {
+    use hyperbyte_gateway::controller::ca::Ca;
+    let ca = Ca::generate().unwrap();
+    let certified = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let (mut chain, key) = ca.issue_server(&names).unwrap();
+        chain.extend(ca.cert_pem().unwrap());
+        assert_eq!(text(&chain).matches("BEGIN CERTIFICATE").count(), 2, "the certificate and its issuer");
+        Arc::new(hyperbyte_gateway::plan::CertifiedKey::from_pem(&chain, &key).unwrap())
+    };
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let mut plan = plan(&[("/", json!({}))], origin.addr());
+    plan.certs.insert("a".into(), certified(&["a", "first"]));
+    plan.certs.insert("b.example".into(), certified(&["b.example", "second"]));
+    plan.default_cert = Some(certified(&["default"]));
+    let stack = Stack::start(plan);
+    for via in [Via::Https, Via::H2] {
+        for (asked, names) in [
+            (Some("a"), &["a", "first"][..]),
+            (Some("B.example"), &["b.example", "second"]),
+            (Some("nobody.example"), &["default"]),
+            (None, &["default"]),
+        ] {
+            let (shown, chain) = shown(&stack, via, asked);
+            assert_eq!(shown, names, "{via:?} {asked:?}");
+            assert_eq!(chain, 2, "{via:?} {asked:?}: clients need the issuer to trust it");
         }
     }
 }

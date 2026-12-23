@@ -322,6 +322,10 @@ impl ProxyHttp for IngressProxy {
         header(upstream_request, "X-Forwarded-Host", &host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
+        if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().protocol.h2()) {
+            // gRPC asks for it, and it is lost on the way from an HTTP/1.1 client.
+            header(upstream_request, "TE", "trailers")?;
+        }
 
         if let Some(rule) = path_rule(plan, ctx) {
             // ingress-nginx does not pass basic-auth credentials to the upstream.
