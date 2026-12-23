@@ -348,6 +348,11 @@ impl ProxyHttp for IngressProxy {
         header(upstream_request, "X-Forwarded-Host", &host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
+        // ingress-nginx's own names for it, which applications behind it trust.
+        header(upstream_request, "X-Forwarded-Scheme", scheme)?;
+        header(upstream_request, "X-Scheme", scheme)?;
+        upstream_request.remove_header("x-original-forwarded-for");
+        upstream_request.remove_header("x-original-forwarded-host");
         if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().protocol.h2()) {
             // gRPC asks for it, and it is lost on the way from an HTTP/1.1 client.
             header(upstream_request, "TE", "trailers")?;

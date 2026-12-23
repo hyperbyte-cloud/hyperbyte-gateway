@@ -392,7 +392,17 @@ pub fn forwards_header(name: &str, underscores: bool) -> bool {
     if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return true;
     }
-    let ours = ["x-real-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto", "authorization", "host"];
+    let ours = [
+        "x-real-ip",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-forwarded-scheme",
+        "x-scheme",
+        "authorization",
+        "host",
+    ];
     let dashed = || name.bytes().map(|b| if b.is_ascii_alphanumeric() { b.to_ascii_lowercase() } else { b'-' });
     underscores && !ours.iter().any(|known| known.bytes().eq(dashed()))
 }

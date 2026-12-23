@@ -187,6 +187,10 @@ fn a_client_cannot_speak_for_the_gateway() {
             ("X-Forwarded-Host", "evil"),
             ("X-Forwarded-Proto", "evil"),
             ("X-Forwarded-Port", "666"),
+            ("X-Scheme", "evil"),
+            ("X-Forwarded-Scheme", "evil"),
+            ("X-Original-Forwarded-For", "6.6.6.6"),
+            ("X-Original-Forwarded-Host", "evil"),
             ("X-Hb-Client-Addr", "6.6.6.6"),
             ("X-Hb-Forwarded-Proto", "evil"),
             ("X-Hb-Admitted", "evil"),
@@ -204,6 +208,8 @@ fn a_client_cannot_speak_for_the_gateway() {
             "x-forwarded-host: a",
             &format!("x-forwarded-proto: {scheme}"),
             &format!("x-forwarded-port: {port}"),
+            &format!("x-scheme: {scheme}"),
+            &format!("x-forwarded-scheme: {scheme}"),
         ] {
             assert_eq!(seen.matches(&format!("\r\n{line}\r\n")).count(), 1, "{via:?} {line}: {seen}");
         }

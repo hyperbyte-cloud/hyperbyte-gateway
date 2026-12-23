@@ -122,7 +122,15 @@ fn dropped_request_header(name: &str, upgrade: bool) -> bool {
         "x-forwarded-for",
         "x-forwarded-host",
     ];
-    const DROP_MORE: [&str; 2] = ["x-forwarded-port", "x-forwarded-proto"];
+    // The last two are what ingress-nginx calls the client's own values of others.
+    const DROP_MORE: [&str; 6] = [
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-scheme",
+        "x-forwarded-scheme",
+        "x-original-forwarded-for",
+        "x-original-forwarded-host",
+    ];
     (!upgrade && eq(name, "upgrade")) || DROP.iter().chain(DROP_MORE.iter()).any(|d| eq(name, d))
 }
 

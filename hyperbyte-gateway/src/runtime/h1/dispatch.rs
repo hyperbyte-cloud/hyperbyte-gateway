@@ -272,6 +272,9 @@ fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>
         ("X-Forwarded-Host", req.host),
         ("X-Forwarded-Port", port),
         ("X-Forwarded-Proto", proto),
+        // ingress-nginx's own names for it, which applications behind it trust.
+        ("X-Forwarded-Scheme", proto),
+        ("X-Scheme", proto),
     ];
     write_head(req, target, rule, extra, plan.underscores_in_headers)
 }
