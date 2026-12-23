@@ -142,6 +142,10 @@ impl Answer {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+    /// The client stopped waiting: whatever else went wrong, that is not how to end.
+    pub fn gave_up(&self) -> bool {
+        self.broken.as_ref().is_some_and(|why| why.contains("timed out") || why.contains("temporarily unavailable"))
+    }
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
@@ -516,6 +520,8 @@ async fn serve_grpc(io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpi
                 let _ = body.flow_control().release_capacity(message.len());
                 let _ = answer.send_data(message, false);
                 if path == "/reset" {
+                    // Not so soon that the head never leaves.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     answer.send_reset(h2::Reason::INTERNAL_ERROR);
                     return;
                 }
