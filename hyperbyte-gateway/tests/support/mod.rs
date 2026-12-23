@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use hyperbyte_gateway::plan::Plan;
 
+pub mod stack;
+
 /// Where [`free_port`] looks.
 pub const PORTS: std::ops::Range<u16> = 20_000..32_700;
 

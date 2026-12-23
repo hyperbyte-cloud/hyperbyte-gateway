@@ -383,10 +383,12 @@ impl ProxyHttp for IngressProxy {
     fn fail_to_connect(&self, session: &mut Session, _peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
         self.note_attempt(ctx, true);
         if is_timeout(&e) { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
-        if self.should_retry(session, ctx, true) {
+        // Pingora marks some of these for a retry itself; `proxy-next-upstream` decides.
+        let retry = self.should_retry(session, ctx, is_timeout(&e), false);
+        if retry {
             metrics::UPSTREAM_RETRIES.inc();
-            e.set_retry(true);
         }
+        e.set_retry(retry);
         e
     }
 
@@ -409,7 +411,7 @@ impl ProxyHttp for IngressProxy {
             // rest of it and take that for the whole. Or the client has some of the answer,
             // and would get another backend's as the rest of it.
             e.set_retry(false);
-        } else if self.should_retry(session, ctx, timeout) {
+        } else if self.should_retry(session, ctx, timeout, true) {
             metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         } else if !session.req_header().method.is_idempotent() {
@@ -505,7 +507,9 @@ impl IngressProxy {
         }
     }
 
-    fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool) -> bool {
+    /// `sent`: the backend may have some of the request. As in nginx, only then does it matter
+    /// whether the request can be repeated.
+    fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool, sent: bool) -> bool {
         let plan = &ctx.plan;
         let next = path_rule(plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
         let reason_ok = if timeout { next.timeout } else { next.error };
@@ -513,7 +517,7 @@ impl IngressProxy {
             return false;
         }
         let idem = session.req_header().method.is_idempotent();
-        if !idem && !next.non_idempotent {
+        if sent && !idem && !next.non_idempotent {
             return false;
         }
         let Some(handle) = plan.backends.get(&ctx.backend_id) else {

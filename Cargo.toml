@@ -18,3 +18,4 @@ codegen-units = 1
 [patch.crates-io]
 pingora-core = { path = "hyperbyte-gateway/vendor/pingora-core" }
 pingora-runtime = { path = "hyperbyte-gateway/vendor/pingora-runtime" }
+pingora-proxy = { path = "hyperbyte-gateway/vendor/pingora-proxy" }
