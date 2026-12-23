@@ -711,6 +711,55 @@ fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std
     (addrs, stored)
 }
 
+/// Two backends' halves of an answer must not become one: once the client has some of it,
+/// the request cannot go elsewhere.
+#[test]
+fn an_answer_that_has_begun_is_not_continued_by_another_backend() {
+    use std::io::Read;
+    for (kind, head, piece) in [
+        ("a length", "Content-Length: 100\r\n", None),
+        ("chunks", "Transfer-Encoding: chunked\r\n", Some("32\r\n")),
+        ("until it closes", "Connection: close\r\n", None),
+    ] {
+        let backend = |letter: u8, dies: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                for mut sock in listener.incoming().flatten() {
+                    let _ = sock.read(&mut [0; 4096]);
+                    let mut half = piece.unwrap_or("").as_bytes().to_vec();
+                    half.extend_from_slice(&[letter; 50]);
+                    half.extend_from_slice(if piece.is_some() { b"\r\n" } else { b"" });
+                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\n{head}\r\n").as_bytes());
+                    let _ = sock.write_all(&half);
+                    thread::sleep(Duration::from_millis(200));
+                    if dies {
+                        socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+                        continue;
+                    }
+                    let _ = sock.write_all(&half);
+                    let _ = sock.write_all(if piece.is_some() { b"0\r\n\r\n" } else { b"" });
+                }
+            });
+            addr
+        };
+        let make = || hyperbyte_gateway::static_plan("a", "/", vec![backend(b'A', true), backend(b'B', false)], 443);
+        for (engine, port) in both_engines(make) {
+            let mut begun = 0;
+            for _ in 0..4 {
+                let resp = text(&exchange(port, &get("/", ""), WAIT));
+                let body = resp.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                assert!(!(body.contains("AA") && body.contains("BB")), "{engine}, {kind}: two answers in one: {body}");
+                if body.contains("AA") {
+                    begun += 1;
+                    assert!(!body.ends_with("0\r\n\r\n"), "{engine}, {kind}: half an answer marked complete: {body}");
+                }
+            }
+            assert!(begun > 0, "{engine}, {kind}: the failing backend was never asked");
+        }
+    }
+}
+
 /// Pingora keeps 64 KB of a request body to send again. Past that a retry would send only
 /// what the client had left, and the backend would store the tail as the whole.
 #[test]
