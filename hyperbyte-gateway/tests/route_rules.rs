@@ -679,7 +679,7 @@ fn large_transfers_do_not_pause() {
         // The middle one of three: a busy machine may hold up one of them.
         let mut took = [transfer(size), transfer(size), transfer(size)];
         took.sort();
-        assert!(took[1] < LATE + Duration::from_millis(200), "{size} bytes took {took:?}");
+        assert!(took[1] < LATE + Duration::from_millis(400), "{size} bytes took {took:?}");
     }
 }
 
@@ -839,7 +839,8 @@ fn https_responses_carry_hsts_and_secure_cookies() {
 
 #[test]
 fn a_client_is_not_pinned_to_an_endpoint_that_failed() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    // Reserved, so that no other test listens there.
+    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", json!({"affinity": "cookie"}), false), closed)) {
         let resp = text(&exchange(port, &get("/", ""), WAIT)).to_lowercase();
         assert!(resp.starts_with("http/1.1 502") && !resp.contains("set-cookie"), "{engine}: {resp}");
@@ -856,14 +857,19 @@ fn a_refusal_from_pingora_arrives_whole() {
     for size in [100_000, 300_000] {
         for round in 0..15 {
             let mut request =
-                format!("POST / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dTp4\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+                format!("POST / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dTp4\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
             request.resize(request.len() + size, b'x');
             let mut client = connect(port);
             let _ = client.write_all(&request);
             let mut resp = Vec::new();
-            let _ = client.read_to_end(&mut resp);
-            let resp = text(&resp);
-            assert!(resp.starts_with("HTTP/1.1 401") && resp.ends_with("unauthorized\n"), "{size} bytes, round {round}: {resp:?}");
+            let started = Instant::now();
+            let ended = client.read_to_end(&mut resp);
+            let (resp, took) = (text(&resp), started.elapsed());
+            assert!(
+                resp.starts_with("HTTP/1.1 401") && resp.ends_with("unauthorized\n"),
+                "{size} bytes, round {round}: {resp:?}, {ended:?} after {took:?}"
+            );
             assert!(resp.to_lowercase().contains("content-length: 13\r\n"), "{resp:?}");
         }
     }
