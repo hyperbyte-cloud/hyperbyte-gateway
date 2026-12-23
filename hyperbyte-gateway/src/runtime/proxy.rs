@@ -49,6 +49,10 @@ pub struct Ctx {
     /// Held for its `Drop`: the request counted against its endpoint.
     _inflight: Option<InFlight>,
     body_bytes: usize,
+    /// The whole request body went to the backend.
+    body_sent: bool,
+    /// Only the end of the connection ends the answer.
+    undelimited: bool,
     body_limit: usize,
     connect_timeout: Duration,
     read_timeout: Duration,
@@ -81,6 +85,8 @@ impl Ctx {
             _limit: None,
             _inflight: None,
             body_bytes: 0,
+            body_sent: false,
+            undelimited: false,
             body_limit: 1024 * 1024,
             connect_timeout: Duration::from_secs(60),
             read_timeout: Duration::from_secs(60),
@@ -291,9 +297,10 @@ impl ProxyHttp for IngressProxy {
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        ctx.body_sent = end_of_stream;
         if let Some(chunk) = body {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len());
             if ctx.body_bytes > ctx.body_limit {
@@ -306,6 +313,7 @@ impl ProxyHttp for IngressProxy {
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
         // Each attempt sends the body from the start.
         ctx.body_bytes = 0;
+        ctx.body_sent = false;
         let plan = Arc::clone(&ctx.plan);
         let handle = plan
             .backends
@@ -397,6 +405,19 @@ impl ProxyHttp for IngressProxy {
         Ok(())
     }
 
+    /// Runs before Pingora adds the client's framing to the head.
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        ctx.undelimited = upstream_response.version < http::Version::HTTP_2
+            && !upstream_response.headers.contains_key(http::header::CONTENT_LENGTH)
+            && !upstream_response.headers.contains_key(http::header::TRANSFER_ENCODING);
+        Ok(())
+    }
+
     async fn response_filter(&self, session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
         ctx.header_took = ctx.header_took.or(ctx.sent_at.map(|at| at.elapsed()));
         add_ours(upstream_response, session, ctx)?;
@@ -404,6 +425,22 @@ impl ProxyHttp for IngressProxy {
             upstream_response.append_header("set-cookie", cookie)?;
         }
         Ok(())
+    }
+
+    /// A backend that hangs up before it has the request may have been cut off, and Pingora
+    /// does not say. An error here ends the client's connection or stream without the mark
+    /// of a complete answer.
+    fn response_body_filter(
+        &self,
+        session: &mut Session,
+        _body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>> {
+        if end_of_stream && ctx.undelimited && !ctx.body_sent && !session.is_body_empty() {
+            return Err(Error::explain(pingora::ErrorType::ConnectionClosed, "the backend hung up during the request"));
+        }
+        Ok(None)
     }
 
     fn fail_to_connect(&self, session: &mut Session, _peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {

@@ -483,6 +483,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <li>Waiting for requests in progress at shutdown covers the default engines, not <code>--http-engine=pingora</code> or <code>--https-engine=pingora</code>.</li>
           <li>The access log covers Pingora-served requests only.</li>
           <li>Rate-limit state is per replica.</li>
+          <li>HTTP/2: when a backend answers without a length and resets the connection at the very end of an upload, the client can take a cut answer for a complete one. Backends that send <code>Content-Length</code> or chunks are not affected.</li>
           <li>Gateway API: see the <a href="#gateway-api">not-yet list</a>.</li>
         </ul>
       </section>
