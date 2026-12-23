@@ -114,9 +114,14 @@ where
         }
 
         session.set_upstream_h1_upgrade_request_status(is_h1_upgrade_req(&req));
-        // hyperbyte-gateway patch: see `ends_with_connection`.
-        let has_body = req.headers.contains_key(http::header::TRANSFER_ENCODING)
-            || req.headers.get(http::header::CONTENT_LENGTH).is_some_and(|len| len != "0");
+        // hyperbyte-gateway patch: how many body bytes the upstream has to be sent, see
+        // `ends_with_connection`. Chunks are over with the last one only.
+        let owed = if req.headers.contains_key(http::header::TRANSFER_ENCODING) {
+            usize::MAX
+        } else {
+            let length = req.headers.get(http::header::CONTENT_LENGTH);
+            length.and_then(|len| len.to_str().ok()?.trim().parse().ok()).unwrap_or(0)
+        };
 
         session.upstream_compression.request_filter(&req);
 
@@ -162,7 +167,7 @@ where
                 &mut downstream_custom_message_reader,
                 pipe_state.clone(),
             ),
-            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, has_body),
+            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, owed),
         );
 
         if let Some(custom_session) = session.downstream_session.as_custom_mut() {
@@ -254,7 +259,7 @@ where
         tx: mpsc::Sender<HttpTask>,
         mut rx: mpsc::Receiver<HttpTask>,
         pipe_state: Arc<AtomicU8>,
-        has_body: bool,
+        owed: usize,
     ) -> Result<bool>
     where
         SV: ProxyHttp + Send + Sync,
@@ -280,11 +285,11 @@ where
                         Ok(task) => {
                             response_done = task.is_end();
                             // hyperbyte-gateway patch: a backend that hung up before it had the
-                            // request may have been cut off, and nothing in the answer says
+                            // request's body may have been cut off, and nothing in the answer says
                             // where it should end.
                             if response_done
                                 && (send_error.is_some() || !request_done)
-                                && has_body
+                                && client_session.body_bytes_sent() < owed
                                 && ends_with_connection(client_session)
                             {
                                 let cut = Error::explain(ConnectionClosed, "upstream hung up during the request");

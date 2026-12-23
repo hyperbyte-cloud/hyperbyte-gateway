@@ -1,33 +1,38 @@
 --- pingora-proxy-0.9.1/src/proxy_h1.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-proxy/src/proxy_h1.rs	2026-12-23 12:35:35.284925366 +0000
-@@ -114,6 +114,9 @@
++++ pingora-proxy/src/proxy_h1.rs	2026-12-23 20:59:26.013731092 +0000
+@@ -114,6 +114,14 @@
          }
  
          session.set_upstream_h1_upgrade_request_status(is_h1_upgrade_req(&req));
-+        // hyperbyte-gateway patch: see `ends_with_connection`.
-+        let has_body = req.headers.contains_key(http::header::TRANSFER_ENCODING)
-+            || req.headers.get(http::header::CONTENT_LENGTH).is_some_and(|len| len != "0");
++        // hyperbyte-gateway patch: how many body bytes the upstream has to be sent, see
++        // `ends_with_connection`. Chunks are over with the last one only.
++        let owed = if req.headers.contains_key(http::header::TRANSFER_ENCODING) {
++            usize::MAX
++        } else {
++            let length = req.headers.get(http::header::CONTENT_LENGTH);
++            length.and_then(|len| len.to_str().ok()?.trim().parse().ok()).unwrap_or(0)
++        };
  
          session.upstream_compression.request_filter(&req);
  
-@@ -159,7 +162,7 @@
+@@ -159,7 +167,7 @@
                  &mut downstream_custom_message_reader,
                  pipe_state.clone(),
              ),
 -            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state),
-+            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, has_body),
++            self.proxy_handle_upstream(client_session, tx_upstream, rx_downstream, pipe_state, owed),
          );
  
          if let Some(custom_session) = session.downstream_session.as_custom_mut() {
-@@ -251,6 +254,7 @@
+@@ -251,6 +259,7 @@
          tx: mpsc::Sender<HttpTask>,
          mut rx: mpsc::Receiver<HttpTask>,
          pipe_state: Arc<AtomicU8>,
-+        has_body: bool,
++        owed: usize,
      ) -> Result<bool>
      where
          SV: ProxyHttp + Send + Sync,
-@@ -261,14 +265,32 @@
+@@ -261,14 +270,32 @@
          let mut upstream_can_reuse = true;
          let mut send_error = None;
          let mut upgraded = false;
@@ -46,11 +51,11 @@
                          Ok(task) => {
                              response_done = task.is_end();
 +                            // hyperbyte-gateway patch: a backend that hung up before it had the
-+                            // request may have been cut off, and nothing in the answer says
++                            // request's body may have been cut off, and nothing in the answer says
 +                            // where it should end.
 +                            if response_done
 +                                && (send_error.is_some() || !request_done)
-+                                && has_body
++                                && client_session.body_bytes_sent() < owed
 +                                && ends_with_connection(client_session)
 +                            {
 +                                let cut = Error::explain(ConnectionClosed, "upstream hung up during the request");
@@ -60,7 +65,7 @@
                              if !upgraded && client_session.was_upgraded() {
                                  // upgrade can only happen once
                                  upgraded = true;
-@@ -324,12 +346,20 @@
+@@ -324,12 +351,20 @@
                  },
  
                  body = rx.recv(), if !request_done => {
@@ -82,7 +87,7 @@
                              }
                          },
                          Err(e) => {
-@@ -1072,6 +1102,20 @@
+@@ -1072,6 +1107,20 @@
      }
  }
  

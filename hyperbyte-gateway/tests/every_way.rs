@@ -217,6 +217,25 @@ fn a_client_cannot_speak_for_the_gateway() {
     }
 }
 
+/// A route's own header rules have the last word, whichever engine applies them.
+#[test]
+fn a_routes_header_rules_replace_the_gateways() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let mut plan = plan(&[("/", json!({}))], origin.addr());
+    let rules = &mut plan.hosts[0].paths[0].request_headers;
+    rules.set.push(("X-Scheme".into(), "mine".into()));
+    rules.remove.push("X-Forwarded-Port".into());
+    let stack = Stack::start(plan);
+    for via in EVERY_WAY {
+        let before = origin.received().len();
+        assert_eq!(stack.get(via, "/").status(), 200, "{via:?}");
+        let seen = text(&origin.received()[before..]).to_lowercase();
+        assert_eq!(seen.matches("\r\nx-scheme:").count(), 1, "{via:?}: {seen}");
+        assert!(seen.contains("\r\nx-scheme: mine\r\n") && !seen.contains("x-forwarded-port"), "{via:?}: {seen}");
+        assert!(seen.contains("\r\nx-real-ip: 127.0.0.1\r\n"), "{via:?}: {seen}");
+    }
+}
+
 /// A request that is refused without reading its body must not leave that body to be read as
 /// the next request.
 #[test]
@@ -572,6 +591,30 @@ fn only_clean_backend_connections_are_used_again() {
             // The last two are on workers that have had a connection already, if there are two.
             let connections = origin.connections();
             assert_eq!(connections < 4, reused, "{via:?} {answer:?}: {connections} connections for 4 requests");
+        }
+    }
+}
+
+/// A backend that has had all of the request and answers without a length is done when it
+/// closes. The end of an HTTP/2 request may come in a frame of its own, after that.
+#[test]
+fn an_answer_without_a_length_is_whole_once_the_request_was() {
+    for tls in [false, true] {
+        let addr = backend(tls, |sock, head, got| {
+            let body = read_body(sock, &head, got).unwrap();
+            let _ = sock.write_all(format!("HTTP/1.0 200 OK\r\n\r\ngot {}", body.len()).as_bytes());
+        });
+        let annotations = if tls { json!({"backend-protocol": "HTTPS"}) } else { json!({}) };
+        let stack = Stack::start(plan(&[("/", annotations)], addr));
+        for via in EVERY_WAY {
+            for pause in [0, 1, 50] {
+                for _ in 0..10 {
+                    let ask = Ask::new("POST", "/").body("hello").then(Duration::from_millis(pause), "");
+                    let answer = stack.ask(via, ask);
+                    let case = format!("{via:?}, TLS backend {tls}, end after {pause} ms");
+                    assert_eq!((answer.status(), answer.text().as_str()), (200, "got 5"), "{case}");
+                }
+            }
         }
     }
 }
