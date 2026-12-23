@@ -40,7 +40,8 @@ fn reserve(port: u16) -> bool {
     if held.contains_key(&port) {
         return true;
     }
-    let dir = std::env::temp_dir().join("hyperbyte-gateway-test-ports");
+    // Ports belong to the machine, whatever TMPDIR says.
+    let dir = std::path::Path::new("/tmp/hyperbyte-gateway-test-ports");
     std::fs::create_dir_all(&dir).unwrap();
     let file = std::fs::File::create(dir.join(port.to_string())).unwrap();
     if file.try_lock().is_err() {
