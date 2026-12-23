@@ -841,3 +841,40 @@ fn a_client_is_not_pinned_to_an_endpoint_that_failed() {
         assert!(resp.starts_with("http/1.1 502") && !resp.contains("set-cookie"), "{engine}: {resp}");
     }
 }
+
+/// Pingora's refusals pass through the HTTP/1 engine, which is still being sent the body.
+#[test]
+fn a_refusal_from_pingora_arrives_whole() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let users = format!("u:{}", bcrypt::hash("p", 4).unwrap());
+    let annotations = json!({"auth-type": "basic", "proxy-body-size": "0"});
+    let port = start_both("rules-refusal", || with_users(ingress("/", annotations.clone(), false), origin.addr(), &users));
+    for size in [100_000, 300_000] {
+        for round in 0..15 {
+            let mut request =
+                format!("POST / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dTp4\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+            request.resize(request.len() + size, b'x');
+            let mut client = connect(port);
+            let _ = client.write_all(&request);
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp);
+            let resp = text(&resp);
+            assert!(resp.starts_with("HTTP/1.1 401") && resp.ends_with("unauthorized\n"), "{size} bytes, round {round}: {resp:?}");
+            assert!(resp.to_lowercase().contains("content-length: 13\r\n"), "{resp:?}");
+        }
+    }
+}
+
+#[test]
+fn a_body_sent_again_counts_once_against_its_limit() {
+    let (addrs, stored) = dying_backend_and_another();
+    let mut plan = plan_for_ingresses(ingress("/", json!({"proxy-body-size": "30k"}), false), addrs[0]);
+    set_backend(&mut plan, BackendSet::new("x", addrs.to_vec(), LbPolicy::RoundRobin, Protocol::Http));
+    let port = start_pingora(plan);
+    let mut request = b"PUT /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4e20\r\n".to_vec();
+    request.resize(request.len() + 20_000, b'@');
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+    let resp = text(&exchange(port, &request, WAIT * 2));
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(*stored.lock().unwrap(), [20_000]);
+}

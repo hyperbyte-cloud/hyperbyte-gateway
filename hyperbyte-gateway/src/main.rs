@@ -394,6 +394,9 @@ fn prepare_handoff_socket(path: &std::path::Path) -> anyhow::Result<()> {
         }
         std::fs::remove_file(path)?;
     }
+    // Pingora panics when it cannot listen, and takes its other ports down with it.
+    std::os::unix::net::UnixListener::bind(path)?;
+    std::fs::remove_file(path)?;
     Ok(())
 }
 
@@ -436,6 +439,16 @@ fn write_server_conf(threads: usize) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod server_conf_tests {
+    #[test]
+    fn an_unusable_handoff_socket_is_found_before_pingora_needs_it() {
+        let dir = std::env::temp_dir().join(format!("hb-handoff-{}", std::process::id()));
+        let usable = dir.join("h1.sock");
+        super::prepare_handoff_socket(&usable).unwrap();
+        assert!(!usable.exists());
+        assert!(super::prepare_handoff_socket(&dir.join("x".repeat(120))).is_err(), "longer than a socket's path may be");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn each_process_writes_its_own_complete_server_conf() {
         let path = super::write_server_conf(2).unwrap();

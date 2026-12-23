@@ -257,3 +257,170 @@ fn a_tunnel_ends_soon_after_its_client_stops() {
     assert!(rest.ends_with(b"goodbye"));
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
 }
+
+/// The same while the client is still sending: the failed write must not hide the reset.
+#[test]
+fn a_reset_during_an_upload_does_not_complete_the_answer() {
+    let addr = backend(|mut sock, _| {
+        sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+    });
+    let port = start_fast(plan(json!({"proxy-body-size": "0"}), addr));
+    for round in 0..5 {
+        let mut sock = client(port);
+        sock.write_all(&post(100_000_000)).unwrap();
+        let mut sender = sock.try_clone().unwrap();
+        // Faster than the backend reads, so that a write is always waiting.
+        let sending = thread::spawn(move || {
+            for _ in 0..300 {
+                if sender.write_all(&[b'x'; 60_000]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut resp = Vec::new();
+        let _ = sock.read_to_end(&mut resp);
+        let _ = sock.shutdown(Shutdown::Both);
+        sending.join().unwrap();
+        let resp = text(&resp);
+        assert!(resp.contains("partial") && !resp.ends_with("0\r\n\r\n"), "round {round}: {resp:?}");
+    }
+}
+
+#[test]
+fn an_early_answer_without_a_length_reaches_the_client() {
+    let addr = backend(|mut sock, _| {
+        let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\nnope");
+    });
+    let port = start_fast(plan(json!({"proxy-body-size": "0"}), addr));
+    for round in 0..20 {
+        let mut sock = client(port);
+        let mut request = post(300_000);
+        request.resize(request.len() + 300_000, b'x');
+        let _ = sock.write_all(&request);
+        let mut resp = Vec::new();
+        let _ = sock.read_to_end(&mut resp);
+        let resp = text(&resp);
+        assert!(resp.starts_with("HTTP/1.1 401") && resp.contains("nope"), "round {round}: {resp:?}");
+    }
+}
+
+/// A backend's refusal, like the gateway's own, must survive what the client still sends.
+#[test]
+fn a_backends_refusal_reaches_a_client_that_is_still_sending() {
+    let addr = backend(|mut sock, _| {
+        let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope");
+        thread::sleep(Duration::from_secs(5));
+    });
+    let port = start_fast(plan(json!({"proxy-body-size": "0"}), addr));
+    let mut sock = client(port);
+    sock.write_all(&post(20_000_000)).unwrap();
+    for sent in 0..200 {
+        sock.write_all(&vec![b'x'; 100_000]).unwrap_or_else(|err| panic!("cut off after {sent} blocks: {err}"));
+    }
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).unwrap();
+    assert!(text(&resp).starts_with("HTTP/1.1 403"), "{:?}", text(&resp));
+}
+
+/// Whether the gateway still holds its end of `sock`.
+fn held_open(sock: &TcpStream) -> bool {
+    // The gateway's end: FIN_WAIT2 while it reads on; no longer listed once it has closed.
+    let (us, peer) = (sock.local_addr().unwrap().port(), sock.peer_addr().unwrap().port());
+    let held = |table: &str| {
+        std::fs::read_to_string(table).unwrap_or_default().lines().skip(1).any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let port = |field: &str| field.rsplit(':').next().and_then(|p| u16::from_str_radix(p, 16).ok());
+            // An inode of 0 means no process has the socket any more.
+            port(fields[1]) == Some(peer) && port(fields[2]) == Some(us) && fields[9] != "0"
+        })
+    };
+    held("/proc/net/tcp") || held("/proc/net/tcp6")
+}
+
+/// Reading on is a courtesy with limits: for a client that falls silent, and one that never
+/// finishes.
+#[test]
+fn a_refused_client_is_not_read_for_ever() {
+    use hyperbyte_gateway::runtime::ServeOptions;
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let second = Duration::from_secs(1);
+    let port = start_fast_with(
+        plan(json!({}), origin.addr()),
+        ServeOptions { lingering_timeout: 2 * second, lingering_time: 4 * second, ..ServeOptions::default() },
+    );
+    let ends_after = |every: Option<Duration>| {
+        let mut sock = client(port);
+        sock.write_all(&post(20_000_000)).unwrap();
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(9) {
+            thread::sleep(every.unwrap_or(Duration::from_millis(100)));
+            let gone = every.is_some() && sock.write_all(b"x").is_err();
+            if gone || !held_open(&sock) {
+                break;
+            }
+        }
+        started.elapsed()
+    };
+    let silent = ends_after(None);
+    assert!(silent > second && silent < 4 * second, "silent: {silent:?}");
+    let trickling = ends_after(Some(Duration::from_millis(300)));
+    assert!(trickling > 3 * second && trickling < 7 * second, "trickling: {trickling:?}");
+}
+
+#[test]
+fn a_websockets_last_message_survives_a_careless_close() {
+    // The client closes without having read everything, which resets the connection.
+    let (sent, received) = mpsc::channel();
+    let addr = backend(move |mut sock, mut got| {
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nunread").unwrap();
+        let _ = sock.read_to_end(&mut got);
+        sent.send(got).unwrap();
+    });
+    let port = start_fast(plan(json!({}), addr));
+    for round in 0..20 {
+        let mut sock = client(port);
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n").unwrap();
+        sock.read_exact(&mut [0; 12]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        sock.write_all(b"last message").unwrap();
+        drop(sock);
+        let got = received.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(text(&got), "last message", "round {round}");
+    }
+}
+
+/// The backend sends its last message and closes while the client keeps talking.
+#[test]
+fn a_tunnels_client_gets_the_backends_last_message() {
+    const SIZE: usize = 200_000;
+    let addr = backend(|mut sock, _| {
+        sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n").unwrap();
+        let mut reader = sock.try_clone().unwrap();
+        thread::spawn(move || while reader.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {});
+        thread::sleep(Duration::from_millis(100));
+        let _ = sock.write_all(&vec![b'z'; SIZE]);
+        let _ = sock.shutdown(Shutdown::Both);
+    });
+    let port = start_fast(plan(json!({}), addr));
+    for round in 0..5 {
+        let mut sock = client(port);
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n").unwrap();
+        let mut talker = sock.try_clone().unwrap();
+        let talk = thread::spawn(move || {
+            for _ in 0..100 {
+                if talker.write_all(b"hello").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        thread::sleep(Duration::from_millis(400));
+        let mut resp = Vec::new();
+        let _ = sock.read_to_end(&mut resp);
+        talk.join().unwrap();
+        assert_eq!(resp.iter().filter(|b| **b == b'z').count(), SIZE, "round {round}");
+    }
+}

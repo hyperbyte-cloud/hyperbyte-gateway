@@ -255,8 +255,10 @@ impl ProxyHttp for IngressProxy {
                     let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
                     add_ours(&mut resp, session, ctx)?;
                     resp.insert_header("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))?;
+                    const BODY: &[u8] = b"unauthorized\n";
+                    resp.insert_header("content-length", BODY.len())?;
                     session.write_response_header(Box::new(resp), false).await?;
-                    session.write_response_body(Some(Bytes::from_static(b"unauthorized\n")), true).await?;
+                    session.write_response_body(Some(Bytes::from_static(BODY)), true).await?;
                     return Ok(true);
                 }
             }
@@ -302,6 +304,8 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+        // Each attempt sends the body from the start.
+        ctx.body_bytes = 0;
         let plan = Arc::clone(&ctx.plan);
         let handle = plan
             .backends
@@ -692,6 +696,7 @@ async fn respond(session: &mut Session, status: u16, body: &'static str) -> Resu
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = ResponseHeader::build(code, None)?;
     resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", body.len())?;
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
     Ok(())
@@ -709,6 +714,7 @@ async fn redirect(session: &mut Session, ctx: &Ctx, status: u16, location: &str)
     let location = http::HeaderValue::from_bytes(location.as_bytes())
         .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("location: {err}")))?;
     resp.insert_header("location", location)?;
+    resp.insert_header("content-length", 0)?;
     add_ours(&mut resp, session, ctx)?;
     session.write_response_header(Box::new(resp), true).await?;
     Ok(())
@@ -734,6 +740,7 @@ async fn refuse(session: &mut Session, ctx: &Ctx, status: u16, body: &'static st
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = ResponseHeader::build(code, None)?;
     resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", body.len())?;
     add_ours(&mut resp, session, ctx)?;
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;

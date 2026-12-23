@@ -39,6 +39,11 @@ pub struct ServeOptions {
     pub send_timeout: Duration,
     /// ingress-nginx `keep-alive-requests`.
     pub keepalive_requests: u32,
+    /// `lingering_timeout`: how long a client that was answered while still sending may be
+    /// silent before its connection is closed.
+    pub lingering_timeout: Duration,
+    /// `lingering_time`: how long such a client is read in all.
+    pub lingering_time: Duration,
     /// Tells the workers that the process is about to stop.
     pub drain: Arc<crate::runtime::Drain>,
 }
@@ -69,6 +74,8 @@ impl Default for ServeOptions {
             keepalive_timeout: Duration::from_secs(75),
             send_timeout: Duration::from_secs(60),
             keepalive_requests: 1000,
+            lingering_timeout: Duration::from_secs(5),
+            lingering_time: Duration::from_secs(30),
             drain: Arc::default(),
         }
     }

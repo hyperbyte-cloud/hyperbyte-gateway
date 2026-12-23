@@ -734,3 +734,37 @@ fn an_http_route_does_not_replace_an_ingresss_certificate() {
         assert_eq!(cert.leaf.subject_alt_names().unwrap()[0].dnsname(), Some(owner), "{host}");
     }
 }
+
+#[test]
+fn the_configmaps_allow_list_applies_where_an_ingress_has_none() {
+    use serde_json::json;
+    let of = |ingress: serde_json::Value, config: serde_json::Value| {
+        let config = obj(json!({"metadata": {"name": "c"}, "data": config}));
+        let view = ClusterView {
+            ingresses: &[one_ingress("a", "/", ingress, json!([]))],
+            services: &[],
+            slices: &[],
+            secrets: &[],
+            config: Some(&config),
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        let out = compile(&WatchConfig::default(), &view);
+        let rule = &out.plan.hosts[0].paths[0];
+        (rule.whitelist.iter().map(ToString::to_string).collect::<Vec<_>>(), rule.denied, out.rejected)
+    };
+    let own = json!({"nginx.ingress.kubernetes.io/whitelist-source-range": "192.0.2.0/24"});
+    let everyone = json!({"whitelist-source-range": "10.0.0.0/8"});
+    assert_eq!(of(json!({}), everyone.clone()), (vec!["10.0.0.0/8".to_string()], false, vec![]));
+    assert_eq!(of(own, everyone), (vec!["192.0.2.0/24".to_string()], false, vec![]));
+    let (_, denied, rejected) = of(json!({}), json!({"whitelist-source-range": "nonsense"}));
+    assert!(denied && rejected.len() == 1, "{rejected:?}");
+    for key in ["denylist-source-range", "block-cidrs", "global-auth-url"] {
+        let (_, _, rejected) = of(json!({}), json!({key: "x"}));
+        assert!(rejected.len() == 1 && rejected[0].contains(key), "{key}: {rejected:?}");
+    }
+}

@@ -168,6 +168,8 @@ struct External {
     addresses: std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
     /// The latest lookup: what for, and when it started.
     asked: Option<(Vec<(String, String)>, tokio::time::Instant)>,
+    /// What the cluster needs now.
+    wanted: Vec<(String, String)>,
     running: bool,
     send: tokio::sync::mpsc::Sender<Lookups>,
     found: tokio::sync::mpsc::Receiver<Lookups>,
@@ -176,7 +178,7 @@ struct External {
 impl Default for External {
     fn default() -> Self {
         let (send, found) = tokio::sync::mpsc::channel(1);
-        Self { addresses: Default::default(), asked: None, running: false, send, found }
+        Self { addresses: Default::default(), asked: None, wanted: Vec::new(), running: false, send, found }
     }
 }
 
@@ -184,6 +186,7 @@ impl External {
     /// Start looking up `names` (`namespace/name`, DNS name) if they are new or were last
     /// looked up a while ago.
     fn look_up(&mut self, names: Vec<(String, String)>) {
+        self.wanted.clone_from(&names);
         self.addresses.retain(|id, _| names.iter().any(|(known, _)| known == id));
         let current = self.asked.as_ref().is_some_and(|(asked, at)| *asked == names && at.elapsed() < RESYNC);
         if self.running || current || names.is_empty() {
@@ -199,10 +202,10 @@ impl External {
     }
 
     /// Take the results of a lookup. A name that failed keeps its last addresses. Returns
-    /// whether anything changed.
+    /// whether anything changed, or names were added meanwhile.
     fn take(&mut self, lookups: Lookups) -> bool {
         self.running = false;
-        let mut changed = false;
+        let mut changed = self.asked.as_ref().is_some_and(|(asked, _)| *asked != self.wanted);
         for (id, addresses) in lookups {
             match addresses {
                 Ok(addresses) => changed |= self.addresses.insert(id, addresses.clone()) != Some(addresses),
@@ -233,7 +236,9 @@ fn may_be_a_backend(ip: &std::net::IpAddr) -> bool {
         std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
         std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
     };
-    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || link_local)
+    // Amazon's metadata service over IPv6 is in a private range.
+    let metadata = *ip == std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254));
+    !(metadata || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || link_local)
 }
 
 /// `items`' object named by `spec` (`namespace/name`).
@@ -321,7 +326,14 @@ impl Controller {
             let result = match cluster.refresh(&client, &changes).await {
                 Ok(()) => {
                     let names = crate::controller::compile::external_names(&cluster.ingresses, &cluster.services);
+                    let first = cluster.external.asked.is_none();
                     cluster.external.look_up(names);
+                    // A new replica waits a moment, not to start out without these backends.
+                    if first && cluster.external.running {
+                        if let Ok(Some(lookups)) = tokio::time::timeout(Duration::from_secs(2), cluster.external.found.recv()).await {
+                            cluster.external.take(lookups);
+                        }
+                    }
                     self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await
                 }
                 Err(err) => Err(err),
@@ -1165,11 +1177,15 @@ mod external_tests {
         assert!(external.running, "other names");
         let found = external.found.recv().await.unwrap();
         assert!(!external.take(found), "nothing changed, so nothing to compile");
+        external.look_up(names.clone());
+        external.look_up(names[1..].to_vec());
+        let found = external.found.recv().await.unwrap();
+        assert!(external.take(found), "names changed while they were looked up: look again");
     }
 
     #[tokio::test]
     async fn external_names_cannot_lead_into_the_gateway() {
-        for name in ["localhost", "127.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "::ffff:127.0.0.1", "fe80::1"] {
+        for name in ["localhost", "127.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "::ffff:127.0.0.1", "fe80::1", "fd00:ec2::254"] {
             assert_eq!(resolve(name).await, Ok(Vec::new()), "{name}");
         }
         for name in ["10.0.0.1", "192.0.2.1", "2001:db8::1", "fd00::1"] {

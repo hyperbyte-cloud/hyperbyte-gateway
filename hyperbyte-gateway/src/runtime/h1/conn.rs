@@ -23,10 +23,6 @@ use crate::plan::{self, InFlight, LimitSlot, NextUpstream, Plan};
 const HIGH_WATER: usize = 64 * 1024;
 /// A request head may not need more than this many buffered bytes.
 const MAX_HEAD_BUFFER: usize = MAX_LINE + MAX_HEADER_BLOCK + 2;
-/// nginx's `lingering_timeout` and `lingering_time`: how long a client that is still sending
-/// is read after its answer, without anything arriving and in all.
-const LINGER_IDLE: Duration = Duration::from_secs(5);
-const LINGER: Duration = Duration::from_secs(30);
 enum ReqBody {
     None,
     Length(u64),
@@ -342,7 +338,7 @@ impl Conn {
                 let idle = now - ex.last_up_io.max(ex.last_client_read);
                 let limit = ex.timeouts.read;
                 self.state = State::Tunnel(ex);
-                let ended = self.tunnel_ended.is_some_and(|since| now - since >= LINGER_IDLE);
+                let ended = self.tunnel_ended.is_some_and(|since| now - since >= self.opts.lingering_timeout);
                 if idle >= limit || ended {
                     Err(())
                 } else {
@@ -351,7 +347,7 @@ impl Conn {
             }
             State::Linger { since, last } => {
                 self.state = State::Linger { since, last };
-                if now - since >= LINGER || now - last >= LINGER_IDLE {
+                if now - since >= self.opts.lingering_time || now - last >= self.opts.lingering_timeout {
                     Err(())
                 } else {
                     Ok(true)
@@ -505,6 +501,10 @@ impl Conn {
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) if matches!(self.state, State::Tunnel(_)) => {
+                    self.c_eof = true;
+                    return Ok(true);
+                }
                 Err(_) => return Err(()),
             }
         }
@@ -1095,7 +1095,14 @@ impl Conn {
         }
         if ex.up_eof && ex.resp_in.is_empty() {
             match ex.resp {
-                RespBody::Close if ex.up_reset => return Err(()),
+                // Reset, or closed on a request it had not read: there is no telling whether
+                // this is all. Passed on without the mark that says so.
+                RespBody::Close if ex.up_reset || ex.write_failed => {
+                    ex.resp = RespBody::Done;
+                    ex.resp_keep_alive = false;
+                    ex.client_close = true;
+                    progress = true;
+                }
                 RespBody::Close => {
                     if ex.rechunk {
                         self.queue_client(CHUNK_END, now);
@@ -1277,6 +1284,8 @@ impl Conn {
         }
         if eof {
             drop(ex);
+            // The client may still be talking.
+            self.unread = true;
             self.state = State::Local { close: true };
             return Ok(true);
         }

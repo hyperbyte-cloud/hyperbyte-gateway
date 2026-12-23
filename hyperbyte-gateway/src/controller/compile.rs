@@ -184,6 +184,12 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
             rejected.push(msg);
         }
     }
+    // Not refused outright: that would take every host down.
+    for key in ["denylist-source-range", "block-cidrs", "block-user-agents", "block-referers", "global-auth-url"] {
+        if data.get(key).is_some_and(|v| !v.trim().is_empty()) {
+            rejected.push(format!("configmap key {key} is access control that is not supported; it has NO effect"));
+        }
+    }
     plan.underscores_in_headers = data.get("enable-underscores-in-headers").is_some_and(|v| truthy(v));
     if data.get("hsts").is_some_and(|v| truthy(v)) {
         let on = |key: &str, default: bool| data.get(key).map_or(default, |v| truthy(v));
@@ -239,7 +245,7 @@ fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) 
         rejected.push(format!("{}: {why}; answering 503 instead of serving it unprotected", object_name(&ing.metadata)));
         true
     };
-    match whitelist_of(ing) {
+    match whitelist_of(ing, view.config) {
         Ok(nets) => out.whitelist = nets,
         Err(why) => out.denied = deny(why),
     }
@@ -816,9 +822,11 @@ fn above_zero(value: Option<String>) -> Option<u32> {
 
 /// `whitelist-source-range`: CIDRs or single addresses. One bad entry is an error, as on
 /// ingress-nginx: guessing could lock users out or let everyone in.
-fn whitelist_of(ing: &Ingress) -> Result<Vec<ipnet::IpNet>, String> {
+/// The ConfigMap's applies to Ingresses without their own.
+fn whitelist_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Vec<ipnet::IpNet>, String> {
     let listed = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range")
-        .or_else(|| annotation(ing, "nginx.ingress.kubernetes.io/allowlist-source-range"));
+        .or_else(|| annotation(ing, "nginx.ingress.kubernetes.io/allowlist-source-range"))
+        .or_else(|| config?.data.as_ref()?.get("whitelist-source-range").cloned());
     let Some(raw) = listed else {
         return Ok(Vec::new());
     };
@@ -898,7 +906,7 @@ pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let name = ing.metadata.name.clone().unwrap_or_default();
     let auth = Arc::new(with_realm(auth, ing));
-    let denied = whitelist_of(ing).is_err();
+    let denied = whitelist_of(ing, None).is_err() || unsupported_access(ing).is_some();
     for host in &mut plan.hosts {
         for path in &mut host.paths {
             if path.namespace == namespace && path.ingress == name {
