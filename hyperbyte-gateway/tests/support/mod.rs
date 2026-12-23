@@ -42,7 +42,7 @@ fn reserve(port: u16) -> bool {
     }
     // Ports belong to the machine, whatever TMPDIR says.
     let dir = std::path::Path::new("/tmp/hyperbyte-gateway-test-ports");
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
     let file = std::fs::File::create(dir.join(port.to_string())).unwrap();
     if file.try_lock().is_err() {
         return false;
