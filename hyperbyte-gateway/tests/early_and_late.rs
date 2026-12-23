@@ -402,7 +402,10 @@ fn a_tunnels_client_gets_the_backends_last_message() {
         thread::spawn(move || while reader.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {});
         thread::sleep(Duration::from_millis(100));
         let _ = sock.write_all(&vec![b'z'; SIZE]);
-        let _ = sock.shutdown(Shutdown::Both);
+        // Not both ways: Linux resets a connection that is sent more after that, and what was
+        // written but not yet delivered is lost before the gateway sees it.
+        let _ = sock.shutdown(Shutdown::Write);
+        thread::sleep(Duration::from_secs(2));
     });
     let port = start_fast(plan(json!({}), addr));
     for round in 0..5 {
