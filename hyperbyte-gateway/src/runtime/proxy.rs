@@ -281,6 +281,8 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+        // Each attempt sends the body from the start.
+        ctx.body_bytes = 0;
         let plan = Arc::clone(&ctx.plan);
         let handle = plan
             .backends

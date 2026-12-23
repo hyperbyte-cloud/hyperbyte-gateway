@@ -576,3 +576,17 @@ fn a_partly_sent_upload_is_not_retried() {
         assert_eq!(resp.starts_with("HTTP/1.1 200"), retried, "{size}: {resp:?}");
     }
 }
+
+#[test]
+fn a_body_sent_again_counts_once_against_its_limit() {
+    let (addrs, stored) = dying_backend_and_another();
+    let mut plan = plan_for_ingresses(ingress("/", json!({"proxy-body-size": "30k"}), false), addrs[0]);
+    set_backend(&mut plan, BackendSet::new("x", addrs.to_vec(), LbPolicy::RoundRobin, Protocol::Http));
+    let port = start_pingora(plan);
+    let mut request = b"PUT /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4e20\r\n".to_vec();
+    request.resize(request.len() + 20_000, b'@');
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+    let resp = text(&exchange(port, &request, WAIT * 2));
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(*stored.lock().unwrap(), [20_000]);
+}

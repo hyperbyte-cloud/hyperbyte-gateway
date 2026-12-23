@@ -339,6 +339,11 @@ async fn http2_exchange(port: u16, request: Ask, answer: &mut Answer) -> Result<
         for (i, (pause, bytes)) in pieces.into_iter().enumerate() {
             tokio::time::sleep(pause).await;
             let mut bytes = bytes::Bytes::from(bytes);
+            if bytes.is_empty() && i + 1 == last {
+                // The end of the request in a frame of its own.
+                let _ = body.send_data(bytes, true);
+                return;
+            }
             while !bytes.is_empty() {
                 body.reserve_capacity(bytes.len());
                 // An answer may end the stream before all of it is sent.

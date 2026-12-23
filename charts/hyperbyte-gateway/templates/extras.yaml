@@ -60,7 +60,10 @@ spec:
       # renames them to exported_namespace and exported_service.
       honorLabels: true
 {{- end }}
-{{- if .Values.metrics.podMonitor.enabled }}
+{{- /* Values kept by `helm upgrade --reuse-values` from before 0.1.5 have neither of these. */}}
+{{- $podMonitor := .Values.metrics.podMonitor | default dict }}
+{{- $dashboard := .Values.metrics.dashboard | default dict }}
+{{- if $podMonitor.enabled }}
 ---
 # The data planes the controller creates for Gateways, wherever those are.
 apiVersion: monitoring.coreos.com/v1
@@ -70,7 +73,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "hbg.labels" . | nindent 4 }}
-    {{- with .Values.metrics.podMonitor.additionalLabels }}
+    {{- with $podMonitor.additionalLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
@@ -82,21 +85,21 @@ spec:
   podMetricsEndpoints:
     - port: health
       path: /metrics
-      interval: {{ .Values.metrics.podMonitor.interval }}
+      interval: {{ $podMonitor.interval | default "30s" }}
       honorLabels: true
 {{- end }}
-{{- if .Values.metrics.dashboard.enabled }}
+{{- if $dashboard.enabled }}
 ---
 # Loaded by Grafana's dashboard sidecar, as kube-prometheus-stack runs it.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ include "hbg.suffixed" (list . "dashboard") }}
-  namespace: {{ .Values.metrics.dashboard.namespace | default .Release.Namespace }}
+  namespace: {{ $dashboard.namespace | default .Release.Namespace }}
   labels:
     {{- include "hbg.labels" . | nindent 4 }}
-    {{- toYaml .Values.metrics.dashboard.labels | nindent 4 }}
-  {{- with .Values.metrics.dashboard.annotations }}
+    {{- toYaml ($dashboard.labels | default (dict "grafana_dashboard" "1")) | nindent 4 }}
+  {{- with $dashboard.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
