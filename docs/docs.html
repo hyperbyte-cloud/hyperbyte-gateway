@@ -469,7 +469,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <li>Gateway data planes have no Kubernetes API access and receive only their own Gateway's certificates. See <a href="#data-planes">Gateway data planes</a>.</li>
           <li>Containers run with a read-only root filesystem, no privilege escalation and all capabilities dropped except <code>NET_BIND_SERVICE</code>.</li>
           <li>Snippet annotations, the usual way to inject configuration into ingress-nginx, are refused.</li>
-          <li>Upstream TLS certificates are not verified unless <code>proxy-ssl-verify: "on"</code>, as on ingress-nginx.</li>
+          <li>Upstream TLS certificates are not verified unless <code>proxy-ssl-verify: "on"</code>.</li>
         </ul>
       </section>
 

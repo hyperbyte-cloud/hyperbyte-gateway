@@ -236,8 +236,15 @@ impl NextUpstream {
     }
 
     /// Whether an answer with `status` is a reason to ask another endpoint.
+    #[inline]
     pub fn status(&self, status: u16) -> bool {
-        self.statuses != 0 && RETRY_STATUSES.iter().position(|s| *s == status).is_some_and(|bit| self.statuses & 1 << bit != 0)
+        // Asked of every answer, and hardly ever set.
+        self.statuses != 0 && self.lists(status)
+    }
+
+    #[cold]
+    fn lists(&self, status: u16) -> bool {
+        RETRY_STATUSES.iter().position(|s| *s == status).is_some_and(|bit| self.statuses & 1 << bit != 0)
     }
 
     /// From here on an answer is taken whatever its status.

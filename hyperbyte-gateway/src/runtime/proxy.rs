@@ -398,13 +398,14 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn upstream_response_filter(&self, session: &mut Session, response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
-        let limit = path_rule(&ctx.plan, ctx).and_then(|r| r.proxy_buffer_size).unwrap_or(ctx.plan.proxy_buffer_size);
+        let rule = path_rule(&ctx.plan, ctx);
+        let limit = rule.and_then(|r| r.proxy_buffer_size).unwrap_or(ctx.plan.proxy_buffer_size);
+        let retry = rule.is_some_and(|r| r.next_upstream.status(response.status.as_u16()));
         if head_size(response) > limit {
             let what = format!("a response head of more than {limit} bytes (proxy-buffer-size)");
             return Err(Error::explain(pingora::ErrorType::InvalidHTTPHeader, what).into_up());
         }
-        let next = path_rule(&ctx.plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
-        if !next.status(response.status.as_u16()) || session.as_ref().retry_buffer_truncated() {
+        if !retry || session.as_ref().retry_buffer_truncated() {
             return Ok(());
         }
         self.note_attempt(ctx, false);
