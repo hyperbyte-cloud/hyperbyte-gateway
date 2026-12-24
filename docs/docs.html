@@ -143,7 +143,7 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
         <p>List what will not carry over, from manifests or from the live cluster:</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>hyperbyte-gateway audit -f k8s/manifests/     # or without -f to read the current cluster</code></pre>
         <p>Exit status <code>0</code> means everything carries over, <code>1</code> that some annotations are unsupported and will be ignored, and <code>2</code> that an Ingress would not be served, because of a snippet annotation or of access control that is not supported. See <a href="#audit">Audit</a>.</p>
-        <p>The audit only knows <code>nginx.ingress.kubernetes.io/*</code> annotations. Coming from Traefik or another controller, translate their features by hand: a Traefik <code>ipAllowList</code> middleware becomes <a href="#access-control"><code>whitelist-source-range</code></a>, a <code>rateLimit</code> middleware becomes <a href="#rate-limiting"><code>limit-rpm</code> or <code>limit-rps</code></a>.</p>
+        <p>The audit knows every <code>nginx.ingress.kubernetes.io/*</code> annotation of ingress-nginx and every key of its ConfigMap, and reports values that do nothing here as well. Coming from Traefik or another controller, translate their features by hand: a Traefik <code>ipAllowList</code> middleware becomes <a href="#access-control"><code>whitelist-source-range</code></a>, a <code>rateLimit</code> middleware becomes <a href="#rate-limiting"><code>limit-rpm</code> or <code>limit-rps</code></a>.</p>
 
         <h3>2. Run side by side</h3>
         <p>The controller selects Ingresses by the name of their class alone, in <code>ingressClassName</code> or in the older <code>kubernetes.io/ingress.class</code> annotation, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, which use either, so certificate renewals keep working. (0.1.5 and earlier need <code>--watch-ingress-without-class</code> for the annotation.)</p>
@@ -229,9 +229,9 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>proxy-send-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream send timeout.</td></tr>
             <tr><td><code>proxy-body-size</code></td><td>Size, default <code>1m</code>; <code>0</code> is unlimited</td><td>Larger request bodies get 413.</td></tr>
             <tr><td><code>proxy-buffer-size</code></td><td>Size, default <code>4k</code></td><td>Largest upstream response head accepted.</td></tr>
-            <tr><td><code>proxy-next-upstream</code></td><td><code>error</code>, <code>timeout</code>, <code>non_idempotent</code></td><td>When to retry the request on another endpoint. Status-code conditions such as <code>http_502</code> are not supported.</td></tr>
+            <tr><td><code>proxy-next-upstream</code></td><td><code>error</code>, <code>timeout</code>, <code>invalid_header</code>, <code>http_500</code>, <code>http_502</code>, <code>http_503</code>, <code>http_504</code>, <code>http_403</code>, <code>http_404</code>, <code>http_429</code>, <code>non_idempotent</code>, <code>off</code></td><td>When to send the request to another endpoint; <code>error timeout</code> by default. When none is left, the client gets the last answer.</td></tr>
             <tr><td><code>proxy-next-upstream-tries</code></td><td>Number</td><td>Most endpoints tried per request.</td></tr>
-            <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates.</td></tr>
+            <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates. Unlike ingress-nginx, which verifies only together with <code>proxy-ssl-secret</code>, <code>on</code> always verifies, against public CAs.</td></tr>
             <tr><td><code>backend-protocol</code></td><td><code>HTTP</code>, <code>HTTPS</code>, <code>GRPC</code>, <code>GRPCS</code></td><td>Protocol spoken to the backend.</td></tr>
             <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret with key <code>auth</code></td><td>Basic authentication. See <a href="#access-control">Allow lists and basic auth</a>.</td></tr>
             <tr><td><code>auth-realm</code></td><td>Text, default <code>ingress</code></td><td>The realm shown when the browser asks for a password.</td></tr>
@@ -244,7 +244,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>canary</code>, <code>canary-by-header</code>, <code>canary-by-header-value</code>, <code>canary-weight</code></td><td>As ingress-nginx</td><td>Splits traffic to a canary Ingress. See <a href="#traffic">Canary</a>.</td></tr>
             <tr><td><code>affinity</code>, <code>session-cookie-name</code>, <code>session-cookie-max-age</code></td><td><code>cookie</code>; name <code>INGRESSCOOKIE</code></td><td>Sticky sessions with a cookie.</td></tr>
             <tr><td><code>load-balance</code></td><td><code>round_robin</code> or <code>least_conn</code></td><td>Endpoint selection.</td></tr>
-            <tr><td><code>upstream-hash-by</code></td><td>nginx variable, for example <code>$request_uri</code></td><td>The same value goes to the same endpoint. When an endpoint comes or goes, only its share of the values moves: <code>$request_uri</code>, <code>$host</code> or <code>$remote_addr</code>.</td></tr>
+            <tr><td><code>upstream-hash-by</code></td><td>Text and nginx variables, for example <code>$cookie_user</code> or <code>$host$uri</code></td><td>The same value goes to the same endpoint. When an endpoint comes or goes, only its share of the values moves. Variables: <code>$request_uri</code>, <code>$uri</code>, <code>$args</code>, <code>$arg_…</code>, <code>$host</code>, <code>$http_host</code>, <code>$remote_addr</code>, <code>$binary_remote_addr</code>, <code>$scheme</code>, <code>$request_method</code>, <code>$http_…</code> and <code>$cookie_…</code>.</td></tr>
           </tbody>
         </table></div>
         <h3 id="rejected">Refused</h3>
@@ -405,12 +405,13 @@ spec:
         <h2>Audit</h2>
         <pre class="code"><button class="copy" type="button">Copy</button><code>hyperbyte-gateway audit -f k8s/manifests/                 # files or directories, multi-document YAML
 hyperbyte-gateway audit                                    # the current cluster
+hyperbyte-gateway audit --configmap ingress-nginx/ingress-nginx-controller   # and its global settings
 hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
         <table>
           <thead><tr><th>Exit status</th><th>Meaning</th></tr></thead>
           <tbody>
-            <tr><td><code>0</code></td><td>Every annotation carries over.</td></tr>
-            <tr><td><code>1</code></td><td>Some annotations are unsupported and will be ignored.</td></tr>
+            <tr><td><code>0</code></td><td>Everything carries over.</td></tr>
+            <tr><td><code>1</code></td><td>Some annotations, values or global settings are not supported and will be ignored.</td></tr>
             <tr><td><code>2</code></td><td>An Ingress would not be served because of a snippet annotation, or would answer 503 because of access control that is not supported.</td></tr>
             <tr><td><code>3</code></td><td>The audit itself failed, for example an unreadable file.</td></tr>
           </tbody>

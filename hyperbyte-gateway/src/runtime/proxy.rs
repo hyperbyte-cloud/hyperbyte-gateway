@@ -398,6 +398,11 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn upstream_response_filter(&self, session: &mut Session, response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
+        let limit = path_rule(&ctx.plan, ctx).and_then(|r| r.proxy_buffer_size).unwrap_or(ctx.plan.proxy_buffer_size);
+        if head_size(response) > limit {
+            let what = format!("a response head of more than {limit} bytes (proxy-buffer-size)");
+            return Err(Error::explain(pingora::ErrorType::InvalidHTTPHeader, what).into_up());
+        }
         let next = path_rule(&ctx.plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
         if !next.status(response.status.as_u16()) || session.as_ref().retry_buffer_truncated() {
             return Ok(());
@@ -831,6 +836,14 @@ fn hash_of(set: &crate::plan::BackendSet, session: &Session, ctx: &Ctx) -> Optio
         method: req.method.as_str(),
         headers: &headers,
     }))
+}
+
+/// Its size on an HTTP/1.1 connection: names, values, `: ` and line ends, and the status line.
+fn head_size(response: &ResponseHeader) -> usize {
+    let reason = response.get_reason_phrase().map_or(0, str::len);
+    "HTTP/1.1 200 \r\n\r\n".len()
+        + reason
+        + response.headers.iter().map(|(name, value)| name.as_str().len() + value.len() + 4).sum::<usize>()
 }
 
 /// An answer whose status `proxy-next-upstream` lists: not a failure, only not taken.

@@ -91,6 +91,12 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
         "load-balance" if !["", "round_robin", "least_conn"].contains(&value) => {
             ignored(format!("{value:?} is not supported; endpoints take turns (round_robin)"))
         }
+        // There it takes a `proxy-ssl-secret` with the CA; without one nothing is verified.
+        "proxy-ssl-verify" if ["on", "true"].iter().any(|on| value.eq_ignore_ascii_case(on)) => ignored(
+            "the backend's certificate has to be signed by a public CA; ingress-nginx verifies only with proxy-ssl-secret, \
+             which is not supported"
+                .into(),
+        ),
         "affinity" if value != "cookie" => ignored(format!("{value:?} is not supported; clients are not pinned to an endpoint")),
         "upstream-hash-by" => match HashKey::parse(value) {
             Err(what) if !value.is_empty() => ignored(format!("{what} is not supported; endpoints take turns (round_robin)")),
@@ -217,6 +223,7 @@ mod tests {
             ("upstream-hash-by", "$geoip_city", "$geoip_city is not supported"),
             ("backend-protocol", "FCGI", "plain HTTP"),
             ("load-balance", "ewma", "round_robin"),
+            ("proxy-ssl-verify", "on", "proxy-ssl-secret"),
             ("proxy-next-upstream", "error http_418", "http_418"),
             ("custom-http-errors", "404", "ignored"),
             ("a-new-one", "x", "ignored"),

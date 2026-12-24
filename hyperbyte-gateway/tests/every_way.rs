@@ -935,3 +935,22 @@ fn requests_are_spread_by_whatever_they_are_hashed_by() {
         assert_eq!(went.len(), 1, "{expr}: one client, one endpoint");
     }
 }
+
+/// `proxy-buffer-size` is what the head of an answer has to fit in; 4 KiB unless set.
+#[test]
+fn an_answer_whose_head_is_too_large_is_refused() {
+    for via in EVERY_WAY {
+        for (annotations, size, status) in [
+            (json!({}), 3_000, 200),
+            (json!({}), 6_000, 502),
+            (json!({"proxy-buffer-size": "16k"}), 6_000, 200),
+            (json!({"proxy-buffer-size": "16k"}), 20_000, 502),
+        ] {
+            let addr = backend(false, move |sock, _, _| {
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nX-Big: {}\r\nContent-Length: 2\r\n\r\nok", "x".repeat(size)).as_bytes());
+            });
+            let stack = Stack::start(plan_with(annotations.clone(), &[addr]));
+            assert_eq!(stack.get(via, "/").status(), status, "{via:?} {annotations}, a header of {size}");
+        }
+    }
+}
