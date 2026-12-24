@@ -127,7 +127,7 @@ spec:
                 command: ["sleep", "{{ .Values.preStopSleepSeconds }}"]
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: health
           livenessProbe:
             httpGet:

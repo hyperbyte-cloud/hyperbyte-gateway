@@ -78,7 +78,7 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/re
 kubectl apply -f https://gateway.hyperbyte.cloud/install.yaml
 ```
 
-Either way, the Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /healthz` on port 10254, which also serves Prometheus metrics at `/metrics`. The chart can add a ServiceMonitor and [a Grafana dashboard](https://gateway.hyperbyte.cloud/docs.html#observability).
+Either way, the Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /readyz` on port 10254 (200 once the first configuration is served) and liveness `GET /healthz`; the port also serves Prometheus metrics at `/metrics`. The chart can add a ServiceMonitor and [a Grafana dashboard](https://gateway.hyperbyte.cloud/docs.html#observability).
 
 On a cluster whose Service never receives an address (bare metal, kind), install a load balancer such as MetalLB. Until then, `--status-address` with an IP clients can open puts an address in Ingress status. Gateway data planes publish their own Service's address, so they need the load balancer. More than one replica can share the Service. Only the leader writes status.
 

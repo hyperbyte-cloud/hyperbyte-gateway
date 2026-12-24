@@ -424,7 +424,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <thead><tr><th>Endpoint on <code>:10254</code></th><th>Answers</th></tr></thead>
           <tbody>
             <tr><td><code>/healthz</code></td><td><code>200</code> while the process runs. Use it for liveness.</td></tr>
-            <tr><td><code>/readyz</code></td><td><code>200</code> once configured. A data plane answers <code>503</code> until its first snapshot arrives.</td></tr>
+            <tr><td><code>/readyz</code></td><td><code>200</code> once configured. Until the first configuration is served it answers <code>503</code>, so a rollout sends no traffic to a pod without routes. Use it for readiness.</td></tr>
             <tr><td><code>/metrics</code></td><td>Prometheus text.</td></tr>
           </tbody>
         </table>

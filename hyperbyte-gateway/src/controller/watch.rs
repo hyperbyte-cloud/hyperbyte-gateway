@@ -76,7 +76,7 @@ pub struct Controller {
     pub flags: Flags,
     pub plan: Arc<ArcSwap<Plan>>,
     pub leader: Arc<AtomicBool>,
-    /// Readiness: a data plane sets it once its first config is compiled and stored.
+    /// Readiness: set once the first config is compiled and stored.
     pub ready: Arc<AtomicBool>,
 }
 
@@ -493,6 +493,8 @@ impl Controller {
         compiled.plan.https_port = self.flags.https_port;
         reuse_handles(&self.plan.load(), &mut compiled.plan);
         self.plan.store(Arc::new(compiled.plan));
+        // Ready for good: if the API server goes away, what is served is still right.
+        self.ready.store(true, Ordering::Relaxed);
         crate::metrics::config_served(compiled.rejected.len());
         let mut report = compiled.gateway;
 
@@ -1226,7 +1228,7 @@ mod loop_tests {
             },
             plan: Arc::new(ArcSwap::from_pointee(Plan::empty())),
             leader: Arc::new(AtomicBool::new(true)),
-            ready: Arc::new(AtomicBool::new(true)),
+            ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1335,8 +1337,15 @@ mod loop_tests {
         run(&controller, config, SHORT);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(controller.plan.load().find_host("a").is_none());
+        assert!(!controller.ready.load(Ordering::Relaxed), "a rollout has to wait: this pod answers 404 to everyone");
         api.failing.lock().unwrap().clear();
         soon("the first config", Duration::from_secs(5), || controller.plan.load().find_host("a").is_some()).await;
+        soon("readiness", Duration::from_secs(1), || controller.ready.load(Ordering::Relaxed)).await;
+        // Nor does it stop being ready: what it serves is still good.
+        api.failing.lock().unwrap().insert("ingresses", Failure::Error);
+        api.change("ingresses", ingress("b"));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(controller.ready.load(Ordering::Relaxed));
     }
 
     /// Another replica takes over once the lease runs out, so this one has to step down then.

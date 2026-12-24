@@ -259,7 +259,7 @@ spec:
                 command: ["sleep", "5"]
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: health
           livenessProbe:
             httpGet:

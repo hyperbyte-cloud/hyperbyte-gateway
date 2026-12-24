@@ -11,7 +11,7 @@ use crate::metrics;
 
 pub struct Health {
     pub port: u16,
-    /// `/readyz` answers 200 once set. A data plane sets it when its first config arrives.
+    /// `/readyz` answers 200 once set: when the first config is served.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
     /// What is being served, for the metrics about backends and certificates.
     pub plan: Arc<arc_swap::ArcSwap<crate::plan::Plan>>,

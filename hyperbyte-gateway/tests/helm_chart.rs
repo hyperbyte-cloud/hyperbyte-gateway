@@ -358,6 +358,8 @@ fn container_ports_stay_consistent_across_args_ports_and_services() {
     assert_eq!(find(&docs, "Service", NAME).unwrap()["spec"]["ports"][0]["targetPort"], "http");
     assert_eq!(find(&docs, "Service", "hyperbyte-gateway-config").unwrap()["spec"]["ports"][0]["port"], 19000);
     assert_eq!(c["readinessProbe"]["httpGet"]["port"], "health");
+    assert_eq!(c["readinessProbe"]["httpGet"]["path"], "/readyz", "traffic only after the first config");
+    assert_eq!(c["livenessProbe"]["httpGet"]["path"], "/healthz", "waiting for the API server is no reason to restart");
 }
 
 #[test]

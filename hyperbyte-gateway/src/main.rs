@@ -345,8 +345,8 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    // A data plane is ready only once the controller has sent its config.
-    let ready = Arc::new(AtomicBool::new(args.static_mode || args.gateway.is_none()));
+    // Until the first config every host is answered with 404: a rollout must not send traffic.
+    let ready = Arc::new(AtomicBool::new(args.static_mode));
     let health = background_service("health", Health { port: args.healthz_port, ready: Arc::clone(&ready), plan: Arc::clone(&plan) });
     server.add_service(service);
     server.add_service(health);
