@@ -1087,6 +1087,9 @@ impl Conn {
                     ex.rechunk = true;
                 }
             }
+            // The answer has overtaken the upload, and may well be over before it: the client
+            // must not count on this connection for its next request.
+            ex.client_close |= !ex.req_done;
             ex.resp_keep_alive = rh.keep_alive;
             let head = client_head(ex, &rh, framing);
             drop(rh);

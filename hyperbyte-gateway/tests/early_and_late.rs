@@ -105,6 +105,38 @@ fn a_backends_early_answer_reaches_the_client() {
     }
 }
 
+/// The connection cannot be used again after such an answer, so the answer has to say so:
+/// otherwise the client's next request goes to a closed connection.
+#[test]
+fn an_answer_that_overtakes_its_upload_says_the_connection_ends() {
+    let early = backend(|mut sock, _| {
+        let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nnope");
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let after_all = backend(|mut sock, got| {
+        let (mut have, mut buf) = (got.len(), [0; 65536]);
+        while have < 1_000_000 {
+            match sock.read(&mut buf) {
+                Ok(n) if n > 0 => have += n,
+                _ => return,
+            }
+        }
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    for (addr, status, connection) in [(early, "401", "close"), (after_all, "200", "keep-alive")] {
+        let port = start_fast(plan(json!({"proxy-body-size": "0"}), addr));
+        let mut sock = client(port);
+        sock.write_all(&post(1_000_000)).unwrap();
+        sock.write_all(&[b'x'; 500_000]).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = sock.write_all(&[b'x'; 500_000]);
+        let mut resp = [0; 4096];
+        let n = sock.read(&mut resp).unwrap();
+        let resp = text(&resp[..n]);
+        assert!(resp.contains(status) && resp.contains(&format!("Connection: {connection}\r\n")), "{status}: {resp:?}");
+    }
+}
+
 #[test]
 fn a_refusal_reaches_a_client_that_is_still_sending() {
     let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
