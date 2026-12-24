@@ -463,3 +463,37 @@ fn invalid_values_are_rejected_at_install_time() {
         assert!(err.contains("schema") || err.contains("values don't meet"), "{set}: {err}");
     }
 }
+
+/// `helm upgrade --reuse-values` renders this chart with the values of the release before,
+/// new defaults left out. tests/values-0.1.3.yaml is that release's.
+#[test]
+fn the_values_of_an_older_release_still_render() {
+    if !helm() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("hb-chart-{}", std::process::id()));
+    let copied = Command::new("cp").arg("-r").arg(CHART).arg(&dir).status().unwrap();
+    assert!(copied.success());
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/values-0.1.3.yaml"), dir.join("values.yaml")).unwrap();
+    let render = |set: &[&str]| {
+        let mut cmd = Command::new("helm");
+        cmd.args(["template", "r"]).arg(&dir).args(["--namespace", "n"]);
+        for s in set {
+            cmd.args(["--set", s]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{set:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        serde_yaml::Deserializer::from_str(&text).map(|d| Value::deserialize(d).unwrap()).filter(|v| !v.is_null()).collect::<Vec<_>>()
+    };
+    let kinds = |docs: &[Value], kind: &str| docs.iter().filter(|d| d["kind"] == kind).count();
+    let plain = render(&[]);
+    assert_eq!((kinds(&plain, "Deployment"), kinds(&plain, "PodMonitor")), (1, 0));
+    let monitored = render(&["metrics.serviceMonitor.enabled=true", "metrics.podMonitor.enabled=true", "metrics.dashboard.enabled=true"]);
+    let monitor = monitored.iter().find(|d| d["kind"] == "PodMonitor").expect("a PodMonitor");
+    assert_eq!(monitor["spec"]["podMetricsEndpoints"][0]["interval"], "30s");
+    let dashboard =
+        monitored.iter().find(|d| d["kind"] == "ConfigMap" && !d["data"]["hyperbyte-gateway.json"].is_null()).expect("the dashboard");
+    assert_eq!(dashboard["metadata"]["labels"]["grafana_dashboard"], "1");
+    std::fs::remove_dir_all(dir).unwrap();
+}

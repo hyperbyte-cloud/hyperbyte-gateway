@@ -425,3 +425,242 @@ fn ingresses_may_reach_one_service_port_in_different_ways() {
     assert_eq!(used("/grpc"), ("shop/web/80/grpc".to_string(), Protocol::Grpc, LbPolicy::RoundRobin));
     assert_eq!(used("/least"), ("shop/web/80/least_conn".to_string(), Protocol::Http, LbPolicy::LeastConn));
 }
+
+/// What worked before a host's owner decided its certificate still does: Ingresses of one
+/// namespace may split a host's rule and certificate between them.
+#[test]
+fn one_namespace_may_list_a_certificate_apart_from_the_rule() {
+    use serde_json::json;
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let ingress = |namespace: &str, year: u32, host: &str, tls: serde_json::Value| -> Ingress {
+        obj(json!({
+            "metadata": {"name": format!("i{year}"), "namespace": namespace, "creationTimestamp": format!("{year}-01-01T00:00:00Z")},
+            "spec": {"ingressClassName": "nginx", "tls": tls, "rules": [{"host": host, "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}
+        }))
+    };
+    let tls = |host: &str, secret: &str| json!({"hosts": [host], "secretName": secret});
+    let secret = |namespace: &str, name: &str| -> Secret {
+        let (crt, key) = ca.issue_server(&[format!("{namespace}.{name}")]).unwrap();
+        let b64 = |pem: &[u8]| openssl::base64::encode_block(pem);
+        obj(json!({"metadata": {"name": name, "namespace": namespace}, "data": {"tls.crt": b64(&crt), "tls.key": b64(&key)}}))
+    };
+    let secrets = [secret("shop", "own"), secret("shop", "wild"), secret("other", "own")];
+    let served = |ingresses: &[Ingress], sni: &str| -> (Option<String>, Vec<String>) {
+        let view = ClusterView {
+            ingresses,
+            services: &[],
+            slices: &[],
+            secrets: &secrets,
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        let out = compile(&WatchConfig::default(), &view);
+        let name = out.plan.cert_for(sni).and_then(|cert| Some(cert.leaf.subject_alt_names()?.get(0)?.dnsname()?.to_string()));
+        (name, out.rejected)
+    };
+    let cases = [
+        (
+            "listed on a second Ingress",
+            vec![ingress("shop", 2025, "a.x", json!(null)), ingress("shop", 2026, "z.x", json!([tls("a.x", "own")]))],
+            "shop.own",
+        ),
+        ("names under the Ingress's wildcard rule", vec![ingress("shop", 2025, "*.x", json!([tls("a.x", "own")]))], "shop.own"),
+        (
+            "one of them with a certificate of its own",
+            vec![ingress("shop", 2025, "*.x", json!([tls("*.x", "wild"), tls("a.x", "own")]))],
+            "shop.own",
+        ),
+        ("a name written in capitals", vec![ingress("shop", 2025, "A.x", json!([tls("A.X", "own")]))], "shop.own"),
+        (
+            "the oldest rule's namespace, though another came later",
+            vec![
+                ingress("shop", 2024, "a.x", json!(null)),
+                ingress("other", 2025, "a.x", json!(null)),
+                ingress("shop", 2026, "z.x", json!([tls("a.x", "own")])),
+            ],
+            "shop.own",
+        ),
+        (
+            "its own certificate before the wildcard's, on another Ingress",
+            vec![
+                ingress("shop", 2024, "*.x", json!([tls("*.x", "wild")])),
+                ingress("shop", 2025, "a.x", json!([tls("*.x", "wild"), tls("a.x", "own")])),
+            ],
+            "shop.own",
+        ),
+        (
+            "another namespace's rule for the wildcard",
+            vec![ingress("other", 2025, "*.x", json!(null)), ingress("shop", 2026, "a.x", json!([tls("a.x", "own")]))],
+            "shop.own",
+        ),
+    ];
+    for (case, ingresses, want) in cases {
+        let (name, rejected) = served(&ingresses, "a.x");
+        assert_eq!(name.as_deref(), Some(want), "{case}");
+        assert!(rejected.is_empty(), "{case}: {rejected:?}");
+    }
+    // Nor does a newer Ingress of another namespace win over a certificate the owner lists
+    // apart, whichever of its Ingresses is older.
+    for (rule, listed) in [(2024, 2025), (2025, 2024)] {
+        let taken = [
+            ingress("shop", rule, "a.x", json!(null)),
+            ingress("shop", listed, "z.x", json!([tls("a.x", "own")])),
+            ingress("other", 2026, "a.x", json!([tls("a.x", "own")])),
+        ];
+        let (name, rejected) = served(&taken, "a.x");
+        assert_eq!(name.as_deref(), Some("shop.own"), "rule {rule}, listed {listed}");
+        assert!(rejected.len() == 1 && rejected[0].contains("other/"), "{rejected:?}");
+    }
+    // Another namespace's is not used, and says so.
+    let foreign = [ingress("shop", 2025, "a.x", json!(null)), ingress("other", 2026, "z.x", json!([tls("a.x", "own")]))];
+    let (name, rejected) = served(&foreign, "a.x");
+    assert_ne!(name.as_deref(), Some("other.own"));
+    assert!(rejected.len() == 1 && rejected[0].contains("a.x") && rejected[0].contains("shop"), "{rejected:?}");
+}
+
+/// A route may bring the listener's certificate to hosts that have none, no others.
+#[test]
+fn an_http_route_does_not_replace_an_ingresss_certificate() {
+    use hyperbyte_gateway::controller::gateway::{Gateway, GatewayClass, HTTPRoute};
+    use serde_json::json;
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let secret = |namespace: &str| -> Secret {
+        let (crt, key) = ca.issue_server(&[format!("{namespace}.owner")]).unwrap();
+        let b64 = |pem: &[u8]| openssl::base64::encode_block(pem);
+        obj(json!({"metadata": {"name": "cert", "namespace": namespace}, "data": {"tls.crt": b64(&crt), "tls.key": b64(&key)}}))
+    };
+    let ingress: Ingress = obj(json!({
+        "metadata": {"name": "web", "namespace": "shop"},
+        "spec": {"ingressClassName": "nginx", "tls": [{"hosts": ["a.x"], "secretName": "cert"}], "rules": [{"host": "a.x"}]}
+    }));
+    let class: GatewayClass = obj(json!({"metadata": {"name": "hb"}, "spec": {"controllerName": "hyperbyte.cloud/ingress"}}));
+    let gateway: Gateway = obj(json!({"metadata": {"name": "edge", "namespace": "gw"}, "spec": {"gatewayClassName": "hb", "listeners": [
+        {"name": "https", "port": 443, "protocol": "HTTPS", "tls": {"certificateRefs": [{"name": "cert"}]},
+         "allowedRoutes": {"namespaces": {"from": "All"}}}]}}));
+    let route: HTTPRoute = obj(json!({"metadata": {"name": "r", "namespace": "evil"}, "spec": {
+        "parentRefs": [{"name": "edge", "namespace": "gw"}], "hostnames": ["a.x", "b.x"],
+        "rules": [{"backendRefs": [{"name": "w", "port": 80}]}]}}));
+    let view = ClusterView {
+        ingresses: &[ingress],
+        services: &[],
+        slices: &[],
+        secrets: &[secret("shop"), secret("gw")],
+        config: None,
+        default_secret: None,
+        gateway_classes: &[class],
+        gateways: &[gateway],
+        http_routes: &[route],
+        grants: &[],
+        namespaces: &[],
+    };
+    let plan = compile(&WatchConfig::default(), &view).plan;
+    for (host, owner) in [("a.x", "shop.owner"), ("b.x", "gw.owner")] {
+        let cert = plan.certs.get(host).expect(host);
+        assert_eq!(cert.leaf.subject_alt_names().unwrap()[0].dnsname(), Some(owner), "{host}");
+    }
+}
+
+/// Ingresses `(namespace, created, rule host, tls)`, each with a certificate of its own in
+/// Secret `cert`; returns whose certificate (`<namespace>.owner`) answers for `sni`.
+fn certificate_owner(ingresses: &[(&str, &str, &str, serde_json::Value)], sni: &str) -> Option<String> {
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let mut objects: Vec<Ingress> = Vec::new();
+    let mut secrets: Vec<Secret> = Vec::new();
+    for (namespace, created, host, tls) in ingresses {
+        objects.push(obj(serde_json::json!({
+            "metadata": {"name": "web", "namespace": namespace, "creationTimestamp": created},
+            "spec": {"ingressClassName": "nginx", "tls": tls, "rules": [{"host": host, "http": {"paths": [
+                {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+            ]}}]}
+        })));
+        // Everyone's certificate names the host: anyone can sign one themselves.
+        let (crt, key) = ca.issue_server(&[format!("{namespace}.owner"), sni.to_string()]).unwrap();
+        let data = |pem: &[u8]| openssl::base64::encode_block(pem);
+        secrets.push(obj(serde_json::json!({
+            "metadata": {"name": "cert", "namespace": namespace}, "data": {"tls.crt": data(&crt), "tls.key": data(&key)}
+        })));
+    }
+    let view = ClusterView {
+        ingresses: &objects,
+        services: &[],
+        slices: &[],
+        secrets: &secrets,
+        config: None,
+        default_secret: None,
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    let cert = compile(&WatchConfig::default(), &view).plan.cert_for(sni)?;
+    let names = cert.leaf.subject_alt_names().unwrap();
+    names.iter().filter_map(|n| n.dnsname()).find_map(|n| n.strip_suffix(".owner").map(str::to_string))
+}
+
+#[test]
+fn a_hosts_certificate_comes_from_its_oldest_ingress() {
+    const OLD: &str = "2026-01-01T00:00:00Z";
+    const NEW: &str = "2026-02-01T00:00:00Z";
+    let tls = |host: &str| serde_json::json!([{"hosts": [host], "secretName": "cert"}]);
+    let shop = ("shop", OLD, "shop.example", tls("shop.example"));
+    for (case, other) in [
+        ("same host", ("evil", NEW, "shop.example", tls("shop.example"))),
+        ("a host it has no rule for", ("evil", NEW, "evil.example", tls("shop.example"))),
+        ("no hosts named", ("evil", NEW, "shop.example", serde_json::json!([{"secretName": "cert"}]))),
+        ("older, but without a rule for it", ("evil", "2025-01-01T00:00:00Z", "evil.example", tls("shop.example"))),
+    ] {
+        for order in [[shop.clone(), other.clone()], [other, shop.clone()]] {
+            assert_eq!(certificate_owner(&order, "shop.example").as_deref(), Some("shop"), "{case}");
+        }
+    }
+    // A wildcard's owner keeps the names under it that nobody has a rule for.
+    let wild = ("shop", OLD, "*.shop.example", tls("*.shop.example"));
+    let other = ("evil", NEW, "evil.example", tls("a.shop.example"));
+    assert_eq!(certificate_owner(&[wild, other], "a.shop.example").as_deref(), Some("shop"));
+    // Still served: a wildcard listed for a host under it, and a host without a rule or rival.
+    let listed = ("shop", OLD, "a.shop.example", tls("*.shop.example"));
+    assert_eq!(certificate_owner(&[listed], "a.shop.example").as_deref(), Some("shop"));
+    let extra = ("shop", OLD, "other.example", tls("shop.example"));
+    assert_eq!(certificate_owner(&[extra], "shop.example").as_deref(), Some("shop"));
+}
+
+/// `--default-ssl-certificate` answers for names without a certificate of their own.
+#[test]
+fn the_default_certificate_answers_for_unknown_names() {
+    use serde_json::json;
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let secret = |name: &str| -> Secret {
+        let (crt, key) = ca.issue_server(&[format!("{name}.owner")]).unwrap();
+        let b64 = |pem: &[u8]| openssl::base64::encode_block(pem);
+        obj(json!({"metadata": {"name": name, "namespace": "shop"}, "data": {"tls.crt": b64(&crt), "tls.key": b64(&key)}}))
+    };
+    let (own, default) = (secret("own"), secret("default"));
+    let view = ClusterView {
+        ingresses: &[obj(json!({
+            "metadata": {"name": "i", "namespace": "shop"},
+            "spec": {"ingressClassName": "nginx", "tls": [{"hosts": ["a"], "secretName": "own"}], "rules": [{"host": "a"}]}
+        }))],
+        services: &[],
+        slices: &[],
+        secrets: &[own],
+        config: None,
+        default_secret: Some(&default),
+        gateway_classes: &[],
+        gateways: &[],
+        http_routes: &[],
+        grants: &[],
+        namespaces: &[],
+    };
+    let plan = compile(&WatchConfig::default(), &view).plan;
+    for (name, owner) in [("a", "own.owner"), ("unknown", "default.owner"), ("", "default.owner")] {
+        let cert = plan.cert_for(name).unwrap();
+        assert_eq!(cert.leaf.subject_alt_names().unwrap()[0].dnsname(), Some(owner), "{name:?}");
+    }
+}

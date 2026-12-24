@@ -281,6 +281,8 @@ impl ProxyHttp for IngressProxy {
     }
 
     async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+        // Each attempt sends the body from the start.
+        ctx.body_bytes = 0;
         let plan = Arc::clone(&ctx.plan);
         let handle = plan
             .backends
@@ -322,6 +324,15 @@ impl ProxyHttp for IngressProxy {
         header(upstream_request, "X-Forwarded-Host", &host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
+        // ingress-nginx's own names for it, which applications behind it trust.
+        header(upstream_request, "X-Forwarded-Scheme", scheme)?;
+        header(upstream_request, "X-Scheme", scheme)?;
+        upstream_request.remove_header("x-original-forwarded-for");
+        upstream_request.remove_header("x-original-forwarded-host");
+        if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().protocol.h2()) {
+            // gRPC asks for it, and it is lost on the way from an HTTP/1.1 client.
+            header(upstream_request, "TE", "trailers")?;
+        }
 
         if let Some(rule) = path_rule(plan, ctx) {
             // ingress-nginx does not pass basic-auth credentials to the upstream.
@@ -383,10 +394,12 @@ impl ProxyHttp for IngressProxy {
     fn fail_to_connect(&self, session: &mut Session, _peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
         self.note_attempt(ctx, true);
         if is_timeout(&e) { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
-        if self.should_retry(session, ctx, true) {
+        // Pingora marks some of these for a retry itself; `proxy-next-upstream` decides.
+        let retry = self.should_retry(session, ctx, is_timeout(&e), false);
+        if retry {
             metrics::UPSTREAM_RETRIES.inc();
-            e.set_retry(true);
         }
+        e.set_retry(retry);
         e
     }
 
@@ -404,7 +417,12 @@ impl ProxyHttp for IngressProxy {
             if timeout { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
         }
         let mut e = e.more_context(format!("Peer: {peer}"));
-        if self.should_retry(session, ctx, timeout) {
+        if session.as_ref().retry_buffer_truncated() || session.response_written().is_some() {
+            // Pingora no longer has the start of the body: another backend would get the
+            // rest of it and take that for the whole. Or the client has some of the answer,
+            // and would get another backend's as the rest of it.
+            e.set_retry(false);
+        } else if self.should_retry(session, ctx, timeout, true) {
             metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         } else if !session.req_header().method.is_idempotent() {
@@ -500,7 +518,9 @@ impl IngressProxy {
         }
     }
 
-    fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool) -> bool {
+    /// `sent`: the backend may have some of the request. As in nginx, only then does it matter
+    /// whether the request can be repeated.
+    fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool, sent: bool) -> bool {
         let plan = &ctx.plan;
         let next = path_rule(plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
         let reason_ok = if timeout { next.timeout } else { next.error };
@@ -508,7 +528,7 @@ impl IngressProxy {
             return false;
         }
         let idem = session.req_header().method.is_idempotent();
-        if !idem && !next.non_idempotent {
+        if sent && !idem && !next.non_idempotent {
             return false;
         }
         let Some(handle) = plan.backends.get(&ctx.backend_id) else {

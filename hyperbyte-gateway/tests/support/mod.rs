@@ -10,21 +10,45 @@ use std::time::{Duration, Instant};
 
 use hyperbyte_gateway::plan::Plan;
 
+pub mod stack;
+
+/// Where [`free_port`] looks.
+pub const PORTS: std::ops::Range<u16> = 20_000..32_700;
+
 /// A port for a test server. Handed out from a per-process counter below the kernel's
 /// ephemeral range (32768+), so two servers in one test binary never get the same port
 /// and client sockets never occupy it. Engines bind with SO_REUSEPORT, which would
 /// otherwise let two of them share a port silently.
 pub fn free_port() -> u16 {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // 20000..32700: below the kernel's ephemeral range (32768+), which `bind(:0)` origins
+    // Below the kernel's ephemeral range (32768+), which `bind(:0)` origins
     // draw from; the start is spread by pid so concurrent test binaries rarely overlap.
     let offset = (std::process::id() as usize % 53) * 240;
     loop {
-        let port = (20_000 + (offset + NEXT.fetch_add(1, Ordering::SeqCst)) % 12_700) as u16;
-        if port_probe(port).is_some() {
+        let port = PORTS.start + ((offset + NEXT.fetch_add(1, Ordering::SeqCst)) % PORTS.len()) as u16;
+        if port_probe(port).is_some() && reserve(port) {
             return port;
         }
     }
+}
+
+/// Keep `port` from other test processes until this one exits. The gateway's listeners share
+/// ports (SO_REUSEPORT), so two processes on one port would answer each other's clients.
+fn reserve(port: u16) -> bool {
+    static HELD: Mutex<std::collections::BTreeMap<u16, std::fs::File>> = Mutex::new(std::collections::BTreeMap::new());
+    let mut held = HELD.lock().unwrap();
+    if held.contains_key(&port) {
+        return true;
+    }
+    // Ports belong to the machine, whatever TMPDIR says.
+    let dir = std::path::Path::new("/tmp/hyperbyte-gateway-test-ports");
+    std::fs::create_dir_all(dir).unwrap();
+    let file = std::fs::File::create(dir.join(port.to_string())).unwrap();
+    if file.try_lock().is_err() {
+        return false;
+    }
+    held.insert(port, file);
+    true
 }
 
 /// Claims `port` briefly to check it is free: bound with SO_REUSEADDR and never

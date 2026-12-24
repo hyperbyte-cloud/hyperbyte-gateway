@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -418,4 +418,175 @@ fn an_unusable_backends_share_is_500_on_both_engines() {
         let failed = (0..20).filter(|_| text(&exchange(port, &get("/", ""), WAIT)).starts_with("HTTP/1.1 500")).count();
         assert_eq!(failed, 5, "{engine}");
     }
+}
+
+/// Two backends: the first dies after reading some of the body. Returns their addresses and
+/// how many body bytes the second received.
+fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addrs = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+    let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&stored);
+    let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for listener in [first, second] {
+        let (seen, served) = (Arc::clone(&seen), Arc::clone(&served));
+        thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let dies = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
+                let (mut buf, mut got) = (vec![0; 65536], Vec::new());
+                while let Ok(n) = sock.read(&mut buf) {
+                    got.extend_from_slice(&buf[..n]);
+                    if n == 0 || dies && got.len() > 150_000 || got.ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                if !dies {
+                    seen.lock().unwrap().push(got.iter().filter(|b| **b == b'@').count());
+                    let _ = sock.write_all(OK2);
+                }
+            }
+        });
+    }
+    (addrs, stored)
+}
+
+/// Two backends' halves of an answer must not become one: once the client has some of it,
+/// the request cannot go elsewhere.
+#[test]
+fn an_answer_that_has_begun_is_not_continued_by_another_backend() {
+    for (kind, head, piece) in [
+        ("a length", "Content-Length: 100\r\n", None),
+        ("chunks", "Transfer-Encoding: chunked\r\n", Some("32\r\n")),
+        ("until it closes", "Connection: close\r\n", None),
+    ] {
+        let backend = |letter: u8, dies: bool| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                for mut sock in listener.incoming().flatten() {
+                    let _ = sock.read(&mut [0; 4096]);
+                    let mut half = piece.unwrap_or("").as_bytes().to_vec();
+                    half.extend_from_slice(&[letter; 50]);
+                    half.extend_from_slice(if piece.is_some() { b"\r\n" } else { b"" });
+                    let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\n{head}\r\n").as_bytes());
+                    let _ = sock.write_all(&half);
+                    thread::sleep(Duration::from_millis(200));
+                    if dies {
+                        socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+                        continue;
+                    }
+                    let _ = sock.write_all(&half);
+                    let _ = sock.write_all(if piece.is_some() { b"0\r\n\r\n" } else { b"" });
+                }
+            });
+            addr
+        };
+        let make = || hyperbyte_gateway::static_plan("a", "/", vec![backend(b'A', true), backend(b'B', false)], 443);
+        for (engine, port) in both_engines(make) {
+            let mut begun = 0;
+            for _ in 0..4 {
+                let resp = text(&exchange(port, &get("/", ""), WAIT));
+                let body = resp.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                assert!(!(body.contains("AA") && body.contains("BB")), "{engine}, {kind}: two answers in one: {body}");
+                if body.contains("AA") {
+                    begun += 1;
+                    assert!(!body.ends_with("0\r\n\r\n"), "{engine}, {kind}: half an answer marked complete: {body}");
+                }
+            }
+            assert!(begun > 0, "{engine}, {kind}: the failing backend was never asked");
+        }
+    }
+}
+
+/// A backend that answers without a length and hangs up during an upload: on Pingora too the
+/// client must not take what came for the whole.
+#[test]
+fn an_answer_cut_short_during_an_upload_is_not_complete() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 4096];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
+                if seen.starts_with(b"POST") {
+                    thread::sleep(Duration::from_millis(200));
+                    socket2::SockRef::from(&sock).set_linger(Some(Duration::ZERO)).unwrap();
+                }
+            });
+        }
+    });
+    let make = || plan_for_ingresses(ingress("/", json!({"proxy-body-size": "0"}), false), addr);
+    for (engine, port) in both_engines(make) {
+        for round in 0..5 {
+            let mut client = connect(port);
+            client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100000000\r\n\r\n").unwrap();
+            let mut sender = client.try_clone().unwrap();
+            let sending = thread::spawn(move || {
+                for _ in 0..300 {
+                    if sender.write_all(&[b'x'; 60_000]).is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            sending.join().unwrap();
+            let resp = text(&resp);
+            assert!(resp.contains("partial") && !resp.ends_with("0\r\n\r\n"), "{engine}, round {round}: {resp:?}");
+        }
+        // Without a body to wait for, the end of the connection is the end of the answer.
+        let resp = text(&exchange(port, &get("/", ""), WAIT));
+        assert!(resp.contains("partial") && resp.ends_with("0\r\n\r\n"), "{engine}: {resp:?}");
+    }
+}
+
+/// Pingora keeps 64 KB of a request body to send again. Past that a retry would send only
+/// what the client had left, and the backend would store the tail as the whole.
+#[test]
+fn a_partly_sent_upload_is_not_retried() {
+    for (size, retried) in [(400_000, false), (20_000, true)] {
+        let (addrs, stored) = dying_backend_and_another();
+        // The small one fails before any answer, when the backend stops reading.
+        let port = start_pingora(hyperbyte_gateway::static_plan("a", "/", addrs.to_vec(), 443));
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"PUT /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        for _ in 0..size / 10_000 {
+            let mut chunk = b"2710\r\n".to_vec();
+            chunk.resize(chunk.len() + 10_000, b'@');
+            chunk.extend_from_slice(b"\r\n");
+            if client.write_all(&chunk).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = client.write_all(b"0\r\n\r\n");
+        let resp = text(&read_until_quiet(&mut client));
+        let stored = stored.lock().unwrap().clone();
+        assert!(stored.iter().all(|n| *n == size), "{size} bytes sent, {stored:?} stored, answer {resp:?}");
+        assert_eq!(resp.starts_with("HTTP/1.1 200"), retried, "{size}: {resp:?}");
+    }
+}
+
+#[test]
+fn a_body_sent_again_counts_once_against_its_limit() {
+    let (addrs, stored) = dying_backend_and_another();
+    let mut plan = plan_for_ingresses(ingress("/", json!({"proxy-body-size": "30k"}), false), addrs[0]);
+    set_backend(&mut plan, BackendSet::new("x", addrs.to_vec(), LbPolicy::RoundRobin, Protocol::Http));
+    let port = start_pingora(plan);
+    let mut request = b"PUT /f HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4e20\r\n".to_vec();
+    request.resize(request.len() + 20_000, b'@');
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+    let resp = text(&exchange(port, &request, WAIT * 2));
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(*stored.lock().unwrap(), [20_000]);
 }

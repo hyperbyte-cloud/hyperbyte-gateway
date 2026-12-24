@@ -5,7 +5,7 @@ members = ["hyperbyte-gateway"]
 exclude = ["hyperbyte-gateway/vendor"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/hyperbyte-cloud/hyperbyte-gateway"
@@ -18,3 +18,4 @@ codegen-units = 1
 [patch.crates-io]
 pingora-core = { path = "hyperbyte-gateway/vendor/pingora-core" }
 pingora-runtime = { path = "hyperbyte-gateway/vendor/pingora-runtime" }
+pingora-proxy = { path = "hyperbyte-gateway/vendor/pingora-proxy" }

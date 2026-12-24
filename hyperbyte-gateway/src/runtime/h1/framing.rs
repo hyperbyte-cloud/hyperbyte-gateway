@@ -122,7 +122,15 @@ fn dropped_request_header(name: &str, upgrade: bool) -> bool {
         "x-forwarded-for",
         "x-forwarded-host",
     ];
-    const DROP_MORE: [&str; 2] = ["x-forwarded-port", "x-forwarded-proto"];
+    // The last two are what ingress-nginx calls the client's own values of others.
+    const DROP_MORE: [&str; 6] = [
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-scheme",
+        "x-forwarded-scheme",
+        "x-original-forwarded-for",
+        "x-original-forwarded-host",
+    ];
     (!upgrade && eq(name, "upgrade")) || DROP.iter().chain(DROP_MORE.iter()).any(|d| eq(name, d))
 }
 
@@ -168,6 +176,9 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
     }
     let method = req.method.ok_or(FramingError::BadRequest)?;
     let raw_target = req.path.ok_or(FramingError::BadRequest)?;
+    // As in nginx, a fragment is no part of the request. It is not sent on either: what the
+    // backend sees must be what the route was chosen for.
+    let raw_target = raw_target.split_once('#').map_or(raw_target, |(target, _)| target);
     let version = req.version.ok_or(FramingError::BadRequest)?;
 
     let mut host_header: Option<&str> = None;

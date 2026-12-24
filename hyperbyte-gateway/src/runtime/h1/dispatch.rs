@@ -255,6 +255,9 @@ fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>
         ("X-Forwarded-Host", req.host),
         ("X-Forwarded-Port", port),
         ("X-Forwarded-Proto", proto),
+        // ingress-nginx's own names for it, which applications behind it trust.
+        ("X-Forwarded-Scheme", proto),
+        ("X-Scheme", proto),
     ];
     write_head(req, target, rule, extra)
 }
@@ -309,6 +312,11 @@ fn write_head<'a>(req: &'a RequestHead<'_>, target: &str, rule: Option<&plan::Pa
                 .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v).into_owned()))
                 .collect();
             mods.apply(&mut owned);
+            // The forwarded headers are written after these; the route's own come first.
+            extra.retain(|(name, _)| {
+                let is = |other: &String| other.eq_ignore_ascii_case(name);
+                !name.starts_with("X-") || !(mods.remove.iter().any(is) || mods.set.iter().any(|(set, _)| is(set)))
+            });
             let headers: Vec<(&str, &[u8])> = host.iter().copied().chain(owned.iter().map(|(n, v)| (n.as_str(), v.as_bytes()))).collect();
             write_request_head(&mut head, req.method, target, &headers, &extra);
         }
