@@ -483,3 +483,52 @@ fn an_idle_tunnel_ends_and_a_busy_one_does_not() {
     let took = started.elapsed();
     assert!(took > Duration::from_millis(1000) && took < Duration::from_secs(5), "{took:?}");
 }
+
+/// A short read is taken to have emptied the socket. When the end came along with the data
+/// no further event says so, and waiting for one would wait for ever.
+#[test]
+fn an_end_that_comes_with_the_data_is_seen_at_once() {
+    let addr = backend(|mut sock, _| {
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nall of it");
+    });
+    let port = start_fast(plan(json!({}), addr));
+    let started = std::time::Instant::now();
+    for round in 0..300 {
+        let mut sock = client(port);
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).unwrap();
+        assert!(text(&resp).ends_with("9\r\nall of it\r\n0\r\n\r\n"), "round {round}: {:?}", text(&resp));
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?} for 300", started.elapsed());
+}
+
+#[test]
+fn what_comes_in_many_small_pieces_arrives_whole() {
+    let addr = backend(|mut sock, mut got| {
+        sock.set_nodelay(true).unwrap();
+        let mut buf = [0; 4096];
+        while got.len() < 3000 {
+            match sock.read(&mut buf) {
+                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+        }
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3000\r\nConnection: close\r\n\r\n");
+        for piece in got.chunks(1 + got[0] as usize % 7) {
+            let _ = sock.write_all(piece);
+        }
+    });
+    let port = start_fast(plan(json!({}), addr));
+    for round in 0..20u8 {
+        let body: Vec<u8> = (0..3000u32).map(|i| (i as u8).wrapping_mul(31).wrapping_add(round)).collect();
+        let mut sock = client(port);
+        sock.set_nodelay(true).unwrap();
+        for piece in [&b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 3000\r\n\r\n"[..], &body].concat().chunks(11) {
+            sock.write_all(piece).unwrap();
+        }
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200") && resp.ends_with(&body), "round {round}");
+    }
+}

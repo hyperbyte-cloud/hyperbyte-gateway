@@ -52,17 +52,18 @@ pub(super) fn run(plan: &ArcSwap<Plan>, port: u16, opts: &Arc<ServeOptions>) -> 
                 accept_pending = true;
                 continue;
             }
-            let readable = event.is_readable() || event.is_read_closed() || event.is_error();
+            let closed = event.is_read_closed() || event.is_error();
+            let readable = event.is_readable() || closed;
             let writable = event.is_writable() || event.is_write_closed() || event.is_error();
             let slot = match upstream_id(event.token()) {
-                Some(id) => match pool.on_event(id, readable, writable) {
+                Some(id) => match pool.on_event(id, readable, writable, closed) {
                     Some(owner) => owner,
                     None => continue,
                 },
                 None => {
                     let slot = event.token().0;
                     if let Some(conn) = conns.get_mut(slot) {
-                        conn.client_ready(readable, writable);
+                        conn.client_ready(readable, writable, closed);
                     }
                     slot
                 }

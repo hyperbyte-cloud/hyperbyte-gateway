@@ -227,6 +227,8 @@ pub(super) struct Conn {
     client_ip: IpAddr,
     local_ip: Option<IpAddr>,
     c_readable: bool,
+    /// The kernel has said that the client closed or broke.
+    c_closed: bool,
     c_writable: bool,
     /// The client of a tunnel sends no more.
     c_eof: bool,
@@ -273,6 +275,7 @@ impl Conn {
             client_ip: peer.ip(),
             local_ip,
             c_readable: true,
+            c_closed: false,
             c_writable: true,
             c_eof: false,
             tunnel_ended: None,
@@ -302,8 +305,9 @@ impl Conn {
     }
 
     /// Record readiness of the client's socket.
-    pub(super) fn client_ready(&mut self, readable: bool, writable: bool) {
+    pub(super) fn client_ready(&mut self, readable: bool, writable: bool, closed: bool) {
         self.c_readable |= readable;
+        self.c_closed |= closed;
         self.c_writable |= writable;
     }
 
@@ -497,6 +501,12 @@ impl Conn {
                 Ok(n) => {
                     self.inbuf.extend_from_slice(&scratch[..n]);
                     progress = true;
+                    if n < scratch.len() && !self.c_closed && !self.client.is_tls() {
+                        // The socket is empty: asking it again would only say so. What comes
+                        // next, the end included, raises an event of its own (epoll(7)).
+                        self.c_readable = false;
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.c_readable = false;
@@ -971,6 +981,10 @@ impl Conn {
                     ex.resp_in.extend_from_slice(&scratch[..n]);
                     ex.last_up_io = now;
                     progress = true;
+                    if n < scratch.len() && !up.closed {
+                        // As in `read_client`.
+                        up.readable = false;
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => up.readable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
