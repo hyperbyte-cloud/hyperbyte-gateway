@@ -147,8 +147,9 @@ enum HttpEngine {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// List Ingresses whose annotations will not behave as on ingress-nginx.
-    /// Exit status: 0 nothing to fix, 1 unsupported annotations, 2 rejected snippets.
+    /// List Ingresses whose annotations will not behave as on ingress-nginx, and its global
+    /// settings that will not. Exit status: 0 nothing to fix, 1 something is not supported,
+    /// 2 an Ingress would not be served.
     Audit(AuditArgs),
 }
 
@@ -164,6 +165,10 @@ struct AuditArgs {
     /// kubernetes.io/ingress.class annotation.
     #[arg(long)]
     watch_ingress_without_class: bool,
+    /// ingress-nginx's ConfigMap with its global settings (namespace/name), to check too. In
+    /// files, one with the name its chart gives it is found without this.
+    #[arg(long)]
+    configmap: Option<String>,
     #[arg(long, value_enum, default_value_t = AuditFormat::Text)]
     format: AuditFormat,
 }
@@ -195,17 +200,32 @@ fn run_audit(args: &AuditArgs) -> anyhow::Result<i32> {
     use hyperbyte_gateway::audit;
     let results = if args.files.is_empty() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let ingresses = runtime.block_on(async {
+        let (ingresses, config) = runtime.block_on(async {
             let client = kube::Client::try_default().await?;
-            let api: kube::Api<k8s_openapi::api::networking::v1::Ingress> = kube::Api::all(client);
-            anyhow::Ok(api.list(&kube::api::ListParams::default()).await?.items)
+            let api: kube::Api<k8s_openapi::api::networking::v1::Ingress> = kube::Api::all(client.clone());
+            let ingresses = api.list(&kube::api::ListParams::default()).await?.items;
+            let config = match &args.configmap {
+                Some(spec) => {
+                    let (ns, name) = spec.split_once('/').ok_or_else(|| anyhow::anyhow!("expected namespace/name, got {spec}"))?;
+                    Some(kube::Api::<k8s_openapi::api::core::v1::ConfigMap>::namespaced(client, ns).get(name).await?)
+                }
+                None => None,
+            };
+            anyhow::Ok((ingresses, config))
         })?;
-        audit::audit_ingresses(&ingresses, &args.ingress_class, args.watch_ingress_without_class)
+        let mut results = audit::audit_ingresses(&ingresses, &args.ingress_class, args.watch_ingress_without_class);
+        results.extend(config.as_ref().map(audit::report_configmap));
+        results
     } else {
         let mut results = Vec::new();
         for file in yaml_files(&args.files)? {
             let text = std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
-            results.extend(audit::audit_documents(&text, &args.ingress_class, args.watch_ingress_without_class)?);
+            results.extend(audit::audit_documents(
+                &text,
+                &args.ingress_class,
+                args.watch_ingress_without_class,
+                args.configmap.as_deref(),
+            )?);
         }
         results
     };

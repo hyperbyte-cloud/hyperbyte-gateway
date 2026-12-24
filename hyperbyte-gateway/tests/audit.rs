@@ -40,7 +40,7 @@ spec:
 
 #[test]
 fn audit_documents_reads_multi_doc_yaml() {
-    let results = audit_documents(MANIFESTS, "nginx", false).unwrap();
+    let results = audit_documents(MANIFESTS, "nginx", false, None).unwrap();
     let names: Vec<&str> = results.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, vec!["shop/login", "shop/legacy", "shop/clean"]);
     assert_eq!(results[0].1.len(), 1, "only auth-url; ssl-redirect is enforced");
@@ -51,7 +51,7 @@ fn audit_documents_reads_multi_doc_yaml() {
 #[test]
 fn audit_skips_other_classes() {
     let other = MANIFESTS.replace("ingressClassName: nginx", "ingressClassName: traefik");
-    assert!(audit_documents(&other, "nginx", false).unwrap().is_empty());
+    assert!(audit_documents(&other, "nginx", false, None).unwrap().is_empty());
 }
 
 fn run_audit(yaml: &str) -> (i32, String) {
@@ -91,8 +91,29 @@ fn lists_are_looked_into() {
     let list = format!("kind: List\nitems:\n{}- kind: Service\n  metadata: {{name: s}}\n", item("  kind: Ingress\n"));
     let api = format!("kind: IngressList\nitems:\n{}", item(""));
     for yaml in [list, api] {
-        let results = audit_documents(&yaml, "nginx", false).unwrap();
+        let results = audit_documents(&yaml, "nginx", false, None).unwrap();
         assert_eq!(results.len(), 1, "{yaml}");
         assert_eq!(results[0].1.len(), 1, "{yaml}");
     }
+}
+
+/// The global settings are where a migration goes wrong without anyone noticing.
+#[test]
+fn the_controllers_configmap_is_checked_too() {
+    let config = |name: &str| {
+        format!(
+            "kind: ConfigMap\nmetadata: {{name: {name}, namespace: infra}}\ndata: {{proxy-body-size: 8m, use-forwarded-headers: 'true'}}\n"
+        )
+    };
+    let found = |yaml: &str, which| audit_documents(yaml, "nginx", false, which).unwrap();
+    let usual = found(&config("ingress-nginx-controller"), None);
+    assert_eq!(usual.len(), 1);
+    assert_eq!(usual[0].0, "ConfigMap infra/ingress-nginx-controller");
+    assert_eq!(usual[0].1.iter().map(|f| f.annotation.as_str()).collect::<Vec<_>>(), ["use-forwarded-headers"]);
+    assert!(found(&config("an-app"), None).is_empty(), "somebody else's");
+    assert_eq!(found(&config("mine"), Some("infra/mine")).len(), 1);
+    assert!(found(&config("mine"), Some("other/mine")).is_empty());
+    let (code, text) = run_audit(&config("ingress-nginx-controller"));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("NO effect") && text.contains("0 Ingresses checked"), "{text}");
 }

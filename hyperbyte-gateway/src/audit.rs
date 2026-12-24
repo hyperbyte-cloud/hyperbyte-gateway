@@ -1,9 +1,10 @@
 //! `hyperbyte-gateway audit`: list the Ingresses that will not behave as on ingress-nginx.
 
+use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::api::networking::v1::Ingress;
 use serde::{Deserialize, Serialize};
 
-use crate::controller::annotations::{Finding, Support};
+use crate::controller::annotations::{audit_configmap, Finding, Support};
 use crate::controller::events::reportable;
 use crate::controller::WatchConfig;
 
@@ -25,9 +26,28 @@ fn report_one(ing: &Ingress, cfg: &WatchConfig) -> Option<(String, Vec<Finding>)
     Some((name, reportable(ing, cfg)))
 }
 
+/// What the controller's ConfigMap is called when ingress-nginx is installed from its chart
+/// or its manifests, now and in earlier versions.
+const USUAL_CONFIGMAPS: [&str; 2] = ["ingress-nginx-controller", "nginx-configuration"];
+
+const CONFIGMAP: &str = "ConfigMap ";
+
+/// The global settings in `config`, for a report.
+pub fn report_configmap(config: &ConfigMap) -> (String, Vec<Finding>) {
+    let meta = &config.metadata;
+    let name = format!("{CONFIGMAP}{}/{}", meta.namespace.as_deref().unwrap_or("default"), meta.name.as_deref().unwrap_or(""));
+    (name, audit_configmap(config))
+}
+
 /// Every Ingress in a multi-document YAML stream that this controller would serve, with
-/// its findings (empty when it carries over unchanged). Other kinds are ignored.
-pub fn audit_documents(yaml: &str, class: &str, without_class: bool) -> anyhow::Result<Vec<(String, Vec<Finding>)>> {
+/// its findings (empty when it carries over unchanged). So with ingress-nginx's ConfigMap:
+/// `configmap` (`namespace/name`), or what has one of its usual names. Other kinds are ignored.
+pub fn audit_documents(
+    yaml: &str,
+    class: &str,
+    without_class: bool,
+    configmap: Option<&str>,
+) -> anyhow::Result<Vec<(String, Vec<Finding>)>> {
     let cfg = config(class, without_class);
     let mut out = Vec::new();
     for doc in serde_yaml::Deserializer::from_str(yaml) {
@@ -39,6 +59,18 @@ pub fn audit_documents(yaml: &str, class: &str, without_class: bool) -> anyhow::
             Some("IngressList") => (value.get("items").and_then(|i| i.as_sequence()).cloned().unwrap_or_default(), true),
             _ => (vec![value], false),
         };
+        for item in items.iter().filter(|item| kind(item).as_deref() == Some("ConfigMap")) {
+            let config: ConfigMap = serde_json::from_value(serde_json::to_value(item)?)?;
+            let (name, namespace) = (config.metadata.name.as_deref().unwrap_or(""), config.metadata.namespace.as_deref());
+            let wanted = match configmap.map(|spec| spec.split_once('/').unwrap_or(("", spec))) {
+                // A manifest may leave the namespace to whoever applies it.
+                Some((ns, n)) => n == name && namespace.is_none_or(|have| ns.is_empty() || have == ns),
+                None => USUAL_CONFIGMAPS.contains(&name),
+            };
+            if wanted {
+                out.push(report_configmap(&config));
+            }
+        }
         for item in items.iter().filter(|item| implied || kind(item).as_deref() == Some("Ingress")) {
             let ing: Ingress = serde_json::from_value(serde_json::to_value(item)?)?;
             out.extend(report_one(&ing, &cfg));
@@ -79,6 +111,10 @@ pub fn render_text(results: &[(String, Vec<Finding>)]) -> String {
             };
             out.push_str(&format!("{name}  {}  {support}  {}\n", f.annotation, f.message));
         }
+    }
+    let (configs, results): (Vec<_>, Vec<_>) = results.iter().partition(|(name, _)| name.starts_with(CONFIGMAP));
+    for (name, findings) in configs {
+        out.push_str(&format!("{name} checked, {} settings need attention.\n", findings.len()));
     }
     let affected = results.iter().filter(|(_, f)| !f.is_empty()).count();
     out.push_str(&format!(
