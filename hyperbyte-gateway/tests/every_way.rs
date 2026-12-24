@@ -31,7 +31,7 @@ fn plan_with(annotations: serde_json::Value, endpoints: &[SocketAddr]) -> Plan {
     let plan = plan(&[("/", annotations)], endpoints[0]);
     for handle in plan.backends.values() {
         let set = handle.set.load();
-        handle.set.store(Arc::new(BackendSet::new("x", endpoints.to_vec(), set.policy, set.protocol)));
+        handle.set.store(Arc::new(BackendSet::new("x", endpoints.to_vec(), set.policy.clone(), set.protocol)));
     }
     plan
 }
@@ -841,5 +841,97 @@ fn each_name_gets_its_certificate_with_its_chain() {
             assert_eq!(shown, names, "{via:?} {asked:?}");
             assert_eq!(chain, 2, "{via:?} {asked:?}: clients need the issuer to trust it");
         }
+    }
+}
+
+/// Answers every request with `answer`, after reading all of it.
+fn answers(answer: &'static [u8]) -> SocketAddr {
+    backend(false, move |sock, head, got| {
+        if read_body(sock, &head, got).is_some() {
+            let _ = sock.write_all(answer);
+        }
+    })
+}
+
+/// `proxy-next-upstream` with statuses: another endpoint is asked, and when there is none
+/// left the client gets the backend's own answer, not one of ours.
+#[test]
+fn a_status_can_be_reason_to_ask_another_endpoint() {
+    const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy";
+    const NONSENSE: &[u8] = b"nonsense\r\n\r\n";
+    for via in EVERY_WAY {
+        for (method, annotations, bad, status) in [
+            ("GET", json!({"proxy-next-upstream": "error http_503"}), BUSY, 200),
+            ("GET", json!({"proxy-next-upstream": "http_502 http_503"}), BUSY, 200),
+            ("GET", json!({"proxy-next-upstream": "error http_502"}), BUSY, 503),
+            ("GET", json!({}), BUSY, 503),
+            ("GET", json!({"proxy-next-upstream": "http_503", "proxy-next-upstream-tries": "1"}), BUSY, 503),
+            // It has the request: only what may be repeated is.
+            ("POST", json!({"proxy-next-upstream": "http_503"}), BUSY, 503),
+            ("POST", json!({"proxy-next-upstream": "http_503 non_idempotent"}), BUSY, 200),
+            ("PUT", json!({"proxy-next-upstream": "http_503"}), BUSY, 200),
+            ("GET", json!({"proxy-next-upstream": "error timeout"}), NONSENSE, 502),
+            ("GET", json!({"proxy-next-upstream": "invalid_header"}), NONSENSE, 200),
+        ] {
+            let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+            let stack = Stack::start(plan_with(annotations.clone(), &[answers(bad), origin.addr()]));
+            let ask = || {
+                let ask = Ask::new(method, "/");
+                stack.ask(via, if method == "GET" { ask } else { ask.body(vec![b'@'; 30_000]) })
+            };
+            let mut got = [ask(), ask()];
+            got.sort_unstable_by_key(|answer| answer.status());
+            assert_eq!([got[0].status(), got[1].status()], [200, status], "{via:?} {method} {annotations}");
+            if status == 503 {
+                assert_eq!(got[1].text(), "busy", "{via:?} {method} {annotations}");
+            } else if status == 200 && method != "GET" {
+                assert_eq!(origin.received().iter().filter(|b| **b == b'@').count(), 60_000, "{via:?} {method}");
+            }
+        }
+        let stack = Stack::start(plan_with(json!({"proxy-next-upstream": "error http_503"}), &[answers(BUSY), answers(BUSY)]));
+        let answer = stack.get(via, "/");
+        assert_eq!((answer.status(), answer.text().as_str()), (503, "busy"), "{via:?}: nobody left to ask");
+    }
+}
+
+/// `upstream-hash-by` takes any mix of text and variables. The same value goes to the same
+/// endpoint however the client connects, and what is not in it makes no difference.
+#[test]
+fn requests_are_spread_by_whatever_they_are_hashed_by() {
+    let endpoints: Vec<SocketAddr> = (0..5)
+        .map(|i| {
+            backend(false, move |sock, _, _| {
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{i}").as_bytes());
+            })
+        })
+        .collect();
+    // Requests by number: what the value is made of comes from `key`, the rest from `other`.
+    type Make = fn(usize, usize) -> Ask;
+    let cases: [(&str, Make); 9] = [
+        ("$request_uri", |key, other| Ask::new("GET", &format!("/p?q={key}")).header("X-Other", &other.to_string())),
+        ("$uri", |key, other| Ask::new("GET", &format!("/p{key}?q={other}"))),
+        ("$args", |key, other| Ask::new("GET", &format!("/p{other}?q={key}"))),
+        ("$arg_user", |key, other| Ask::new("GET", &format!("/p?x={other}&user={key}"))),
+        ("$cookie_user", |key, other| Ask::new("GET", "/").header("Cookie", &format!("x={other}; user={key}"))),
+        ("$http_x_user", |key, other| Ask::new("GET", &format!("/{other}")).header("X-User", &key.to_string())),
+        ("${uri}-$http_x_user", |key, other| Ask::new("GET", &format!("/p?{other}")).header("X-User", &key.to_string())),
+        ("$request_method$uri", |key, _| Ask::new("GET", &format!("/{key}"))),
+        ("tenant-$host-$cookie_user", |key, other| Ask::new("GET", &format!("/{other}")).header("Cookie", &format!("user={key}"))),
+    ];
+    for (expr, make) in cases {
+        let stack = Stack::start(plan_with(json!({"upstream-hash-by": expr}), &endpoints));
+        let mut used = std::collections::BTreeSet::new();
+        for key in 0..12 {
+            let went: std::collections::BTreeSet<String> =
+                EVERY_WAY.iter().flat_map(|via| (0..3).map(|other| stack.ask(*via, make(key, other)).text())).collect();
+            assert_eq!(went.len(), 1, "{expr}, value {key}: one endpoint for all");
+            used.extend(went);
+        }
+        assert!(used.len() > 1, "{expr}: spread over endpoints");
+    }
+    for expr in ["$remote_addr", "$binary_remote_addr", "$scheme"] {
+        let stack = Stack::start(plan_with(json!({"upstream-hash-by": expr}), &endpoints));
+        let went: std::collections::BTreeSet<String> = (0..10).map(|i| stack.get(Via::H2, &format!("/{i}")).text()).collect();
+        assert_eq!(went.len(), 1, "{expr}: one client, one endpoint");
     }
 }

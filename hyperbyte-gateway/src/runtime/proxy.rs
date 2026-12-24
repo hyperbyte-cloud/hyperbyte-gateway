@@ -309,7 +309,7 @@ impl ProxyHttp for IngressProxy {
             .cloned()
             .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, format!("unknown backend {}", ctx.backend_id)))?;
         let set = handle.set.load();
-        let choice = choose_endpoint(&set, session, &ctx.host, &ctx.remote, &ctx.tried, ctx.sticky).ok_or_else(|| {
+        let choice = choose_endpoint(&set, hash_of(&set, session, ctx).as_deref(), &ctx.tried, ctx.sticky).ok_or_else(|| {
             Error::explain(pingora::ErrorType::HTTPStatus(if set.endpoints.is_empty() { 503 } else { 502 }), "no endpoint left to try")
         })?;
         ctx.addr = Some(choice.addr);
@@ -397,6 +397,20 @@ impl ProxyHttp for IngressProxy {
         Ok(())
     }
 
+    async fn upstream_response_filter(&self, session: &mut Session, response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
+        let next = path_rule(&ctx.plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
+        if !next.status(response.status.as_u16()) || session.as_ref().retry_buffer_truncated() {
+            return Ok(());
+        }
+        self.note_attempt(ctx, false);
+        if self.should_retry(session, ctx, true, true) {
+            return Err(Error::explain(ELSEWHERE, format!("status {}", response.status)));
+        }
+        // Nobody is left to ask, so this answer it is.
+        ctx.tried.pop();
+        Ok(())
+    }
+
     async fn response_filter(&self, session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
         ctx.header_took = ctx.header_took.or(ctx.sent_at.map(|at| at.elapsed()));
         add_ours(upstream_response, session, ctx)?;
@@ -410,7 +424,7 @@ impl ProxyHttp for IngressProxy {
         self.note_attempt(ctx, true);
         if is_timeout(&e) { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
         // Pingora marks some of these for a retry itself; `proxy-next-upstream` decides.
-        let retry = self.should_retry(session, ctx, is_timeout(&e), false);
+        let retry = self.should_retry(session, ctx, reason_to_retry(&e, ctx), false);
         if retry {
             metrics::UPSTREAM_RETRIES.inc();
         }
@@ -426,6 +440,12 @@ impl ProxyHttp for IngressProxy {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        if *e.etype() == ELSEWHERE {
+            metrics::UPSTREAM_RETRIES.inc();
+            let mut e = e;
+            e.set_retry(true);
+            return e;
+        }
         if *e.esource() == pingora::ErrorSource::Downstream {
             // The client left, or fell silent. That says nothing about the backend.
             self.note_attempt(ctx, false);
@@ -444,7 +464,7 @@ impl ProxyHttp for IngressProxy {
             // rest of it and take that for the whole. Or the client has some of the answer,
             // and would get another backend's as the rest of it.
             e.set_retry(false);
-        } else if self.should_retry(session, ctx, timeout, true) {
+        } else if self.should_retry(session, ctx, reason_to_retry(&e, ctx), true) {
             metrics::UPSTREAM_RETRIES.inc();
             e.set_retry(true);
         } else if !session.req_header().method.is_idempotent() {
@@ -552,10 +572,9 @@ impl IngressProxy {
 
     /// `sent`: the backend may have some of the request. As in nginx, only then does it matter
     /// whether the request can be repeated.
-    fn should_retry(&self, session: &Session, ctx: &Ctx, timeout: bool, sent: bool) -> bool {
+    fn should_retry(&self, session: &Session, ctx: &Ctx, reason_ok: bool, sent: bool) -> bool {
         let plan = &ctx.plan;
         let next = path_rule(plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
-        let reason_ok = if timeout { next.timeout } else { next.error };
         if !reason_ok {
             return false;
         }
@@ -793,6 +812,37 @@ fn cookie_addr(session: &Session, name: &str) -> Option<SocketAddr> {
 
 fn response_status(session: &Session) -> Option<u16> {
     session.response_written().map(|resp| resp.status.as_u16())
+}
+
+/// The same bytes as the HTTP/1 engine hashes, so both send a request to the same endpoint.
+fn hash_of(set: &crate::plan::BackendSet, session: &Session, ctx: &Ctx) -> Option<Vec<u8>> {
+    let crate::plan::LbPolicy::Hash(key) = &set.policy else {
+        return None;
+    };
+    let req = session.req_header();
+    let headers: Vec<(&str, &str)> = req.headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
+    Some(key.material(&crate::plan::HashInput {
+        target: &raw_target(session),
+        path: &ctx.path,
+        query: &ctx.query,
+        host: &ctx.host,
+        client: &ctx.remote,
+        secure: is_https(session, ctx),
+        method: req.method.as_str(),
+        headers: &headers,
+    }))
+}
+
+/// An answer whose status `proxy-next-upstream` lists: not a failure, only not taken.
+const ELSEWHERE: pingora::ErrorType = pingora::ErrorType::Custom("another endpoint");
+
+fn reason_to_retry(err: &Error, ctx: &Ctx) -> bool {
+    let next = path_rule(&ctx.plan, ctx).map(|r| r.next_upstream).unwrap_or_default();
+    match err.etype() {
+        pingora::ErrorType::InvalidHTTPHeader => next.invalid_header,
+        _ if is_timeout(err) => next.timeout,
+        _ => next.error,
+    }
 }
 
 fn is_timeout(err: &Error) -> bool {

@@ -15,6 +15,8 @@ use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::x509::X509;
 use regex::Regex;
 
+pub use crate::hash::{HashInput, HashKey};
+
 /// Process-wide clock origin so health windows stay comparable across threads.
 pub fn mono_ms() -> u64 {
     static START: OnceCell<Instant> = OnceCell::new();
@@ -200,29 +202,11 @@ fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LbPolicy {
     RoundRobin,
     LeastConn,
     Hash(HashKey),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashKey {
-    RequestUri,
-    Host,
-    RemoteAddr,
-}
-
-impl HashKey {
-    pub fn parse(expr: &str) -> Option<Self> {
-        match expr.trim() {
-            "$request_uri" | "$uri" => Some(Self::RequestUri),
-            "$host" | "$http_host" => Some(Self::Host),
-            "$remote_addr" => Some(Self::RemoteAddr),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,9 +214,16 @@ pub struct NextUpstream {
     pub error: bool,
     pub timeout: bool,
     pub non_idempotent: bool,
+    /// `invalid_header`: the answer cannot be made sense of.
+    pub invalid_header: bool,
+    /// `http_503` and the like, as bits of [`RETRY_STATUSES`].
+    statuses: u8,
     /// `proxy-next-upstream-tries`: attempts in total, first one included. 0 means one per endpoint.
     pub tries: u32,
 }
+
+/// The statuses nginx knows in `proxy_next_upstream`.
+const RETRY_STATUSES: [u16; 7] = [500, 502, 503, 504, 403, 404, 429];
 
 /// ingress-nginx default for `proxy-next-upstream-tries`.
 pub const DEFAULT_NEXT_UPSTREAM_TRIES: u32 = 3;
@@ -243,28 +234,60 @@ impl NextUpstream {
         let cap = if self.tries == 0 { endpoints } else { self.tries as usize };
         attempts < cap.min(endpoints.max(1))
     }
+
+    /// Whether an answer with `status` is a reason to ask another endpoint.
+    pub fn status(&self, status: u16) -> bool {
+        self.statuses != 0 && RETRY_STATUSES.iter().position(|s| *s == status).is_some_and(|bit| self.statuses & 1 << bit != 0)
+    }
+
+    /// From here on an answer is taken whatever its status.
+    pub fn accept_any_status(&mut self) {
+        self.statuses = 0;
+    }
+
+    /// One attempt, whatever comes of it.
+    pub fn never() -> Self {
+        Self { error: false, timeout: false, tries: 1, ..Self::default() }
+    }
 }
 
 impl Default for NextUpstream {
     fn default() -> Self {
-        Self { error: true, timeout: true, non_idempotent: false, tries: DEFAULT_NEXT_UPSTREAM_TRIES }
+        Self { error: true, timeout: true, non_idempotent: false, invalid_header: false, statuses: 0, tries: DEFAULT_NEXT_UPSTREAM_TRIES }
     }
 }
 
 impl NextUpstream {
+    /// What is not known is left out; [`Self::unknown`] names it.
     pub fn parse(value: &str) -> Self {
-        let mut out = Self { error: false, timeout: false, non_idempotent: false, tries: DEFAULT_NEXT_UPSTREAM_TRIES };
-        for part in value.split(|c: char| c.is_whitespace() || c == ',') {
-            match part.trim() {
+        let mut out = Self { error: false, timeout: false, ..Self::default() };
+        for word in words(value) {
+            match word {
                 "error" => out.error = true,
                 "timeout" => out.timeout = true,
                 "non_idempotent" => out.non_idempotent = true,
-                "" => {}
-                _ => {}
+                "invalid_header" => out.invalid_header = true,
+                "off" => return Self { tries: out.tries, ..Self::never() },
+                _ => out.statuses |= status_bit(word).unwrap_or(0),
             }
         }
         out
     }
+
+    /// The words in `value` that nginx does not have. (`updating` is about its cache.)
+    pub fn unknown(value: &str) -> Vec<&str> {
+        let known = ["error", "timeout", "non_idempotent", "invalid_header", "updating", "off"];
+        words(value).filter(|word| !known.contains(word) && status_bit(word).is_none()).collect()
+    }
+}
+
+fn words(value: &str) -> impl Iterator<Item = &str> {
+    value.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty())
+}
+
+fn status_bit(word: &str) -> Option<u8> {
+    let status: u16 = word.strip_prefix("http_")?.parse().ok()?;
+    RETRY_STATUSES.iter().position(|s| *s == status).map(|bit| 1 << bit)
 }
 
 #[derive(Clone)]
@@ -998,7 +1021,7 @@ impl BackendSet {
         if pool.is_empty() {
             return None;
         }
-        let index = match self.policy {
+        let index = match &self.policy {
             LbPolicy::LeastConn => {
                 // Start somewhere else each time, so endpoints that tie take turns.
                 let mut pool = pool;
@@ -1704,7 +1727,7 @@ mod tests {
     fn hashing_moves_only_the_keys_of_what_changed() {
         let addrs: Vec<SocketAddr> = (1..=10).map(|i| SocketAddr::from(([10, 0, 0, i], 80))).collect();
         let pick = |addrs: &[SocketAddr], key: u32| {
-            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(HashKey::RemoteAddr), Protocol::Http);
+            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(HashKey::parse("$remote_addr").unwrap()), Protocol::Http);
             addrs[set.select(Some(&key.to_be_bytes()), &[], None).unwrap()]
         };
         let before: Vec<SocketAddr> = (0..2000).map(|key| pick(&addrs, key)).collect();

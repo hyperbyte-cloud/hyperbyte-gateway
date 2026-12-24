@@ -418,7 +418,7 @@ fn ingresses_may_reach_one_service_port_in_different_ways() {
     let used = |path: &str| {
         let hit = hyperbyte_gateway::plan::match_request(&plan, "x.example", path).unwrap();
         let set = plan.backends[&hit.backend_id].set.load();
-        (hit.backend_id, set.protocol, set.policy)
+        (hit.backend_id, set.protocol, set.policy.clone())
     };
     use hyperbyte_gateway::plan::Protocol;
     assert_eq!(used("/plain"), ("shop/web/80".to_string(), Protocol::Http, LbPolicy::RoundRobin));

@@ -338,7 +338,7 @@ fn both_engines(make: impl Fn() -> Plan) -> [(&'static str, u16); 2] {
 
 fn set_backend(plan: &mut Plan, set: BackendSet) {
     for handle in plan.backends.values_mut() {
-        handle.set.store(Arc::new(BackendSet::new("x", set.endpoints.iter().map(|e| e.addr).collect(), set.policy, set.protocol)));
+        handle.set.store(Arc::new(BackendSet::new("x", set.endpoints.iter().map(|e| e.addr).collect(), set.policy.clone(), set.protocol)));
     }
 }
 
@@ -370,12 +370,12 @@ fn a_handed_off_request_is_limited_once() {
 #[test]
 fn hashing_by_client_or_host_is_the_same_on_both_engines() {
     use hyperbyte_gateway::plan::HashKey;
-    for key in [HashKey::RemoteAddr, HashKey::Host, HashKey::RequestUri] {
+    for key in ["$remote_addr", "$host", "$request_uri"].map(|expr| HashKey::parse(expr).unwrap()) {
         let origins: Vec<_> = (0..5).map(|_| RecordingOrigin::start(vec![OK2.to_vec()])).collect();
         let addrs: Vec<_> = origins.iter().map(|o| o.addr()).collect();
         let make = || {
             let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![addrs[0]], 443);
-            set_backend(&mut plan, BackendSet::new("x", addrs.clone(), LbPolicy::Hash(key), Protocol::Http));
+            set_backend(&mut plan, BackendSet::new("x", addrs.clone(), LbPolicy::Hash(key.clone()), Protocol::Http));
             plan
         };
         for (_, port) in both_engines(make) {

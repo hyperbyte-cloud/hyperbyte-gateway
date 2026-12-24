@@ -109,6 +109,32 @@ impl Exchange {
         self.out.len() - self.out_pos >= HIGH_WATER
     }
 
+    /// Whether another endpoint may be sent this request: one that never got a byte cannot
+    /// have acted on it, and otherwise it has to be repeatable. All of it must still be here.
+    fn may_be_resent(&self) -> bool {
+        !self.sent || self.repeatable && self.replayable && self.req_done
+    }
+
+    /// An endpoint not tried yet, while `proxy-next-upstream-tries` allows one.
+    fn next_endpoint(&self, plan: &Plan) -> Option<(SocketAddr, Option<InFlight>)> {
+        let set = plan.backends.get(self.backend.as_str())?.set.load();
+        if !self.next_upstream.allows(self.tried.len(), set.endpoints.len()) {
+            return None;
+        }
+        set.select(None, &self.tried, None).map(|i| (set.endpoints[i].addr, set.track(i)))
+    }
+
+    /// The endpoint in use failed, which counts against it for others too.
+    fn note_failure(&self, plan: &Plan) {
+        let (Peer::Tcp(addr), Some(handle)) = (self.peer, plan.backends.get(self.backend.as_str())) else {
+            return;
+        };
+        let set = handle.set.load();
+        if let Some(index) = set.endpoints.iter().position(|ep| ep.addr == addr) {
+            set.note_failure(index);
+        }
+    }
+
     /// The backend's response head arrived. Pingora's own records cover a handoff.
     fn answered(&mut self, status: u16, now: Instant) {
         if self.peer != Peer::Handoff {
@@ -737,7 +763,7 @@ impl Conn {
                     inflight: None,
                     metrics,
                     timeouts,
-                    next_upstream: NextUpstream { error: false, timeout: false, non_idempotent: false, tries: 1 },
+                    next_upstream: NextUpstream::never(),
                     body_limit,
                     head_limit,
                     backend: String::new(),
@@ -854,14 +880,18 @@ impl Conn {
                 self.state = State::Tunnel(ex);
                 return Ok(true);
             }
-            Err(()) if ex.started => return Err(()),
-            // The upstream closed before a response head: a connection error.
-            Err(()) if ex.up_eof => return self.upstream_failed(ex, registry, pool, now, plan, Failure::Error),
-            // An invalid response head is not retried (`invalid_header` is not in the nginx default).
-            Err(()) => {
-                self.drop_upstream(pool);
-                return self.fail(ex, 502);
+            Ok(RespStep::Elsewhere) => {
+                let Some(next) = ex.next_endpoint(plan) else {
+                    // Nobody is left to ask, so this answer it is.
+                    ex.next_upstream.accept_any_status();
+                    self.state = State::Proxy(ex);
+                    return Ok(true);
+                };
+                self.leave_upstream(&mut ex, pool);
+                return self.go_to(next, ex, registry, pool, now, plan);
             }
+            Err(_) if ex.started => return Err(()),
+            Err(why) => return self.upstream_failed(ex, registry, pool, now, plan, why),
         }
         if matches!(ex.resp, RespBody::Done) {
             self.release_upstream(&mut ex, pool, now);
@@ -1037,18 +1067,22 @@ impl Conn {
     }
 
     /// Parse the response head and move body bytes to the client buffer.
-    fn relay_response(&mut self, ex: &mut Exchange, now: Instant) -> Result<RespStep, ()> {
+    fn relay_response(&mut self, ex: &mut Exchange, now: Instant) -> Result<RespStep, Failure> {
         let mut progress = false;
         while matches!(ex.resp, RespBody::Head) {
             let method = if ex.head_method { "HEAD" } else { "GET" };
-            let parsed = parse_response(&ex.resp_in, method, ex.head_limit).map_err(|_| ())?;
+            let parsed = parse_response(&ex.resp_in, method, ex.head_limit).map_err(|_| Failure::Nonsense)?;
             let Some(rh) = parsed else {
                 if ex.up_eof {
-                    return Err(());
+                    // Closed before a response head: a connection error.
+                    return Err(Failure::Error);
                 }
                 return Ok(RespStep::Continue(progress));
             };
             let (head_len, status) = (rh.head_len, rh.status);
+            if ex.next_upstream.status(status) && ex.may_be_resent() {
+                return Ok(RespStep::Elsewhere);
+            }
             if (100..200).contains(&rh.status) && rh.status != 101 {
                 ex.resp_in.drain(..head_len);
                 progress = true;
@@ -1056,7 +1090,7 @@ impl Conn {
             }
             if rh.status == 101 {
                 if !ex.upgrade {
-                    return Err(());
+                    return Err(Failure::Nonsense);
                 }
                 let head = client_head(ex, &rh, HeadFraming::Upgrade);
                 drop(rh);
@@ -1115,7 +1149,7 @@ impl Conn {
                     }
                 }
                 RespBody::Chunked(decoder) => {
-                    let (used, chunk) = decoder.feed(&ex.resp_in).map_err(|_| ())?;
+                    let (used, chunk) = decoder.feed(&ex.resp_in).map_err(|_| Failure::Nonsense)?;
                     if let Chunk::Data(data) = &chunk {
                         ex.bytes_out += data.len() as u64;
                     }
@@ -1219,14 +1253,7 @@ impl Conn {
         // The upstream may have acted on a request it was sent before it closed, so once any
         // byte is out only a repeatable request is replayed (as nginx's non_idempotent rule).
         let stale = why == Failure::Error && ex.reused && ex.replayable && ex.resp_in.is_empty() && (ex.repeatable || !ex.sent);
-        self.drop_upstream(pool);
-        ex.out_pos = 0;
-        ex.up_eof = false;
-        ex.up_reset = false;
-        ex.write_failed = false;
-        ex.resp_in.clear();
-        ex.reused = false;
-        ex.connect_start = None;
+        self.leave_upstream(&mut ex, pool);
         if stale {
             // A pooled connection the upstream had already closed: replay once on a fresh one.
             ex.fresh = true;
@@ -1243,29 +1270,44 @@ impl Conn {
         }
         let status = if why == Failure::Timeout { 504 } else { 502 };
         if why == Failure::Timeout { &metrics::UPSTREAM_TIMEOUTS } else { &metrics::UPSTREAM_ERRORS }.inc();
-        let Peer::Tcp(addr) = ex.peer else {
-            return self.fail(ex, status);
-        };
-        let Some(handle) = plan.backends.get(ex.backend.as_str()) else {
-            return self.fail(ex, status);
-        };
-        let set = handle.set.load();
-        if let Some(index) = set.endpoints.iter().position(|ep| ep.addr == addr) {
-            set.note_failure(index);
+        if why != Failure::Nonsense {
+            ex.note_failure(plan);
         }
         let reason_ok = match why {
             Failure::Error => ex.next_upstream.error,
             Failure::Timeout => ex.next_upstream.timeout,
+            Failure::Nonsense => ex.next_upstream.invalid_header,
         };
-        // An endpoint that never got a byte cannot have acted on the request, and all of it is
-        // still here.
-        let resend = !ex.sent || ex.repeatable && ex.replayable && ex.req_done;
-        let retry = reason_ok && resend && ex.next_upstream.allows(ex.tried.len(), set.endpoints.len());
-        let next = if retry { set.select(None, &ex.tried, None).map(|i| (set.endpoints[i].addr, set.track(i))) } else { None };
-        drop(set);
-        let Some((next, inflight)) = next else {
-            return self.fail(ex, status);
-        };
+        // Asked only if it is wanted: choosing an endpoint takes its turn.
+        let next = if reason_ok && ex.may_be_resent() { ex.next_endpoint(plan) } else { None };
+        match next {
+            Some(next) => self.go_to(next, ex, registry, pool, now, plan),
+            None => self.fail(ex, status),
+        }
+    }
+
+    /// Give up the connection to this endpoint and what came over it, to send the request again.
+    fn leave_upstream(&mut self, ex: &mut Exchange, pool: &mut Pool) {
+        self.drop_upstream(pool);
+        ex.out_pos = 0;
+        ex.up_eof = false;
+        ex.up_reset = false;
+        ex.write_failed = false;
+        ex.resp_in.clear();
+        ex.reused = false;
+        ex.connect_start = None;
+    }
+
+    /// Send the request to another endpoint.
+    fn go_to(
+        &mut self,
+        (next, inflight): (SocketAddr, Option<InFlight>),
+        mut ex: Box<Exchange>,
+        registry: &Registry,
+        pool: &mut Pool,
+        now: Instant,
+        plan: &Plan,
+    ) -> Alive {
         metrics::UPSTREAM_RETRIES.inc();
         ex.peer = Peer::Tcp(next);
         ex.inflight = inflight;
@@ -1351,6 +1393,8 @@ impl Conn {
 
 enum RespStep {
     Continue(bool),
+    /// The answer's status is a reason to ask another endpoint.
+    Elsewhere,
     Upgrade,
 }
 
@@ -1360,6 +1404,8 @@ enum Failure {
     Error,
     /// `proxy-connect-timeout`, `proxy-send-timeout` or `proxy-read-timeout` before a response head.
     Timeout,
+    /// What came is no response head.
+    Nonsense,
 }
 
 enum HeadFraming {

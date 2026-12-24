@@ -1,43 +1,19 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use crate::plan::{BackendSet, HashKey, InFlight, Protocol};
+use crate::plan::{BackendSet, InFlight, Protocol};
 
 pub struct PeerChoice {
     pub addr: SocketAddr,
     pub inflight: Option<InFlight>,
 }
 
-/// `client` is the client's address without its port: the same client keeps its endpoint.
-pub fn choose_endpoint(
-    set: &BackendSet,
-    session: &Session,
-    host: &str,
-    client: &str,
-    tried: &[SocketAddr],
-    sticky: Option<SocketAddr>,
-) -> Option<PeerChoice> {
-    let key = hash_material(set, session, host, client);
-    let index = set.select(key.as_deref(), tried, sticky)?;
+/// `hash`: what the request is hashed by, if the set asks for it.
+pub fn choose_endpoint(set: &BackendSet, hash: Option<&[u8]>, tried: &[SocketAddr], sticky: Option<SocketAddr>) -> Option<PeerChoice> {
+    let index = set.select(hash, tried, sticky)?;
     Some(PeerChoice { addr: set.endpoints[index].addr, inflight: set.track(index) })
-}
-
-/// The same bytes as the HTTP/1 engine hashes, so both send a client to the same endpoint.
-fn hash_material(set: &BackendSet, session: &Session, host: &str, client: &str) -> Option<Vec<u8>> {
-    let key = match set.policy {
-        crate::plan::LbPolicy::Hash(key) => key,
-        _ => return None,
-    };
-    let uri = &session.req_header().uri;
-    let bytes = match key {
-        HashKey::RequestUri => uri.path_and_query().map_or("/", |pq| pq.as_str()).as_bytes().to_vec(),
-        HashKey::Host => host.as_bytes().to_vec(),
-        HashKey::RemoteAddr => client.as_bytes().to_vec(),
-    };
-    Some(bytes)
 }
 
 pub fn build_peer(
