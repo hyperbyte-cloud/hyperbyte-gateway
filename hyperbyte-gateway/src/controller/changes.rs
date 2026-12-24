@@ -36,6 +36,9 @@ pub enum Kind {
     Namespace = 1 << 8,
 }
 
+/// Every kind's bit.
+pub const ALL_KINDS: u32 = (1 << 9) - 1;
+
 #[derive(Default)]
 pub struct Changes {
     stale: AtomicU32,

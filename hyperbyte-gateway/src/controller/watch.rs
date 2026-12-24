@@ -14,7 +14,7 @@ use kube::Client;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
-use crate::controller::changes::{Changes, Kind};
+use crate::controller::changes::{Changes, Kind, ALL_KINDS};
 use crate::controller::compile::{compile, ClusterView, WatchConfig};
 use crate::controller::events;
 use crate::controller::gateway::{self, Gateway, GatewayClass, GatewayReport, HTTPRoute, ReferenceGrant};
@@ -87,20 +87,70 @@ impl BackgroundService for Controller {
             self.run_dataplane(shutdown).await;
             return;
         }
-        let client = match Client::try_default().await {
-            Ok(client) => client,
+        let config = match kube::Config::infer().await {
+            Ok(config) => config,
             Err(err) => {
                 log::error!("kubernetes client unavailable: {err}");
                 return;
             }
         };
-        self.run_controller(client, shutdown).await;
+        self.run_controller(config, PATIENCE, shutdown).await;
     }
 }
 
 /// Reconcile at least this often, for what no event announces: drift in provisioned
 /// objects, status written by others.
 const RESYNC: Duration = Duration::from_secs(30);
+
+/// How long the API server may stay silent before its connection counts as dead. The client
+/// itself would wait for ever.
+#[derive(Clone, Copy)]
+struct Patience {
+    request: Duration,
+    watch: Duration,
+}
+
+/// A watch hears at least a bookmark about once a minute.
+const PATIENCE: Patience = Patience { request: Duration::from_secs(20), watch: Duration::from_secs(120) };
+
+/// A client that gives up on a connection that says nothing for `silence`.
+fn impatient(config: &kube::Config, silence: Duration) -> Result<Client, kube::Error> {
+    let mut config = config.clone();
+    config.connect_timeout = Some(Duration::from_secs(10));
+    config.read_timeout = Some(silence);
+    // Counted from the request, not from when its connection was last used.
+    config.reset_reader_on_write = true;
+    Client::try_from(config)
+}
+
+/// Whether this replica leads, and since when it has not been able to say so.
+#[derive(Default)]
+struct Leadership {
+    renewed: Option<tokio::time::Instant>,
+}
+
+impl Leadership {
+    /// Take the result of a renewal at `now`. Another replica leads once the lease has run
+    /// out, so one that could not be renewed for that long is over.
+    fn after(&mut self, controller: &Controller, renewal: Result<bool, anyhow::Error>, now: tokio::time::Instant) -> bool {
+        let leader = match renewal {
+            Ok(leader) => {
+                self.renewed = Some(now);
+                leader
+            }
+            Err(err) => {
+                log::warn!("lease: {err:#}");
+                controller.leader.load(Ordering::Relaxed) && self.renewed.is_some_and(|at| now.duration_since(at) < LEASE)
+            }
+        };
+        controller.leader.store(leader, Ordering::Relaxed);
+        crate::metrics::set_leader(leader);
+        leader
+    }
+}
+
+/// How long a lease holds without being renewed.
+const LEASE: Duration = Duration::from_secs(15);
 
 /// The cluster as last listed. Each kind is listed again only once it has changed.
 #[derive(Default)]
@@ -116,6 +166,8 @@ struct Cluster {
     grants: Vec<ReferenceGrant>,
     namespaces: Vec<Namespace>,
     external: External,
+    /// The kinds that were listed at least once, as their bits.
+    listed: u32,
 }
 
 /// List `into`'s kind again if it changed. On failure it stays marked and keeps its items.
@@ -144,21 +196,39 @@ where
 }
 
 impl Cluster {
+    /// List what changed. One kind that fails does not keep the others from being listed.
+    /// Whether every kind has been listed by now is for [`Cluster::complete`] to say.
     async fn refresh(&mut self, client: &Client, changes: &Changes) -> Result<(), anyhow::Error> {
-        refresh(client, changes, Kind::Ingress, false, &mut self.ingresses).await?;
-        refresh(client, changes, Kind::Service, false, &mut self.services).await?;
-        refresh(client, changes, Kind::EndpointSlice, false, &mut self.slices).await?;
-        refresh(client, changes, Kind::Secret, false, &mut self.secrets).await?;
+        let mut result = Ok(());
+        macro_rules! refresh {
+            ($($kind:ident $optional:literal $into:ident),* $(,)?) => {$(
+                match refresh(client, changes, Kind::$kind, $optional, &mut self.$into).await {
+                    Ok(()) => self.listed |= Kind::$kind as u32,
+                    Err(err) if result.is_ok() => result = Err(err),
+                    Err(err) => log::warn!("{err:#}"),
+                }
+            )*};
+        }
+        refresh!(
+            Ingress false ingresses,
+            Service false services,
+            EndpointSlice false slices,
+            Secret false secrets,
+            GatewayClass true classes,
+            Gateway true gateways,
+            HttpRoute true routes,
+            ReferenceGrant true grants,
+            Namespace true namespaces,
+        );
         self.secrets.retain(|s| s.data.as_ref().is_some_and(|d| d.contains_key("tls.crt") || d.contains_key("auth")));
-        refresh(client, changes, Kind::GatewayClass, true, &mut self.classes).await?;
-        refresh(client, changes, Kind::Gateway, true, &mut self.gateways).await?;
-        refresh(client, changes, Kind::HttpRoute, true, &mut self.routes).await?;
-        refresh(client, changes, Kind::ReferenceGrant, true, &mut self.grants).await?;
-        refresh(client, changes, Kind::Namespace, true, &mut self.namespaces).await?;
-        Ok(())
+        result
+    }
+
+    /// Without one kind, everything it holds would be answered with 404.
+    fn complete(&self) -> bool {
+        self.listed == ALL_KINDS
     }
 }
-
 /// What each ExternalName Service (`namespace/name`) resolved to.
 type Lookups = Vec<(String, Result<Vec<std::net::IpAddr>, String>)>;
 
@@ -251,8 +321,15 @@ fn find_ref<'a, T: kube::Resource>(items: &'a [T], spec: Option<&str>) -> Result
 }
 
 impl Controller {
-    async fn run_controller(&self, client: Client, mut shutdown: ShutdownWatch) {
-        let changes = crate::controller::changes::spawn(&client);
+    async fn run_controller(&self, config: kube::Config, patience: Patience, mut shutdown: ShutdownWatch) {
+        let (client, watching) = match (impatient(&config, patience.request), impatient(&config, patience.watch)) {
+            (Ok(client), Ok(watching)) => (client, watching),
+            (Err(err), _) | (_, Err(err)) => {
+                log::error!("kubernetes client unavailable: {err}");
+                return;
+            }
+        };
+        let changes = crate::controller::changes::spawn(&watching);
         for kind in [
             Kind::Ingress,
             Kind::Service,
@@ -276,6 +353,7 @@ impl Controller {
         };
         let mut cluster = Cluster::default();
         let mut config: Option<ConfigMap> = None;
+        let mut leadership = Leadership::default();
         // When the last reconcile succeeded, and whether this replica led then.
         let mut done: Option<(tokio::time::Instant, bool)> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -289,13 +367,8 @@ impl Controller {
                     continue;
                 }
                 _ = renew.tick() => {
-                    match renew_lease(&client, &self.flags).await {
-                        Ok(leader) => {
-                            self.leader.store(leader, Ordering::Relaxed);
-                            crate::metrics::set_leader(leader);
-                        }
-                        Err(err) => log::warn!("lease: {err:#}"),
-                    }
+                    let renewal = renew_lease(&client, &self.flags).await;
+                    leadership.after(self, renewal, tokio::time::Instant::now());
                     continue;
                 }
                 _ = tick.tick() => {}
@@ -324,7 +397,9 @@ impl Controller {
             }
             config = latest;
             let result = match cluster.refresh(&client, &changes).await {
-                Ok(()) => {
+                Err(err) if !cluster.complete() => Err(err),
+                // A kind that could not be listed is served as it last was, and tried again.
+                listed => {
                     let names = crate::controller::compile::external_names(&cluster.ingresses, &cluster.services);
                     let first = cluster.external.asked.is_none();
                     cluster.external.look_up(names);
@@ -334,9 +409,8 @@ impl Controller {
                             cluster.external.take(lookups);
                         }
                     }
-                    self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await
+                    self.reconcile(&client, push.as_ref(), &cluster, config.as_ref()).await.and(listed)
                 }
-                Err(err) => Err(err),
             };
             done = match result {
                 Ok(()) => Some((tokio::time::Instant::now(), leader)),
@@ -359,7 +433,7 @@ impl Controller {
         cluster: &Cluster,
         config: Option<&ConfigMap>,
     ) -> Result<(), anyhow::Error> {
-        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external } = cluster;
+        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external, listed: _ } = cluster;
         let with_external;
         let external = &external.addresses;
         let slices = if external.is_empty() {
@@ -885,7 +959,7 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
             }
             let spec = lease.spec.get_or_insert_with(Default::default);
             spec.holder_identity = Some(flags.identity.clone());
-            spec.lease_duration_seconds = Some(15);
+            spec.lease_duration_seconds = Some(LEASE.as_secs() as i32);
             spec.renew_time = Some(now);
             if spec.acquire_time.is_none() || holder != flags.identity {
                 spec.acquire_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(k8s_openapi::jiff::Timestamp::now()));
@@ -902,7 +976,7 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
                 },
                 spec: Some(k8s_openapi::api::coordination::v1::LeaseSpec {
                     holder_identity: Some(flags.identity.clone()),
-                    lease_duration_seconds: Some(15),
+                    lease_duration_seconds: Some(LEASE.as_secs() as i32),
                     acquire_time: Some(now.clone()),
                     renew_time: Some(now),
                     ..Default::default()
@@ -1002,80 +1076,131 @@ mod loop_tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    /// Counts requests by "METHOD path"; watches of a kind in `events` get one event after 3 s.
-    type Seen = Arc<Mutex<HashMap<String, usize>>>;
-
-    /// A Kubernetes API with one Ingress and its Service, where every status write fails.
-    async fn api(seen: Seen, event: &'static str) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            loop {
-                let (sock, _) = listener.accept().await.unwrap();
-                let seen = Arc::clone(&seen);
-                tokio::spawn(async move {
-                    let mut sock = BufReader::new(sock);
-                    loop {
-                        let (mut head, mut length) = (Vec::new(), 0usize);
-                        loop {
-                            let mut line = String::new();
-                            if sock.read_line(&mut line).await.unwrap_or(0) == 0 {
-                                return;
-                            }
-                            if line == "\r\n" {
-                                break;
-                            }
-                            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                                length = n.trim().parse().unwrap();
-                            }
-                            head.push(line);
-                        }
-                        let mut body = vec![0; length];
-                        sock.read_exact(&mut body).await.unwrap();
-                        let mut request = head[0].split(' ');
-                        let (method, target) = (request.next().unwrap(), request.next().unwrap());
-                        let path = target.split('?').next().unwrap();
-                        let kind = path.rsplit('/').next().unwrap();
-                        if target.contains("watch=") {
-                            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n").await.unwrap();
-                            if kind == event {
-                                tokio::time::sleep(Duration::from_secs(3)).await;
-                                let line = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"PartialObjectMetadata\",\"metadata\":{\"name\":\"x\"}}}\n";
-                                sock.write_all(line.as_bytes()).await.unwrap();
-                            }
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                            return;
-                        }
-                        // The watch's own look at the version asks for one object.
-                        if !target.contains("limit=1") {
-                            *seen.lock().unwrap().entry(format!("{method} {path}")).or_default() += 1;
-                        }
-                        let meta = |name: &str| serde_json::json!({"name": name, "namespace": "shop"});
-                        let items = match kind {
-                            "ingresses" => serde_json::json!([{"metadata": meta("i"), "spec": {"ingressClassName": "nginx", "rules": [{
-                                "host": "a", "http": {"paths": [{"path": "/", "pathType": "Prefix",
-                                    "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}}]),
-                            _ => serde_json::json!([]),
-                        };
-                        let (code, answer) = if method == "GET" {
-                            ("200 OK", serde_json::json!({"metadata": {"resourceVersion": "1"}, "items": items}))
-                        } else {
-                            (
-                                "500 Internal Server Error",
-                                serde_json::json!({"kind": "Status", "apiVersion": "v1", "metadata": {},
-                                "status": "Failure", "message": "webhook says no", "reason": "InternalError", "code": 500}),
-                            )
-                        };
-                        let answer = answer.to_string();
-                        let head = format!("HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", answer.len());
-                        sock.write_all((head + &answer).as_bytes()).await.unwrap();
-                    }
-                });
-            }
-        });
-        url
+    /// A Kubernetes API that fails every write.
+    struct FakeApi {
+        /// Requests by "METHOD path", without the watches and their own look at the version.
+        seen: Mutex<HashMap<String, usize>>,
+        /// The objects of each kind (its plural).
+        items: Mutex<HashMap<&'static str, serde_json::Value>>,
+        /// Kinds that cannot be listed: with an error, or with no answer at all.
+        failing: Mutex<HashMap<&'static str, Failure>>,
+        /// An event of this kind, for the watches that are open and not cut off.
+        events: tokio::sync::broadcast::Sender<&'static str>,
+        /// Watches opened so far, and how many of the first ones never hear of anything.
+        watches: Mutex<HashMap<String, usize>>,
+        cut_off: usize,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Failure {
+        Error,
+        Silence,
+    }
+
+    fn ingress(host: &str) -> serde_json::Value {
+        serde_json::json!([{"metadata": {"name": "i", "namespace": "shop"}, "spec": {"ingressClassName": "nginx", "rules": [{
+            "host": host, "http": {"paths": [{"path": "/", "pathType": "Prefix",
+                "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}}])
+    }
+
+    impl FakeApi {
+        async fn start(cut_off: usize) -> (Arc<FakeApi>, kube::Config) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let api = Arc::new(FakeApi {
+                seen: Default::default(),
+                items: Mutex::new(HashMap::from([("ingresses", ingress("a"))])),
+                failing: Default::default(),
+                events: tokio::sync::broadcast::channel(16).0,
+                watches: Default::default(),
+                cut_off,
+            });
+            let accept = Arc::clone(&api);
+            tokio::spawn(async move {
+                loop {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    let api = Arc::clone(&accept);
+                    tokio::spawn(async move {
+                        let mut sock = BufReader::new(sock);
+                        while api.answer(&mut sock).await.is_some() {}
+                    });
+                }
+            });
+            (api, kube::Config::new(url.parse().unwrap()))
+        }
+
+        /// Answer one request; `None` ends the connection.
+        async fn answer(&self, sock: &mut BufReader<tokio::net::TcpStream>) -> Option<()> {
+            let (mut head, mut length) = (Vec::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if sock.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return None;
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                head.push(line);
+            }
+            let mut body = vec![0; length];
+            sock.read_exact(&mut body).await.ok()?;
+            let mut request = head[0].split(' ');
+            let (method, target) = (request.next().unwrap(), request.next().unwrap());
+            let path = target.split('?').next().unwrap();
+            let kind = path.rsplit('/').next().unwrap();
+            if target.contains("watch=") {
+                let mut events = self.events.subscribe();
+                let nth = {
+                    let mut watches = self.watches.lock().unwrap();
+                    let nth = watches.entry(kind.to_string()).or_default();
+                    *nth += 1;
+                    *nth
+                };
+                sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n").await.ok()?;
+                while let Ok(changed) = events.recv().await {
+                    if changed == kind && nth > self.cut_off {
+                        let line = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"PartialObjectMetadata\",\"metadata\":{\"name\":\"x\"}}}\n";
+                        sock.write_all(line.as_bytes()).await.ok()?;
+                    }
+                }
+                return None;
+            }
+            // The watch's own look at the version asks for one object.
+            let version_only = target.contains("limit=1");
+            if !version_only {
+                *self.seen.lock().unwrap().entry(format!("{method} {path}")).or_default() += 1;
+            }
+            let failing = self.failing.lock().unwrap().get(kind).copied().filter(|_| !version_only);
+            if failing == Some(Failure::Silence) {
+                std::future::pending::<()>().await;
+            }
+            let (code, answer) = if method == "GET" && failing.is_none() {
+                let items = self.items.lock().unwrap().get(kind).cloned().unwrap_or(serde_json::json!([]));
+                ("200 OK", serde_json::json!({"metadata": {"resourceVersion": "1"}, "items": items}))
+            } else {
+                (
+                    "500 Internal Server Error",
+                    serde_json::json!({"kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": "Failure", "message": "webhook says no", "reason": "InternalError", "code": 500}),
+                )
+            };
+            let answer = answer.to_string();
+            let head = format!("HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", answer.len());
+            sock.write_all((head + &answer).as_bytes()).await.ok()
+        }
+
+        fn change(&self, kind: &'static str, items: serde_json::Value) {
+            self.items.lock().unwrap().insert(kind, items);
+            let _ = self.events.send(kind);
+        }
+
+        fn count(&self, kind: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(k, _)| k.ends_with(kind)).map(|(_, n)| n).sum()
+        }
+    }
     fn controller(status_address: Option<&str>) -> Arc<Controller> {
         Arc::new(Controller {
             flags: Flags {
@@ -1105,14 +1230,29 @@ mod loop_tests {
         })
     }
 
-    fn client(url: &str) -> Client {
-        Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap()
+    /// Run the controller until the returned handle is aborted, or the test ends.
+    fn run(controller: &Arc<Controller>, config: kube::Config, patience: Patience) -> tokio::task::JoinHandle<()> {
+        let controller = Arc::clone(controller);
+        tokio::spawn(async move {
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            controller.run_controller(config, patience, shutdown).await
+        })
     }
+
+    async fn soon(what: &str, limit: Duration, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < limit, "{what}: not within {limit:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    const SHORT: Patience = Patience { request: Duration::from_secs(1), watch: Duration::from_secs(2) };
 
     #[tokio::test]
     async fn routes_are_served_even_when_status_writes_fail() {
-        let seen = Seen::default();
-        let client = client(&api(Arc::clone(&seen), "none").await);
+        let (api, config) = FakeApi::start(0).await;
+        let client = Client::try_from(config).unwrap();
         let controller = controller(Some("192.0.2.1"));
         let changes = Changes::default();
         changes.mark(Kind::Ingress);
@@ -1120,30 +1260,96 @@ mod loop_tests {
         cluster.refresh(&client, &changes).await.unwrap();
         let result = controller.reconcile(&client, None, &cluster, None).await;
         assert!(result.is_err(), "the caller has to know to retry");
-        let writes = seen.lock().unwrap().iter().filter(|(k, _)| k.starts_with("PATCH") && k.ends_with("ingresses/i/status")).count();
-        assert_eq!(writes, 1, "{:?}", seen.lock().unwrap());
+        assert_eq!(api.count("ingresses/i/status"), 1, "{:?}", api.seen.lock().unwrap());
         assert!(controller.plan.load().find_host("a").is_some());
     }
 
     #[tokio::test]
     async fn only_what_changed_is_listed_again() {
-        let seen = Seen::default();
-        let client = client(&api(Arc::clone(&seen), "endpointslices").await);
+        let (api, config) = FakeApi::start(0).await;
         let controller = controller(None);
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let running = tokio::spawn({
-            let controller = Arc::clone(&controller);
-            async move { controller.run_controller(client, shutdown).await }
-        });
-        let count = |kind: &str| seen.lock().unwrap().iter().filter(|(k, _)| k.ends_with(kind)).map(|(_, n)| n).sum::<usize>();
+        run(&controller, config, PATIENCE);
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(controller.plan.load().find_host("a").is_some());
-        let before = (count("/secrets"), count("/endpointslices"));
+        let before = (api.count("/secrets"), api.count("/endpointslices"));
         assert!(before.0 >= 1 && before.0 <= 2, "{before:?}");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert_eq!(count("/secrets"), before.0, "nothing changed, nothing listed");
-        assert_eq!(count("/endpointslices"), before.1 + 1, "one event, one list");
-        running.abort();
+        api.change("endpointslices", serde_json::json!([]));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(api.count("/secrets"), before.0, "nothing changed, nothing listed");
+        assert_eq!(api.count("/endpointslices"), before.1 + 1, "one event, one list");
+    }
+
+    /// A connection can die without a word: a node gone, a NAT entry dropped. Such a watch
+    /// looks like one of a cluster where nothing happens.
+    #[tokio::test]
+    async fn a_watch_that_fell_silent_is_opened_again() {
+        let (api, config) = FakeApi::start(1).await;
+        let controller = controller(None);
+        run(&controller, config, SHORT);
+        soon("the first config", Duration::from_secs(5), || controller.plan.load().find_host("a").is_some()).await;
+        api.change("ingresses", ingress("b"));
+        soon("the change", Duration::from_secs(10), || controller.plan.load().find_host("b").is_some()).await;
+    }
+
+    /// The same for the request in progress when it happens.
+    #[tokio::test]
+    async fn a_list_that_gets_no_answer_is_given_up() {
+        let (api, config) = FakeApi::start(0).await;
+        let controller = controller(None);
+        run(&controller, config, SHORT);
+        soon("the first config", Duration::from_secs(5), || controller.plan.load().find_host("a").is_some()).await;
+        api.failing.lock().unwrap().insert("ingresses", Failure::Silence);
+        api.change("ingresses", ingress("b"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        api.failing.lock().unwrap().clear();
+        soon("the change", Duration::from_secs(6), || controller.plan.load().find_host("b").is_some()).await;
+    }
+
+    /// A webhook that is down, or a permission that is missing, for one kind only.
+    #[tokio::test]
+    async fn a_kind_that_cannot_be_listed_does_not_hold_up_the_others() {
+        let (api, config) = FakeApi::start(0).await;
+        let controller = controller(None);
+        run(&controller, config, SHORT);
+        soon("the first config", Duration::from_secs(5), || controller.plan.load().find_host("a").is_some()).await;
+        api.failing.lock().unwrap().insert("httproutes", Failure::Error);
+        api.change("httproutes", serde_json::json!([]));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        api.change("ingresses", ingress("b"));
+        soon("the change", Duration::from_secs(5), || controller.plan.load().find_host("b").is_some()).await;
+        // What cannot be read keeps being served as it was.
+        api.failing.lock().unwrap().insert("ingresses", Failure::Error);
+        api.change("ingresses", ingress("c"));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(controller.plan.load().find_host("b").is_some());
+        api.failing.lock().unwrap().clear();
+        soon("the retry", Duration::from_secs(5), || controller.plan.load().find_host("c").is_some()).await;
+    }
+
+    /// Starting without a kind would answer 404 for all of it.
+    #[tokio::test]
+    async fn nothing_is_served_before_every_kind_was_listed_once() {
+        let (api, config) = FakeApi::start(0).await;
+        api.failing.lock().unwrap().insert("httproutes", Failure::Error);
+        let controller = controller(None);
+        run(&controller, config, SHORT);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(controller.plan.load().find_host("a").is_none());
+        api.failing.lock().unwrap().clear();
+        soon("the first config", Duration::from_secs(5), || controller.plan.load().find_host("a").is_some()).await;
+    }
+
+    /// Another replica takes over once the lease runs out, so this one has to step down then.
+    #[tokio::test]
+    async fn a_leader_that_cannot_renew_steps_down() {
+        let (_api, config) = FakeApi::start(0).await;
+        let controller = controller(None);
+        let mut lease = Leadership::default();
+        let client = Client::try_from(config).unwrap();
+        let now = tokio::time::Instant::now();
+        lease.renewed = Some(now);
+        assert!(lease.after(&controller, renew_lease(&client, &controller.flags).await, now), "the lease has not run out");
+        assert!(!lease.after(&controller, renew_lease(&client, &controller.flags).await, now + LEASE), "it has");
     }
 }
 
