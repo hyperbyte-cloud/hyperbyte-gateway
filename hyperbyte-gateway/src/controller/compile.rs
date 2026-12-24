@@ -774,15 +774,15 @@ fn whitelist_of(ing: &Ingress) -> Result<Vec<ipnet::IpNet>, String> {
         .collect()
 }
 
+/// Whether this controller serves `ing`, decided as ingress-nginx does: by
+/// `ingressClassName`, else by the annotation from before it, which cert-manager still uses
+/// for its challenges.
 pub(crate) fn ingress_selected(ing: &Ingress, cfg: &WatchConfig) -> bool {
-    let class = ing.spec.as_ref().and_then(|s| s.ingress_class_name.clone());
-    if class.as_deref() == Some(cfg.class_name.as_str()) {
-        return true;
+    let named = ing.spec.as_ref().and_then(|s| s.ingress_class_name.clone());
+    match named.or_else(|| annotation(ing, "kubernetes.io/ingress.class")) {
+        Some(class) => class == cfg.class_name,
+        None => cfg.watch_without_class,
     }
-    if cfg.watch_without_class && class.is_none() {
-        return annotation(ing, "kubernetes.io/ingress.class").as_deref() == Some(cfg.class_name.as_str());
-    }
-    false
 }
 
 fn snippet_present(ing: &Ingress) -> bool {

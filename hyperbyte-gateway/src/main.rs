@@ -40,7 +40,8 @@ struct Args {
     /// namespace/name of the default TLS secret.
     #[arg(long)]
     default_ssl_certificate: Option<String>,
-    /// Also select Ingresses that only set the historical kubernetes.io/ingress.class annotation.
+    /// Also serve Ingresses that name no class, neither in ingressClassName nor in the old
+    /// kubernetes.io/ingress.class annotation.
     #[arg(long, default_value_t = false)]
     watch_ingress_without_class: bool,
     /// Lease name used for leader election.
@@ -152,7 +153,8 @@ struct AuditArgs {
     /// IngressClass the controller will serve.
     #[arg(long, default_value = "nginx")]
     ingress_class: String,
-    /// Also include Ingresses without a class that set the old kubernetes.io/ingress.class annotation.
+    /// Also include Ingresses that name no class, neither in ingressClassName nor in the old
+    /// kubernetes.io/ingress.class annotation.
     #[arg(long)]
     watch_ingress_without_class: bool,
     #[arg(long, value_enum, default_value_t = AuditFormat::Text)]

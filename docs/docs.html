@@ -146,7 +146,7 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
         <p>The audit only knows <code>nginx.ingress.kubernetes.io/*</code> annotations. Coming from Traefik or another controller, translate their features by hand: a Traefik <code>ipAllowList</code> middleware becomes <a href="#access-control"><code>whitelist-source-range</code></a>, a <code>rateLimit</code> middleware becomes <a href="#rate-limiting"><code>limit-rpm</code> or <code>limit-rps</code></a>.</p>
 
         <h3>2. Run side by side</h3>
-        <p>The controller selects Ingresses by <code>ingressClassName</code> alone, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, so certificate renewals keep working.</p>
+        <p>The controller selects Ingresses by the name of their class alone, in <code>ingressClassName</code> or in the older <code>kubernetes.io/ingress.class</code> annotation, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, which use either, so certificate renewals keep working. (0.1.5 and earlier need <code>--watch-ingress-without-class</code> for the annotation.)</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace \
   --set ingressClass.name=traefik --set ingressClass.create=false \
@@ -369,7 +369,7 @@ spec:
           <tbody>
             <tr><td><code>--ingress-class</code></td><td><code>nginx</code></td><td>IngressClass name to serve, matched by name.</td></tr>
             <tr><td><code>--controller-class</code></td><td><code>hyperbyte.cloud/ingress</code></td><td>Controller name for IngressClass and GatewayClass.</td></tr>
-            <tr><td><code>--watch-ingress-without-class</code></td><td><code>false</code></td><td>Also serve Ingresses with only the old <code>kubernetes.io/ingress.class</code> annotation.</td></tr>
+            <tr><td><code>--watch-ingress-without-class</code></td><td><code>false</code></td><td>Also serve Ingresses that name no class at all, neither in <code>ingressClassName</code> nor in the old <code>kubernetes.io/ingress.class</code> annotation.</td></tr>
             <tr><td><code>--configmap</code></td><td>none</td><td><code>namespace/name</code> of the defaults ConfigMap.</td></tr>
             <tr><td><code>--publish-service</code></td><td>none</td><td><code>namespace/name</code> of the Service whose address goes into Ingress status.</td></tr>
             <tr><td><code>--status-address</code></td><td>none</td><td>Address for Ingress status (and Gateway status in shared mode) when that Service has none.</td></tr>
@@ -480,7 +480,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
         <h2>Troubleshooting</h2>
         <dl class="faq">
           <dt>An Ingress is ignored.</dt>
-          <dd>Check that its <code>ingressClassName</code> matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
+          <dd>Check that its <code>ingressClassName</code>, or without one its <code>kubernetes.io/ingress.class</code> annotation, matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
           <dt>Allow lists or rate limits apply to the wrong address.</dt>
           <dd>The controller sees the TCP peer. Set <code>externalTrafficPolicy: Local</code> on its Service so the client address is preserved.</dd>
           <dt>Gateway stays <code>AddressNotAssigned</code>.</dt>

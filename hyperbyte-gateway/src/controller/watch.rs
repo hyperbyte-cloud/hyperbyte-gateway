@@ -748,12 +748,7 @@ async fn update_statuses(
     let mut failed = 0;
     let status = status_from_addresses(addresses.to_vec());
     for ing in ingresses {
-        let class = ing.spec.as_ref().and_then(|s| s.ingress_class_name.as_deref());
-        let selected = class == Some(cfg.class_name.as_str())
-            || (cfg.watch_without_class
-                && class.is_none()
-                && annotation(ing, "kubernetes.io/ingress.class").as_deref() == Some(cfg.class_name.as_str()));
-        if !selected || !status_changed(ing.status.as_ref(), addresses) {
+        if !crate::controller::compile::ingress_selected(ing, cfg) || !status_changed(ing.status.as_ref(), addresses) {
             continue;
         }
         let Some(ns) = ing.metadata.namespace.as_deref() else {
@@ -810,10 +805,6 @@ async fn renew_lease(client: &Client, flags: &Flags) -> Result<bool, anyhow::Err
         }
         Err(err) => Err(err.into()),
     }
-}
-
-fn annotation(ing: &Ingress, key: &str) -> Option<String> {
-    ing.metadata.annotations.as_ref().and_then(|a| a.get(key)).cloned()
 }
 
 #[cfg(test)]
