@@ -829,3 +829,46 @@ fn the_default_certificate_answers_for_unknown_names() {
         assert_eq!(cert.leaf.subject_alt_names().unwrap()[0].dnsname(), Some(owner), "{name:?}");
     }
 }
+
+/// As ingress-nginx chooses: `ingressClassName`, else the old annotation, which cert-manager
+/// still writes on the Ingresses that answer its challenges. With
+/// `--watch-ingress-without-class` also those that name no class in either way.
+#[test]
+fn an_ingress_is_chosen_by_its_class_or_the_old_annotation() {
+    use serde_json::json;
+    for (class, old, served, without_class) in [
+        (Some("nginx"), None, true, true),
+        (Some("other"), None, false, false),
+        (None, Some("nginx"), true, true),
+        (None, Some("other"), false, false),
+        (None, None, false, true),
+        // The field has the last word.
+        (Some("nginx"), Some("other"), true, true),
+        (Some("other"), Some("nginx"), false, false),
+    ] {
+        let mut ingress = json!({"metadata": {"name": "i", "namespace": "shop"}, "spec": {"rules": [{"host": "a"}]}});
+        if let Some(class) = class {
+            ingress["spec"]["ingressClassName"] = json!(class);
+        }
+        if let Some(old) = old {
+            ingress["metadata"]["annotations"] = json!({"kubernetes.io/ingress.class": old});
+        }
+        let view = ClusterView {
+            ingresses: &[obj(ingress)],
+            services: &[],
+            slices: &[],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        for (watch_without_class, want) in [(false, served), (true, without_class)] {
+            let plan = compile(&WatchConfig { watch_without_class, ..WatchConfig::default() }, &view).plan;
+            assert_eq!(!plan.hosts.is_empty(), want, "class {class:?}, annotation {old:?}, without class {watch_without_class}");
+        }
+    }
+}
