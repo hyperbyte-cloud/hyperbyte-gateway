@@ -16,6 +16,9 @@ use crate::plan::Plan;
 pub fn tls_acceptor(plan: Arc<ArcSwap<Plan>>) -> anyhow::Result<Arc<openssl::ssl::SslAcceptor>> {
     use openssl::ssl::{AlpnError, SniError, SslAcceptor, SslMethod};
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+    // Take a whole record with one read, not its header first. `Conn` reads until OpenSSL has
+    // nothing left, so what it holds is never forgotten.
+    b.set_read_ahead(true);
     b.set_servername_callback(move |ssl, _alert| {
         let sni = ssl.servername(NameType::HOST_NAME).unwrap_or("").to_string();
         let plan = plan.load();

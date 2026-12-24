@@ -159,11 +159,41 @@ enum State {
 /// The client side of a connection: cleartext, or TLS over the same non-blocking socket.
 /// OpenSSL drives the handshake from the first read and reports "would block" the same
 /// way the socket does, so the rest of the connection code is unchanged.
+/// The socket under TLS. OpenSSL reads until it is told to wait; this tells it so without
+/// asking the kernel, once a read has emptied the socket.
+struct Quiet {
+    tcp: mio::net::TcpStream,
+    /// Nothing to read until the next event.
+    emptied: bool,
+    /// The client closed or broke: no event will follow, so reads go on to the end.
+    closed: bool,
+}
+
+impl Read for Quiet {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.emptied {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let n = self.tcp.read(buf)?;
+        self.emptied = n > 0 && n < buf.len() && !self.closed;
+        Ok(n)
+    }
+}
+
+impl Write for Quiet {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 enum ClientIo {
     Plain(mio::net::TcpStream),
     /// TLS port, before the ClientHello has been read: the bytes are peeked, not consumed.
     Sniff(mio::net::TcpStream),
-    Tls(Box<openssl::ssl::SslStream<mio::net::TcpStream>>),
+    Tls(Box<openssl::ssl::SslStream<Quiet>>),
     /// Handed to the HTTP/2 service.
     Gone,
 }
@@ -181,7 +211,7 @@ impl ClientIo {
             ClientIo::Plain(s) => s,
             ClientIo::Tls(s) => {
                 let _ = s.shutdown();
-                s.get_mut()
+                &mut s.get_mut().tcp
             }
             ClientIo::Sniff(_) | ClientIo::Gone => return,
         };
@@ -308,6 +338,11 @@ impl Conn {
     pub(super) fn client_ready(&mut self, readable: bool, writable: bool, closed: bool) {
         self.c_readable |= readable;
         self.c_closed |= closed;
+        if let ClientIo::Tls(tls) = &mut self.client {
+            let socket = tls.get_mut();
+            socket.closed = self.c_closed;
+            socket.emptied &= !(readable || closed);
+        }
         self.c_writable |= writable;
     }
 
@@ -468,7 +503,8 @@ impl Conn {
         };
         let mut ssl = openssl::ssl::Ssl::new(acceptor.context()).map_err(|_| ())?;
         ssl.set_accept_state();
-        self.client = ClientIo::Tls(Box::new(openssl::ssl::SslStream::new(ssl, tcp).map_err(|_| ())?));
+        let socket = Quiet { tcp, emptied: false, closed: self.c_closed };
+        self.client = ClientIo::Tls(Box::new(openssl::ssl::SslStream::new(ssl, socket).map_err(|_| ())?));
         self.c_readable = true;
         Ok(true)
     }
