@@ -607,7 +607,8 @@ fn path_rule<'a>(plan: &'a Plan, ctx: &Ctx) -> Option<&'a PathRule> {
 /// False when the request is to be refused.
 fn settle_target(req: &mut RequestHeader) -> Result<bool> {
     if req.version > http::Version::HTTP_11 {
-        return Ok(req.uri.path().starts_with('/'));
+        // Not `uri.path()`: that is "/" for a target of "?x=1".
+        return Ok(req.raw_path().starts_with(b"/"));
     }
     let Ok(raw) = std::str::from_utf8(req.raw_path()).map(str::to_string) else {
         return Ok(false);

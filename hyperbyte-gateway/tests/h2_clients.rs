@@ -120,3 +120,90 @@ fn a_silent_client_does_not_count_against_its_backend() {
     served.sort();
     assert_eq!(served.concat(), "1111122222", "both take their turns");
 }
+
+fn get_raw(port: u16, path: &str) -> Vec<u8> {
+    ask_raw(port, &[(":method", "GET"), (":scheme", "https"), (":path", path), (":authority", "a")])
+}
+
+/// One request, its header block written by hand: client libraries tidy requests up.
+fn ask_raw(port: u16, fields: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let frame = |kind: u8, flags: u8, stream: u32, body: &[u8]| {
+        let mut out = (body.len() as u32).to_be_bytes()[1..].to_vec();
+        out.extend([kind, flags]);
+        out.extend(stream.to_be_bytes());
+        out.extend(body);
+        out
+    };
+    // Literal fields without indexing, nothing compressed.
+    let text = |s: &str| [&[s.len() as u8], s.as_bytes()].concat();
+    let block: Vec<u8> = fields.iter().flat_map(|(name, value)| [vec![0], text(name), text(value)].concat()).collect();
+    let mut sock = support::stack::tls_connect(port, "a", b"\x02h2");
+    sock.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+    sock.write_all(&[frame(4, 0, 0, b""), frame(1, 0x05, 1, &block)].concat()).unwrap();
+    let mut got = Vec::new();
+    loop {
+        let mut head = [0; 9];
+        if sock.read_exact(&mut head).is_err() {
+            return got;
+        }
+        let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        sock.read_exact(&mut body).unwrap();
+        let ends = head[4] & 1 == 1 && head[8] == 1 && head[3] <= 1;
+        if head[3] == 1 {
+            got = body;
+        }
+        if ends || matches!(head[3], 3 | 7) {
+            return got;
+        }
+    }
+}
+
+/// `:path` has to start with a slash; what does not must not reach a backend as it is.
+#[test]
+fn a_path_without_its_slash_is_refused() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let addr = backend(false, move |sock, head, _| {
+        log.lock().unwrap().push(head.lines().next().unwrap_or_default().to_string());
+        let _ = sock.write_all(OK2);
+    });
+    let stack = Stack::start(hyperbyte_gateway::static_plan("a", "/", vec![addr], 443));
+    get_raw(stack.https, "/fine?x=1");
+    for path in ["?x=1", "x", "*", "a:80", "http://a", "http://a?x=1", ""] {
+        get_raw(stack.https, path);
+    }
+    assert_eq!(*seen.lock().unwrap(), ["GET /fine?x=1 HTTP/1.1"]);
+}
+
+/// The host a route is chosen for is the host the backend is told.
+#[test]
+fn authority_and_host_do_not_disagree() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let addr = backend(false, move |sock, head, _| {
+        log.lock().unwrap().push(head.lines().filter(|l| l.to_lowercase().starts_with("host:")).collect::<Vec<_>>().join("|"));
+        let _ = sock.write_all(OK2);
+    });
+    let stack = Stack::start(hyperbyte_gateway::static_plan("a", "/", vec![addr], 443));
+    let ask = |hosts: &[(&str, &str)]| {
+        ask_raw(stack.https, &[&[(":method", "GET"), (":scheme", "https"), (":path", "/")][..], hosts].concat());
+        std::mem::take(&mut *seen.lock().unwrap())
+    };
+    assert_eq!(ask(&[(":authority", "a")]), ["Host: a"]);
+    assert_eq!(ask(&[("host", "a")]), ["Host: a"]);
+    assert_eq!(ask(&[(":authority", "a"), ("host", "a")]), ["Host: a"]);
+    for refused in [
+        &[(":authority", "a"), ("host", "b")][..],
+        &[(":authority", "b"), ("host", "a")],
+        &[("host", "a"), ("host", "b")],
+        &[("host", "b"), ("host", "a")],
+        &[(":authority", "a"), ("host", "")],
+        &[(":authority", ""), ("host", "a")],
+        &[(":authority", "x@a")],
+        &[],
+    ] {
+        assert!(ask(refused).is_empty(), "{refused:?}");
+    }
+}
