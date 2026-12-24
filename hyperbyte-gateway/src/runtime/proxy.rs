@@ -432,6 +432,13 @@ impl ProxyHttp for IngressProxy {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        if *e.esource() == pingora::ErrorSource::Downstream {
+            // The client left, or fell silent. That says nothing about the backend.
+            self.note_attempt(ctx, false);
+            let mut e = e;
+            e.set_retry(false);
+            return e;
+        }
         let timeout = is_timeout(&e);
         self.note_attempt(ctx, timeout || is_connect_error(&e));
         if *e.esource() == pingora::ErrorSource::Upstream && ctx.header_took.is_none() && !client_reused {
@@ -465,6 +472,7 @@ impl ProxyHttp for IngressProxy {
             (ErrorType::HTTPStatus(code), _) => *code,
             // The client is gone.
             (ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed, ErrorSource::Downstream) => 0,
+            (ErrorType::ReadTimedout, ErrorSource::Downstream) => 408,
             (_, ErrorSource::Downstream) => 400,
             // As the HTTP/1 engine answers, and nginx.
             _ if is_timeout(e) => 504,
@@ -478,6 +486,7 @@ impl ProxyHttp for IngressProxy {
                 503 => "no backend\n",
                 504 => "gateway timeout\n",
                 400 => "bad request\n",
+                408 => "request timeout\n",
                 _ => "bad gateway\n",
             };
             if let Err(err) = refuse(session, ctx, code, body).await {

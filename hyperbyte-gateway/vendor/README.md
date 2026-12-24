@@ -45,13 +45,14 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
 
 ## pingora-proxy.patch
 
-Three changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
+Changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
 without each of them.
 
 - A WebSocket closed after its handshake when the backend's 101 was read before the end of
   the request, which then counted as the end of the tunnel (cloudflare/pingora issues 946,
   1050 and 1142, open at the time of writing). Drop this once a release has a fix.
-- The read timeout ran while the client was still sending its request.
+- The read timeout ran while the client was still sending its request. It is now the client's
+  timeout until then (60 s, or the read timeout if longer), and its error the client's.
 - An answer without a length, from a backend that hung up during the request, was passed on
   as complete.
 

@@ -88,3 +88,35 @@ fn an_idle_connection_is_closed_and_a_busy_one_is_not() {
         assert!(started.elapsed() > Duration::from_millis(500), "{:?}", started.elapsed());
     });
 }
+
+/// It is the client that fell silent: its backend stays in rotation, and nobody else is
+/// asked for the same answer.
+#[test]
+fn a_silent_client_does_not_count_against_its_backend() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let make = |name: &'static str| {
+        let asked = Arc::clone(&asked);
+        backend(false, move |sock, head, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            if head.starts_with("GET /big") {
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n");
+                while sock.write_all(&[b'x'; 65536]).is_ok() {}
+            } else {
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{name}").as_bytes());
+            }
+        })
+    };
+    let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![make("1"), make("2")], 443);
+    plan.client_send_timeout = Duration::from_secs(1);
+    let stack = Stack::start(plan);
+    on_a_runtime(async {
+        let mut client = h2_connect(stack.https, "a").await;
+        let (answer, _) = client.send_request(http::Request::get("https://a/big").body(()).unwrap(), true).unwrap();
+        let _unread = answer.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    });
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "not asked of another backend");
+    let mut served: Vec<String> = (0..10).map(|_| stack.get(support::stack::Via::H2, "/").text()).collect();
+    served.sort();
+    assert_eq!(served.concat(), "1111122222", "both take their turns");
+}
