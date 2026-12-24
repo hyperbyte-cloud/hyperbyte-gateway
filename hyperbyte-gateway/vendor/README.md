@@ -43,6 +43,9 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
   nothing, not over a whole block of the body, which would also end clients that are only
   slow. `tests/h2_clients.rs::a_slow_reader_gets_everything` fails without it.
 
+- `protocols/http/v2/server.rs`: the idle timeout is one timer that looks, when it runs out,
+  whether there were requests since. Stock Pingora wakes the connection's task and sets a
+  new timer after every request. A connection is closed after one to two idle timeouts.
 - `protocols/http/v1/body.rs`: the buffer for a response body starts at the size of what
   came with the header, not always at 64 KiB. With borrowed headers in `request_filter`,
   2.9% fewer user instructions per small HTTP/2 request.

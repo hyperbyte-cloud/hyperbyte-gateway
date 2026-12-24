@@ -144,6 +144,9 @@ pub(crate) async fn accept_downstream_sessions<F>(
     let mut malformed_streams = 0usize;
     // In-flight sessions, decremented by the `StreamGuard` given to `on_session`.
     let active = Arc::new(ActiveSessions::new());
+    // hyperbyte-gateway patch: one timer for many requests, see `wait_for_quiet`.
+    let quiet = wait_for_quiet(&active, idle_timeout.unwrap_or_default());
+    tokio::pin!(quiet);
     loop {
         let h2_stream = if shutdown_initiated {
             HttpSession::from_h2_conn_with_malformed_budget(
@@ -168,10 +171,7 @@ pub(crate) async fn accept_downstream_sessions<F>(
                     digest.clone(),
                     &mut malformed_streams,
                 ) => h2_stream,
-                // Any accepted stream cancels this future. The next iteration
-                // waits for all active streams to finish before starting a fresh
-                // idle period.
-                _ = wait_for_idle_timeout(&active, idle_timeout.unwrap_or_default()), if idle_timeout.is_some() => {
+                _ = &mut quiet, if idle_timeout.is_some() => {
                     // Idle with nothing in flight: drop `conn` to close the
                     // socket now (no graceful GOAWAY wait that could hang on
                     // a dead peer).
@@ -207,6 +207,7 @@ pub(crate) struct StreamGuard(Arc<ActiveSessions>);
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
+        self.0.finished.fetch_add(1, Ordering::Relaxed);
         if self.0.count.fetch_sub(1, Ordering::Relaxed) == 1 {
             self.0.idle.notify_one();
         }
@@ -215,6 +216,8 @@ impl Drop for StreamGuard {
 
 struct ActiveSessions {
     count: AtomicUsize,
+    /// How many have ended so far.
+    finished: AtomicUsize,
     idle: Notify,
 }
 
@@ -222,6 +225,7 @@ impl ActiveSessions {
     fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
             idle: Notify::new(),
         }
     }
@@ -234,6 +238,23 @@ impl ActiveSessions {
     async fn wait_until_idle(&self) {
         while self.count.load(Ordering::Relaxed) != 0 {
             self.idle.notified().await;
+        }
+    }
+}
+
+/// Return once no session was active for a whole `idle_timeout`, or up to twice as long. A
+/// timer that starts over after each session would wake the connection's task and set a new
+/// timer for every request.
+async fn wait_for_quiet(active: &ActiveSessions, idle_timeout: Duration) {
+    if idle_timeout.is_zero() {
+        return wait_for_idle_timeout(active, idle_timeout).await;
+    }
+    loop {
+        let before = active.finished.load(Ordering::Relaxed);
+        pingora_timeout::sleep(idle_timeout).await;
+        // One that began since then is either active or finished.
+        if active.count.load(Ordering::Relaxed) == 0 && active.finished.load(Ordering::Relaxed) == before {
+            return;
         }
     }
 }

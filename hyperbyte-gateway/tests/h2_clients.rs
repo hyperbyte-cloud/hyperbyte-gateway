@@ -69,8 +69,11 @@ fn a_slow_reader_gets_everything() {
 
 #[test]
 fn an_idle_connection_is_closed_and_a_busy_one_is_not() {
-    let addr = backend(false, |sock, _, _| {
-        std::thread::sleep(Duration::from_millis(2500));
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let addr = backend(false, move |sock, _, _| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2500));
+        }
         let _ = sock.write_all(OK2);
     });
     let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![addr], 443);
@@ -80,6 +83,13 @@ fn an_idle_connection_is_closed_and_a_busy_one_is_not() {
         let mut client = h2_connect(stack.https, "a").await;
         let (answer, _) = client.send_request(http::Request::get("https://a/").body(()).unwrap(), true).unwrap();
         assert_eq!(answer.await.expect("a request in progress is not idleness").status(), 200);
+        // Nor is a connection idle that had a request a moment ago.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let mut client = client.clone().ready().await.expect("still in use");
+            let (answer, _) = client.send_request(http::Request::get("https://a/").body(()).unwrap(), true).unwrap();
+            assert_eq!(answer.await.expect("still in use").status(), 200);
+        }
         let started = Instant::now();
         while client.clone().ready().await.is_ok() {
             assert!(started.elapsed() < Duration::from_secs(6), "still open");
