@@ -14,7 +14,7 @@ use regex::RegexBuilder;
 
 use crate::plan::{
     Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HashKey, HostRoute, LbPolicy, Limits, NextUpstream,
-    PathKind, PathRule, Plan, Protocol,
+    PathKind, PathRule, Plan, Protocol, RealIp,
 };
 
 const SNIPPET_ANNOTATIONS: &[&str] = &[
@@ -261,6 +261,7 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
         }
     }
     plan.underscores_in_headers = data.get("enable-underscores-in-headers").is_some_and(|v| truthy(v));
+    plan.real_ip = real_ip(data, rejected);
     if data.get("hsts").is_some_and(|v| truthy(v)) {
         let on = |key: &str, default: bool| data.get(key).map_or(default, |v| truthy(v));
         let age = data.get("hsts-max-age").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(31_536_000);
@@ -299,6 +300,42 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
             plan.body_limit = n;
         }
     }
+}
+
+fn real_ip(data: &std::collections::BTreeMap<String, String>, rejected: &mut Vec<String>) -> RealIp {
+    let on = |key: &str| data.get(key).is_some_and(|v| truthy(v));
+    let mut real = RealIp {
+        forwarded_headers: on("use-forwarded-headers"),
+        real_ip: on("enable-real-ip"),
+        proxy_protocol: on("use-proxy-protocol"),
+        compute_full: on("compute-full-forwarded-for"),
+        request_ids: data.get("generate-request-id").is_none_or(|v| truthy(v)),
+        ..RealIp::default()
+    };
+    if let Some(name) = data.get("forwarded-for-header").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        real.header = name.to_string();
+    }
+    if let Some(list) = data.get("proxy-real-ip-cidr").filter(|v| !v.trim().is_empty()) {
+        // One that cannot be read is left out: trusting too few is the safe mistake.
+        real.trusted = list
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| {
+                let net = net_or_address(part);
+                if net.is_none() {
+                    rejected.push(format!("configmap key proxy-real-ip-cidr: {part:?} is not an address or CIDR, and is not trusted"));
+                }
+                net
+            })
+            .collect();
+    }
+    real
+}
+
+/// `10.0.0.0/8` or `10.0.0.1`.
+fn net_or_address(text: &str) -> Option<ipnet::IpNet> {
+    text.parse().ok().or_else(|| text.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
 }
 
 /// Who may use an Ingress, resolved once for all its paths.
@@ -946,11 +983,7 @@ fn whitelist_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Vec<ipnet::
     raw.split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            part.parse()
-                .or_else(|_| part.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
-                .map_err(|_| format!("whitelist-source-range entry {part:?} is not an address or CIDR"))
-        })
+        .map(|part| net_or_address(part).ok_or_else(|| format!("whitelist-source-range entry {part:?} is not an address or CIDR")))
         .collect()
 }
 

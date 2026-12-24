@@ -57,8 +57,9 @@ statusAddress: ""
 defaultSSLCertificate: ""
 
 # Defaults for every Ingress, as ingress-nginx's ConfigMap. Creates a ConfigMap and
-# passes --configmap when not empty. Keys: ssl-redirect, proxy-connect-timeout,
-# proxy-read-timeout, proxy-send-timeout, proxy-body-size, proxy-buffer-size.
+# passes --configmap when not empty. Behind a CDN or a proxying load balancer:
+#   config: {use-forwarded-headers: "true", proxy-real-ip-cidr: "10.0.0.0/8"}
+# All keys: https://gateway.hyperbyte.cloud/docs.html#configmap
 config: {}
 
 # Engines: fast (the event loop; HTTPS HTTP/2 clients are handed to Pingora) or pingora.

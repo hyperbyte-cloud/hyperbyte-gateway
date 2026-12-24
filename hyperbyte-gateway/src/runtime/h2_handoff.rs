@@ -30,7 +30,8 @@ use crate::runtime::{AccessLog, Drain, DynamicCerts, IngressProxy};
 /// Name of the service; also the name of its threads.
 pub const SERVICE_NAME: &str = "HTTP/2 handoff";
 
-type Conn = (std::net::TcpStream, SocketAddr);
+/// The socket, the client, and the port a PROXY header says it connected to.
+type Conn = (std::net::TcpStream, SocketAddr, Option<u16>);
 
 /// Where the fast engine sends HTTP/2 connections.
 #[derive(Clone, Debug)]
@@ -38,8 +39,8 @@ pub struct H2Sender(UnboundedSender<Conn>);
 
 impl H2Sender {
     /// Hand over `socket`. False when the service has stopped (the socket is closed).
-    pub fn send(&self, socket: std::net::TcpStream, peer: SocketAddr) -> bool {
-        self.0.send((socket, peer)).is_ok()
+    pub fn send(&self, socket: std::net::TcpStream, peer: SocketAddr, asked_port: Option<u16>) -> bool {
+        self.0.send((socket, peer, asked_port)).is_ok()
     }
 }
 
@@ -88,7 +89,7 @@ impl BackgroundService for H2Service {
         // engine keeps accepting through the grace period, and Kubernetes keeps sending
         // new connections until the endpoint removal propagates. Sessions get the
         // shutdown signal and close gracefully.
-        while let Some((socket, peer)) = rx.recv().await {
+        while let Some((socket, peer, asked_port)) = rx.recv().await {
             let (app, acceptor, certs) = (Arc::clone(&self.app), Arc::clone(&self.acceptor), Arc::clone(&self.certs));
             // A connection handed over after SIGTERM must not see the signal as new:
             // Pingora would send it GOAWAY at once. Marking it seen serves the connection
@@ -99,7 +100,7 @@ impl BackgroundService for H2Service {
             // The task registers the socket with the runtime it runs on, so every read
             // and write of this connection happens on that one thread.
             handles[next % handles.len()].spawn(async move {
-                if let Err(err) = serve(app, acceptor, certs, socket, peer, shutdown).await {
+                if let Err(err) = serve(app, acceptor, certs, socket, (peer, asked_port), shutdown).await {
                     log::debug!("HTTP/2 handoff from {peer}: {err:#}");
                 }
             });
@@ -113,16 +114,22 @@ async fn serve(
     acceptor: Arc<SslAcceptor>,
     certs: Arc<DynamicCerts>,
     socket: std::net::TcpStream,
-    peer: SocketAddr,
+    (peer, asked_port): (SocketAddr, Option<u16>),
     shutdown: ShutdownWatch,
 ) -> anyhow::Result<()> {
     let _open = crate::metrics::H2Connection::open();
     socket.set_nonblocking(true)?;
     let tcp = tokio::net::TcpStream::from_std(socket)?;
+    let tcp_local = tcp.local_addr();
     let mut l4: L4Stream = tcp.into();
     // What Pingora's own listener does with a new connection.
     let digest = SocketDigest::from_raw_fd(l4.as_raw_fd());
     let _ = digest.peer_addr.set(Some(peer.into()));
+    // Nothing asks for the listener's own port, so its place says which one a PROXY header
+    // had; 0 for none.
+    if let Ok(local) = tcp_local {
+        let _ = digest.local_addr.set(Some(SocketAddr::new(local.ip(), asked_port.unwrap_or(0)).into()));
+    }
     l4.set_socket_digest(digest);
     l4.set_buffer(L4BufferSettings::default());
     let _ = l4.set_nodelay();

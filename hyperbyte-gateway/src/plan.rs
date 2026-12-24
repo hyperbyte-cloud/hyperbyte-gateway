@@ -16,6 +16,7 @@ use pingora::tls::x509::X509;
 use regex::Regex;
 
 pub use crate::hash::{HashInput, HashKey};
+pub use crate::origin::{request_id, Origin, RealIp, RequestId, Via};
 
 /// Process-wide clock origin so health windows stay comparable across threads.
 pub fn mono_ms() -> u64 {
@@ -1049,7 +1050,7 @@ impl BackendSet {
 }
 
 /// Spread the bits of `x` (the SplitMix64 finaliser), so similar inputs rank differently.
-fn mix(x: u64) -> u64 {
+pub(crate) fn mix(x: u64) -> u64 {
     let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -1148,6 +1149,8 @@ pub struct Plan {
     pub underscores_in_headers: bool,
     /// `Strict-Transport-Security` for HTTPS responses, from the ConfigMap's `hsts` keys.
     pub hsts: Option<String>,
+    /// Whom to believe about the client when a proxy stands in between.
+    pub real_ip: RealIp,
     pub exact_hosts: HashMap<String, Vec<usize>>,
     pub hosts: Vec<HostRoute>,
     /// `(suffix without the star, host index, multi-label)`, longest suffix first.
@@ -1174,6 +1177,7 @@ impl Plan {
             client_idle_timeout: Duration::from_secs(75),
             underscores_in_headers: false,
             hsts: None,
+            real_ip: RealIp::default(),
             exact_hosts: HashMap::new(),
             hosts: Vec::new(),
             wildcards: Vec::new(),

@@ -8,6 +8,7 @@ pub mod controller;
 mod hash;
 pub mod health;
 pub mod metrics;
+mod origin;
 pub mod plan;
 pub mod runtime;
 

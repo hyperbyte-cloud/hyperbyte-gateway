@@ -60,6 +60,7 @@
         <a href="#access-control">Allow lists and basic auth</a>
         <a href="#tls">TLS and redirects</a>
         <a href="#traffic">Canary, affinity, balancing</a>
+        <a href="#client-address">Client address</a>
         <a href="#configmap">ConfigMap</a>
         <p class="toc-group">Gateway API</p>
         <a href="#gateway-api">Gateway API support</a>
@@ -276,14 +277,14 @@ spec:
         pathType: Prefix
         backend:
           service: {name: api, port: {number: 8080}}</code></pre>
-        <p>The client address is the TCP peer. For it to be the real client, keep the Service's <code>externalTrafficPolicy: Local</code>. Limits are kept per replica; idle clients are forgotten automatically.</p>
+        <p>Limits count by <a href="#client-address">client address</a>. They are kept per replica; idle clients are forgotten automatically.</p>
       </section>
 
       <section id="access-control">
         <h2>Allow lists and basic auth</h2>
         <h3>Allow list</h3>
         <pre class="code"><button class="copy" type="button">Copy</button><code>nginx.ingress.kubernetes.io/whitelist-source-range: "203.0.113.0/24,198.51.100.7/32"</code></pre>
-        <p>Clients outside the ranges get <code>403</code>. As with rate limits, the Service needs <code>externalTrafficPolicy: Local</code> so the controller sees the client's address.</p>
+        <p>Clients outside the ranges get <code>403</code>. See <a href="#client-address">client address</a> for what that is.</p>
         <h3>Basic auth</h3>
         <pre class="code"><button class="copy" type="button">Copy</button><code>htpasswd -c auth alice
 kubectl create secret generic basic-auth --from-file=auth
@@ -317,6 +318,18 @@ kubectl create secret generic basic-auth --from-file=auth
         <p>Round robin by default. <code>load-balance: least_conn</code> picks the endpoint with the fewest requests in flight; <code>upstream-hash-by</code> hashes a request value so the same key reaches the same endpoint. Failed endpoints are skipped and retried according to <code>proxy-next-upstream</code>.</p>
       </section>
 
+      <section id="client-address">
+        <h2>Client address</h2>
+        <p>Allow lists, rate limits, <code>$remote_addr</code>, <code>X-Real-IP</code> and <code>X-Forwarded-For</code> go by the client's address. Unless told otherwise that is whoever connects: keep <code>externalTrafficPolicy: Local</code> on the Service, or Kubernetes puts a node's address in its place.</p>
+        <p>Behind a CDN or a load balancer that proxies, set these in the <a href="#configmap">ConfigMap</a>, as on ingress-nginx:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>use-forwarded-headers: "true"
+proxy-real-ip-cidr: "10.0.0.0/8,198.51.100.0/24"   # your proxies, and nobody else</code></pre>
+        <p>The client is then the last address in <code>X-Forwarded-For</code> that is not one of these proxies; what a client writes in front makes no difference. The proxy's <code>X-Forwarded-Proto</code>, <code>-Host</code> and <code>-Port</code> count too, so a client that came over HTTPS is not redirected to it. ingress-nginx takes these three from anyone; here they have to come from a trusted proxy.</p>
+        <div class="note"><strong>Always set <code>proxy-real-ip-cidr</code>.</strong> Without it all of IPv4 is trusted, as on ingress-nginx, and anyone who can connect can claim any address.</div>
+        <p>For a load balancer that speaks the PROXY protocol (version 1 or 2), set <code>use-proxy-protocol: "true"</code>. Every connection then has to start with a PROXY header; others are closed. Both work together: the balancer names the CDN, the CDN names the client. It needs the default engines.</p>
+        <p>What the client itself sent is passed on as <code>X-Original-Forwarded-For</code> and <code>X-Original-Forwarded-Host</code>. Every request also gets an <code>X-Request-ID</code>, the client's own if it has one.</p>
+      </section>
+
       <section id="configmap">
         <h2>ConfigMap</h2>
         <p>Point <code>--configmap=&lt;namespace/name&gt;</code> at a ConfigMap to set defaults for every Ingress. Annotations override them.</p>
@@ -329,6 +342,10 @@ kubectl create secret generic basic-auth --from-file=auth
             <tr><td><code>proxy-buffer-size</code></td><td><code>4k</code></td></tr>
             <tr><td><code>enable-underscores-in-headers</code></td><td><code>false</code></td></tr>
             <tr><td><code>whitelist-source-range</code></td><td>none; the allow list of Ingresses without their own</td></tr>
+            <tr><td><code>use-forwarded-headers</code>, <code>enable-real-ip</code>, <code>use-proxy-protocol</code>, <code>compute-full-forwarded-for</code></td><td><code>false</code>; see <a href="#client-address">client address</a></td></tr>
+            <tr><td><code>proxy-real-ip-cidr</code></td><td><code>0.0.0.0/0</code></td></tr>
+            <tr><td><code>forwarded-for-header</code></td><td><code>X-Forwarded-For</code></td></tr>
+            <tr><td><code>generate-request-id</code></td><td><code>true</code></td></tr>
             <tr><td><code>hsts</code></td><td><code>false</code></td></tr>
             <tr><td><code>hsts-max-age</code>, <code>hsts-include-subdomains</code>, <code>hsts-preload</code></td><td><code>31536000</code>, <code>true</code>, <code>false</code>; used when <code>hsts</code> is on</td></tr>
           </tbody>
@@ -494,7 +511,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <dt>An Ingress is ignored.</dt>
           <dd>Check that its <code>ingressClassName</code>, or without one its <code>kubernetes.io/ingress.class</code> annotation, matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
           <dt>Allow lists or rate limits apply to the wrong address.</dt>
-          <dd>The controller sees the TCP peer. Set <code>externalTrafficPolicy: Local</code> on its Service so the client address is preserved.</dd>
+          <dd>The controller sees whoever connects to it. Set <code>externalTrafficPolicy: Local</code> on its Service, or tell it about the proxies in front: see <a href="#client-address">client address</a>.</dd>
           <dt>Gateway stays <code>AddressNotAssigned</code>.</dt>
           <dd>The Gateway's data plane Service (<code>&lt;gateway&gt;-&lt;gatewayclass&gt;</code>, type <code>LoadBalancer</code>) has no address. Install a load balancer such as MetalLB or your cloud's. <code>--status-address</code> only applies to Gateways in shared mode.</dd>
           <dt>A Gateway data plane is not ready.</dt>

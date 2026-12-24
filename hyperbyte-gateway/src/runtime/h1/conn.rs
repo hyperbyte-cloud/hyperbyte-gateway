@@ -280,7 +280,10 @@ pub(super) struct Conn {
     slot: usize,
     client: ClientIo,
     peer: SocketAddr,
-    client_ip: IpAddr,
+    /// The port that a PROXY header says the client connected to.
+    asked_port: Option<u16>,
+    /// Nothing has been read yet: with `use-proxy-protocol` a PROXY header comes first.
+    untouched: bool,
     local_ip: Option<IpAddr>,
     c_readable: bool,
     /// The kernel has said that the client closed or broke.
@@ -328,7 +331,8 @@ impl Conn {
             slot,
             client,
             peer,
-            client_ip: peer.ip(),
+            asked_port: None,
+            untouched: true,
             local_ip,
             c_readable: true,
             c_closed: false,
@@ -468,6 +472,9 @@ impl Conn {
     fn drive(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
         self.unfinished = false;
         for _ in 0..64 {
+            if self.untouched && !self.read_proxy_header(plan, scratch)? {
+                return Ok(true);
+            }
             if !self.sniff(registry, scratch)? {
                 return Ok(true);
             }
@@ -480,6 +487,48 @@ impl Conn {
         }
         self.unfinished = true;
         Ok(true)
+    }
+
+    /// Take the PROXY header off the connection, if there has to be one, and nothing after it.
+    /// `Ok(false)` while waiting for more of it, `Err` when there is something else.
+    fn read_proxy_header(&mut self, plan: &Plan, scratch: &mut [u8]) -> Alive {
+        use super::proxy_protocol::{parse, Parse, MAX};
+        if !plan.real_ip.proxy_protocol {
+            self.untouched = false;
+            return Ok(true);
+        }
+        let (ClientIo::Plain(tcp) | ClientIo::Sniff(tcp)) = &mut self.client else {
+            return Err(());
+        };
+        let n = match tcp.peek(&mut scratch[..MAX]) {
+            Ok(0) => return Err(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
+                self.c_readable = false;
+                return Ok(false);
+            }
+            Err(_) => return Err(()),
+        };
+        match parse(&scratch[..n]) {
+            // Peeked bytes stay queued, so only new data brings a new readiness event.
+            Parse::Incomplete => {
+                self.c_readable = false;
+                Ok(false)
+            }
+            Parse::Invalid => {
+                log::debug!("{}: no PROXY header, which use-proxy-protocol asks for", self.peer);
+                Err(())
+            }
+            Parse::Header { len, ends } => {
+                tcp.read_exact(&mut scratch[..len]).map_err(|_| ())?;
+                if let Some((client, asked)) = ends.filter(|_| plan.real_ip.trusts(self.peer.ip())) {
+                    self.peer = super::net::canonical(client);
+                    self.asked_port = Some(asked.port());
+                }
+                self.untouched = false;
+                Ok(true)
+            }
+        }
     }
 
     /// TLS port: route on the ClientHello before any byte is consumed. `Ok(true)` when the
@@ -519,7 +568,7 @@ impl Conn {
             use std::os::fd::{FromRawFd, IntoRawFd};
             // SAFETY: the descriptor comes from `tcp`, which gives up ownership here.
             let socket = unsafe { std::net::TcpStream::from_raw_fd(tcp.into_raw_fd()) };
-            if !h2.send(socket, self.peer) {
+            if !h2.send(socket, self.peer, self.asked_port) {
                 log::warn!("HTTP/2 handoff is not running; closing the connection");
             }
             return Err(());
@@ -733,7 +782,8 @@ impl Conn {
         let head_method = head.method.eq_ignore_ascii_case("HEAD");
         let upgrade = head.upgrade;
         let idempotent = matches!(head.method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE");
-        let action = dispatch(plan, &head, self.client_ip, self.local_ip, self.client.is_tls(), self.opts.handoff.is_some());
+        let via = plan::Via { peer: self.peer.ip(), tls: self.client.is_tls(), port: self.asked_port };
+        let action = dispatch(plan, &head, via, self.local_ip, self.opts.handoff.is_some());
         drop(head);
         self.inbuf.drain(..head_len);
         let target = match action {
@@ -1431,11 +1481,32 @@ fn http_date() -> String {
     })
 }
 
+fn push_length(out: &mut Vec<u8>, length: u64) {
+    let mut digits = [0; 20];
+    let (mut at, mut left) = (digits.len(), length);
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(b"Content-Length: ");
+    out.extend_from_slice(&digits[at..]);
+    out.extend_from_slice(b"\r\n");
+}
+
 /// The response head the client sees: upstream end-to-end headers, the route's
 /// response headers, and framing and `Connection` written by the proxy.
 fn client_head(ex: &Exchange, rh: &ResponseHead<'_>, framing: HeadFraming) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", rh.status, rh.reason).as_bytes());
+    // Written by hand: every answer has one.
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend([rh.status / 100 % 10, rh.status / 10 % 10, rh.status % 10].map(|digit| b'0' + digit as u8));
+    out.push(b' ');
+    out.extend_from_slice(rh.reason.as_bytes());
+    out.extend_from_slice(b"\r\n");
     let push = |out: &mut Vec<u8>, name: &str, value: &[u8]| {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
@@ -1454,10 +1525,10 @@ fn client_head(ex: &Exchange, rh: &ResponseHead<'_>, framing: HeadFraming) -> Ve
     match framing {
         HeadFraming::NoBody => {
             if let Some(n) = rh.content_length.filter(|_| rh.status != 204 && rh.status >= 200) {
-                push(&mut out, "Content-Length", n.to_string().as_bytes());
+                push_length(&mut out, n);
             }
         }
-        HeadFraming::Length(n) => push(&mut out, "Content-Length", n.to_string().as_bytes()),
+        HeadFraming::Length(n) => push_length(&mut out, n),
         HeadFraming::Stream if !ex.client_v10 => push(&mut out, "Transfer-Encoding", b"chunked"),
         HeadFraming::Stream => {}
         HeadFraming::Upgrade => {
@@ -1470,4 +1541,16 @@ fn client_head(ex: &Exchange, rh: &ResponseHead<'_>, framing: HeadFraming) -> Ve
     push(&mut out, "Connection", if close { b"close" } else { b"keep-alive" });
     out.extend_from_slice(b"\r\n");
     out
+}
+
+#[cfg(test)]
+mod length_tests {
+    #[test]
+    fn lengths_are_written_as_they_are() {
+        for n in [0, 7, 10, 99, 100, 65_536, u64::MAX] {
+            let mut out = Vec::new();
+            super::push_length(&mut out, n);
+            assert_eq!(out, format!("Content-Length: {n}\r\n").as_bytes());
+        }
+    }
 }

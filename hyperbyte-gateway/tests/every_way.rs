@@ -189,8 +189,8 @@ fn a_client_cannot_speak_for_the_gateway() {
             ("X-Forwarded-Port", "666"),
             ("X-Scheme", "evil"),
             ("X-Forwarded-Scheme", "evil"),
-            ("X-Original-Forwarded-For", "6.6.6.6"),
-            ("X-Original-Forwarded-Host", "evil"),
+            ("X-Original-Forwarded-For", "7.7.7.7"),
+            ("X-Original-Forwarded-Host", "worse"),
             ("X-Hb-Client-Addr", "6.6.6.6"),
             ("X-Hb-Forwarded-Proto", "evil"),
             ("X-Hb-Admitted", "evil"),
@@ -213,7 +213,16 @@ fn a_client_cannot_speak_for_the_gateway() {
         ] {
             assert_eq!(seen.matches(&format!("\r\n{line}\r\n")).count(), 1, "{via:?} {line}: {seen}");
         }
-        assert!(!seen.contains("6.6.6.6") && !seen.contains("evil") && !seen.contains("666"), "{via:?}: {seen}");
+        // What the client claimed is passed on under the names that say so, as nginx does, and
+        // nowhere else. It cannot use those names itself.
+        let mut seen = seen;
+        for line in ["x-original-forwarded-for: 6.6.6.6", "x-original-forwarded-host: evil"] {
+            assert_eq!(seen.matches(&format!("\r\n{line}\r\n")).count(), 1, "{via:?} {line}: {seen}");
+            seen = seen.replace(line, "");
+        }
+        for claim in ["6.6.6.6", "7.7.7.7", "evil", "worse", "666"] {
+            assert!(!seen.contains(claim), "{via:?} {claim}: {seen}");
+        }
     }
 }
 

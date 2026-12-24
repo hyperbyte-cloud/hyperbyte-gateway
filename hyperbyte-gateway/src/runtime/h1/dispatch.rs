@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::{self, RouteMetrics};
-use crate::plan::{self, match_on, HashInput, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
-use crate::runtime::h1::framing::{normalize_path, BodyKind, RequestHead};
+use crate::plan::{self, match_on, HashInput, InFlight, LbPolicy, LimitSlot, NextUpstream, Origin, Plan, Protocol, Via};
+use crate::runtime::h1::framing::{is_forwarded, normalize_path, BodyKind, RequestHead};
 
 pub(crate) enum Action {
     Reply {
@@ -58,17 +58,10 @@ fn reply(status: u16, body: &'static str) -> Action {
 
 /// Decide what to do with `req`. A reply is counted here; the engine records the rest once
 /// it knows how they ended.
-pub(crate) fn dispatch(
-    plan: &Plan,
-    req: &RequestHead<'_>,
-    client_ip: IpAddr,
-    local_ip: Option<IpAddr>,
-    secure: bool,
-    can_handoff: bool,
-) -> Action {
+pub(crate) fn dispatch(plan: &Plan, req: &RequestHead<'_>, via: Via, local_ip: Option<IpAddr>, can_handoff: bool) -> Action {
     let mut route = metrics::unmatched();
     let mut headers = Vec::new();
-    let mut action = decide(plan, req, client_ip, local_ip, secure, can_handoff, &mut route, &mut headers);
+    let mut action = decide(plan, req, via, local_ip, can_handoff, &mut route, &mut headers);
     if let Action::Reply { status, extra, .. } = &mut action {
         route.count(*status);
         // Refusals carry them too: without CORS headers a script cannot tell a 401 from a
@@ -85,13 +78,13 @@ pub(crate) fn dispatch(
 fn decide<'a>(
     plan: &'a Plan,
     req: &RequestHead<'_>,
-    client_ip: IpAddr,
+    via: Via,
     local_ip: Option<IpAddr>,
-    secure: bool,
     can_handoff: bool,
     route: &mut &'a Arc<RouteMetrics>,
     ours: &mut Vec<(&'static str, String)>,
 ) -> Action {
+    let secure = via.tls;
     if let Some(hsts) = plan.hsts.as_ref().filter(|_| secure) {
         ours.push(("strict-transport-security", hsts.clone()));
     }
@@ -105,8 +98,16 @@ fn decide<'a>(
     let path: &str = &path;
     let header_refs: Vec<(&str, &str)> =
         req.headers.iter().filter_map(|(name, value)| Some((*name, std::str::from_utf8(value).ok()?))).collect();
+    let from = plan.real_ip.origin(via, plan.https_port, |name| {
+        // What the parser set aside, which is nothing for most requests, or a header of another name.
+        let among = if is_forwarded(name) { &req.forwarded } else { &req.headers };
+        let mut values = among.iter().filter(|(have, _)| have.eq_ignore_ascii_case(name));
+        let one = String::from_utf8_lossy(values.next()?.1).into_owned();
+        Some(values.fold(one, |all, (_, more)| format!("{all}, {}", String::from_utf8_lossy(more))))
+    });
+    let client_ip = from.ip;
     let gateway = local_ip.and_then(|ip| plan.gateway_for(ip));
-    let Some(found) = match_on(plan, gateway, req.host, path, &header_refs) else {
+    let Some(mut found) = match_on(plan, gateway, req.host, path, &header_refs) else {
         return reply(404, "not found\n");
     };
     let host_tls = plan.hosts.get(found.host_idx).is_some_and(|h| h.tls);
@@ -144,14 +145,14 @@ fn decide<'a>(
             return reply(204, "");
         }
     }
-    // A connection that is already HTTPS is never redirected to HTTPS.
-    let redirect = !secure
+    // A client that already came over HTTPS, here or to a proxy, is never redirected to it.
+    let redirect = from.scheme == "http"
         && rule
             .and_then(|r| r.force_ssl_redirect.then_some(true))
             .or_else(|| rule.and_then(|r| r.ssl_redirect).map(|flag| flag && host_tls))
             .unwrap_or(plan.ssl_redirect && host_tls);
     if redirect {
-        let loc = plan::https_location(plan, req.host, req.target);
+        let loc = plan::https_location(plan, from.host.as_deref().unwrap_or(req.host), req.target);
         return Action::Reply { status: 308, body: "", extra: vec![("location", loc)] };
     }
     let mut limit = None;
@@ -174,7 +175,7 @@ fn decide<'a>(
                 Some(allowed) => allowed,
                 // A bcrypt hash would hold up every connection of this worker.
                 None if can_handoff => {
-                    let head = handoff_head(req, client_ip, None, secure);
+                    let head = handoff_head(req, via, None);
                     return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
                 }
                 None => auth.check(header),
@@ -219,7 +220,7 @@ fn decide<'a>(
     let set = handle.set.load();
     // The backends behind these protocols are Ingress ones, which have no refused share.
     if set.protocol != Protocol::Http {
-        let head = handoff_head(req, client_ip, use_canary, secure);
+        let head = handoff_head(req, via, use_canary);
         return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
     }
     if set.refuses() {
@@ -229,8 +230,8 @@ fn decide<'a>(
         return Action::Reply { status: 302, body: "", extra: vec![("location", location)] };
     }
     let target = match rule.and_then(|r| r.rewrite.as_deref()) {
-        Some(rewrite) => plan::apply_rewrite(rewrite, &found.captures, req.query),
-        None => req.target.to_string(),
+        Some(rewrite) => std::borrow::Cow::Owned(plan::apply_rewrite(rewrite, &found.captures, req.query)),
+        None => std::borrow::Cow::Borrowed(req.target),
     };
     let client = client_ip.to_string();
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
@@ -257,9 +258,10 @@ fn decide<'a>(
             ours.push(("set-cookie", affinity.set_cookie(&addr.to_string(), secure)));
         }
     }
+    let backend = if use_canary == Some(true) { backend_id.to_string() } else { std::mem::take(&mut found.backend_id) };
     Action::Proxy(ProxyTarget {
         addr,
-        head: build_head(req, &target, rule, &client, plan, secure),
+        head: build_head(req, &target, rule, &client, plan, &from),
         response_headers: std::mem::take(ours),
         limit,
         inflight: set.track(index),
@@ -268,49 +270,64 @@ fn decide<'a>(
         next_upstream: rule.map(|r| r.next_upstream).unwrap_or_default(),
         body_limit,
         head_limit,
-        backend: backend_id.to_string(),
+        backend,
         close_upstream: false,
     })
 }
 
 /// Upstream request head with the headers ingress-nginx sets. No `Connection` header:
 /// HTTP/1.1 is persistent by default, as with ingress-nginx's keepalive upstreams.
-fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, client: &str, plan: &Plan, secure: bool) -> Vec<u8> {
-    let https_port = plan.https_port.to_string();
-    let (port, proto) = if secure { (https_port.as_str(), "https") } else { ("80", "http") };
-    let extra = vec![
+fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, client: &str, plan: &Plan, from: &Origin) -> Vec<u8> {
+    let host = from.host.as_deref().unwrap_or(req.host);
+    let id;
+    let mut extra: Vec<(&str, &str)> = Vec::with_capacity(12);
+    if plan.real_ip.request_ids && !req.headers.iter().any(|(name, value)| is_request_id(name) && !value.is_empty()) {
+        id = plan::request_id();
+        extra.push(("X-Request-ID", id.as_str()));
+    }
+    extra.extend([
         ("X-Real-IP", client),
-        ("X-Forwarded-For", client),
-        ("X-Forwarded-Host", req.host),
-        ("X-Forwarded-Port", port),
-        ("X-Forwarded-Proto", proto),
+        ("X-Forwarded-For", from.forwarded_for.as_deref().unwrap_or(client)),
+        ("X-Forwarded-Host", host),
+        ("X-Forwarded-Port", &from.port),
+        ("X-Forwarded-Proto", &from.scheme),
         // ingress-nginx's own names for it, which applications behind it trust.
-        ("X-Forwarded-Scheme", proto),
-        ("X-Scheme", proto),
-    ];
-    write_head(req, target, rule, extra, plan.underscores_in_headers)
+        ("X-Forwarded-Scheme", &from.scheme),
+        ("X-Scheme", &from.scheme),
+    ]);
+    extra.extend(from.original_for.as_deref().map(|value| ("X-Original-Forwarded-For", value)));
+    extra.extend(from.original_host.as_deref().map(|value| ("X-Original-Forwarded-Host", value)));
+    write_head(req, target, rule, host, extra, plan.underscores_in_headers)
+}
+
+fn is_request_id(name: &str) -> bool {
+    name.len() == 12 && name.eq_ignore_ascii_case("x-request-id")
 }
 
 /// The client's own request for Pingora, which matches the route again and applies all of
 /// it: sending a rewritten path or a stripped password would apply the route twice.
-/// Pingora writes the forwarded headers from the ones only the handoff socket may carry.
-fn handoff_head(req: &RequestHead<'_>, client: IpAddr, canary: Option<bool>, secure: bool) -> Vec<u8> {
-    let client = client.to_string();
-    let mut extra = vec![("X-Hb-Client-Addr", client.as_str()), ("X-Hb-Admitted", "1")];
-    if secure {
+/// So with who it is from: Pingora gets what is known about the connection, in headers that
+/// only the handoff socket may carry, and what the client or its proxy said.
+fn handoff_head(req: &RequestHead<'_>, via: Via, canary: Option<bool>) -> Vec<u8> {
+    let (peer, port) = (via.peer.to_string(), via.port.map(|port| port.to_string()));
+    let mut extra = vec![("X-Hb-Client-Addr", peer.as_str()), ("X-Hb-Admitted", "1")];
+    if via.tls {
         extra.push(("X-Hb-Forwarded-Proto", "https"));
     }
+    extra.extend(port.as_deref().map(|port| ("X-Hb-Port", port)));
     if let Some(hit) = canary {
         extra.push(("X-Hb-Canary", if hit { "1" } else { "0" }));
     }
+    extra.extend(req.forwarded.iter().filter_map(|(name, value)| Some((*name, std::str::from_utf8(value).ok()?))));
     // Pingora drops the header names that should not pass.
-    write_head(req, req.target, None, extra, true)
+    write_head(req, req.target, None, req.host, extra, true)
 }
 
 fn write_head<'a>(
     req: &'a RequestHead<'_>,
     target: &str,
     rule: Option<&plan::PathRule>,
+    host: &str,
     extra: Vec<(&'a str, &'a str)>,
     underscores: bool,
 ) -> Vec<u8> {
@@ -329,11 +346,12 @@ fn write_head<'a>(
     if req.upgrade {
         extra.push(("Connection", "upgrade"));
     }
-    let mut head = Vec::with_capacity(256 + req.headers.len() * 32);
-    let host = [("Host", req.host.as_bytes())];
+    let mut head = Vec::with_capacity(512 + req.head_len);
+    let host = [("Host", host.as_bytes())];
     // ingress-nginx does not pass basic-auth credentials to the upstream.
     let strip_auth = rule.is_some_and(|r| r.auth.is_some());
     let keep = |name: &str| {
+        // An empty X-Request-ID is none, and has been replaced.
         !name.eq_ignore_ascii_case("host")
             && !(strip_auth && name.eq_ignore_ascii_case("authorization"))
             && plan::forwards_header(name, underscores)
@@ -341,14 +359,15 @@ fn write_head<'a>(
     let mods = rule.map(|r| &r.request_headers).filter(|m| !(m.set.is_empty() && m.add.is_empty() && m.remove.is_empty()));
     match mods {
         None => {
-            let headers: Vec<(&str, &[u8])> = host.iter().copied().chain(req.headers.iter().copied().filter(|(n, _)| keep(n))).collect();
-            write_request_head(&mut head, req.method, target, &headers, &extra);
+            let headers =
+                host.iter().copied().chain(req.headers.iter().copied().filter(|(n, v)| keep(n) && (!v.is_empty() || !is_request_id(n))));
+            write_request_head(&mut head, req.method, target, headers, &extra);
         }
         Some(mods) => {
             let mut owned: Vec<(String, String)> = req
                 .headers
                 .iter()
-                .filter(|(n, _)| keep(n))
+                .filter(|(n, v)| keep(n) && (!v.is_empty() || !is_request_id(n)))
                 .map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v).into_owned()))
                 .collect();
             mods.apply(&mut owned);
@@ -357,8 +376,8 @@ fn write_head<'a>(
                 let is = |other: &String| other.eq_ignore_ascii_case(name);
                 !name.starts_with("X-") || !(mods.remove.iter().any(is) || mods.set.iter().any(|(set, _)| is(set)))
             });
-            let headers: Vec<(&str, &[u8])> = host.iter().copied().chain(owned.iter().map(|(n, v)| (n.as_str(), v.as_bytes()))).collect();
-            write_request_head(&mut head, req.method, target, &headers, &extra);
+            let headers = host.iter().copied().chain(owned.iter().map(|(n, v)| (n.as_str(), v.as_bytes())));
+            write_request_head(&mut head, req.method, target, headers, &extra);
         }
     }
     head
@@ -455,7 +474,7 @@ mod tests {
 
     fn run_on(plan: &Plan, raw: &str, secure: bool) -> Action {
         let head = parse_request(raw.as_bytes()).unwrap().unwrap();
-        dispatch(plan, &head, CLIENT.parse().unwrap(), None, secure, true)
+        dispatch(plan, &head, Via { peer: CLIENT.parse().unwrap(), tls: secure, port: None }, None, true)
     }
 
     #[test]
@@ -475,7 +494,7 @@ mod tests {
             "nginx.ingress.kubernetes.io/limit-burst-multiplier": "1"
         }))]);
         let head = parse_request(b"GET / HTTP/1.1\r\nHost: app.example\r\n\r\n").unwrap().unwrap();
-        let from = |ip: &str| dispatch(&plan, &head, ip.parse().unwrap(), None, false, true);
+        let from = |ip: &str| dispatch(&plan, &head, Via { peer: ip.parse().unwrap(), tls: false, port: None }, None, true);
         let limited = |a: &Action| matches!(a, Action::Reply { status: 429, .. });
         assert!(!limited(&from("198.51.100.1")));
         assert!(!limited(&from("198.51.100.1")), "burst 1");
@@ -558,7 +577,8 @@ mod tests {
         assert!(head.contains("X-Forwarded-For: 10.1.0.9\r\n"), "{head}");
         assert!(head.contains("X-Forwarded-Proto: http\r\n"), "{head}");
         assert!(head.contains("Accept: */*\r\n"), "{head}");
-        assert!(!head.contains("6.6.6.6"), "{head}");
+        assert_eq!(head.matches("6.6.6.6").count(), 1, "{head}");
+        assert!(head.contains("\r\nX-Original-Forwarded-For: 6.6.6.6\r\n"), "{head}");
         assert!(!head.to_ascii_lowercase().contains("connection:"), "{head}");
         assert_eq!(head.matches("\r\nHost:").count(), 1, "{head}");
         assert!(head.ends_with("\r\n\r\n"));

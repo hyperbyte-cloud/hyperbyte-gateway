@@ -10,6 +10,7 @@ mod event_loop;
 pub mod framing;
 pub(crate) mod net;
 mod pool;
+mod proxy_protocol;
 
 use std::path::PathBuf;
 use std::sync::Arc;

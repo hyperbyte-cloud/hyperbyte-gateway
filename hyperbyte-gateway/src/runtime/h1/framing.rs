@@ -62,6 +62,8 @@ pub struct RequestHead<'a> {
     pub expect_continue: bool,
     /// End-to-end headers. Hop-by-hop headers and the ones the proxy sets itself are left out.
     pub headers: Vec<(&'a str, &'a [u8])>,
+    /// The client's own `X-Forwarded-For`, `-Host`, `-Port` and `-Proto`: perhaps a proxy's word.
+    pub forwarded: Vec<(&'a str, &'a [u8])>,
     pub head_len: usize,
 }
 
@@ -105,33 +107,36 @@ fn parse_length(v: &[u8]) -> Option<u64> {
 }
 
 /// Headers the proxy drops from a request because they are hop-by-hop or because it sets them.
+/// By length first: that alone lets most headers through.
 fn dropped_request_header(name: &str, upgrade: bool) -> bool {
-    const DROP: [&str; 14] = [
-        "connection",
-        "keep-alive",
-        "te",
-        "transfer-encoding",
-        "content-length",
-        "expect",
-        "proxy",
-        "x-hb-client-addr",
-        "x-hb-forwarded-proto",
-        "x-hb-canary",
-        "x-hb-admitted",
-        "x-real-ip",
-        "x-forwarded-for",
-        "x-forwarded-host",
-    ];
-    // The last two are what ingress-nginx calls the client's own values of others.
-    const DROP_MORE: [&str; 6] = [
-        "x-forwarded-port",
-        "x-forwarded-proto",
-        "x-scheme",
-        "x-forwarded-scheme",
-        "x-original-forwarded-for",
-        "x-original-forwarded-host",
-    ];
-    (!upgrade && eq(name, "upgrade")) || DROP.iter().chain(DROP_MORE.iter()).any(|d| eq(name, d))
+    let any = |names: &[&str]| names.iter().any(|dropped| eq(name, dropped));
+    match name.len() {
+        2 => any(&["te"]),
+        5 => any(&["proxy"]),
+        6 => any(&["expect"]),
+        7 => !upgrade && any(&["upgrade"]),
+        8 => any(&["x-scheme"]),
+        9 => any(&["x-real-ip", "x-hb-port"]),
+        10 => any(&["connection", "keep-alive"]),
+        11 => any(&["x-hb-canary"]),
+        13 => any(&["x-hb-admitted"]),
+        14 => any(&["content-length"]),
+        15 => any(&["x-forwarded-for"]),
+        16 => any(&["x-forwarded-host", "x-forwarded-port", "x-hb-client-addr"]),
+        17 => any(&["transfer-encoding", "x-forwarded-proto"]),
+        18 => any(&["x-forwarded-scheme"]),
+        20 => any(&["x-hb-forwarded-proto"]),
+        // What ingress-nginx calls the client's own values of others.
+        24 => any(&["x-original-forwarded-for"]),
+        25 => any(&["x-original-forwarded-host"]),
+        _ => false,
+    }
+}
+
+pub fn is_forwarded(name: &str) -> bool {
+    // Most names are ruled out by their length.
+    matches!(name.len(), 15..=17)
+        && ["x-forwarded-for", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto"].iter().any(|f| eq(name, f))
 }
 
 /// Line-length limits that httparse does not know about. Only called when the
@@ -258,6 +263,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
     let keep_alive = if version == 1 { !connection_close } else { connection_keep_alive && !connection_close };
 
     let headers = req.headers.iter().filter(|h| !dropped_request_header(h.name, upgrade)).map(|h| (h.name, h.value)).collect();
+    let forwarded = req.headers.iter().filter(|h| is_forwarded(h.name)).map(|h| (h.name, h.value)).collect();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     Ok(Some(RequestHead {
         method,
@@ -272,6 +278,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
         upgrade,
         expect_continue,
         headers,
+        forwarded,
         head_len,
     }))
 }
@@ -533,7 +540,13 @@ fn push_header(out: &mut Vec<u8>, name: &str, value: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-pub fn write_request_head(out: &mut Vec<u8>, method: &str, target: &str, headers: &[(&str, &[u8])], extra: &[(&str, &str)]) {
+pub fn write_request_head<'a>(
+    out: &mut Vec<u8>,
+    method: &str,
+    target: &str,
+    headers: impl Iterator<Item = (&'a str, &'a [u8])>,
+    extra: &[(&str, &str)],
+) {
     out.extend_from_slice(method.as_bytes());
     out.push(b' ');
     out.extend_from_slice(target.as_bytes());
@@ -847,6 +860,42 @@ mod tests {
         assert_eq!(r.reason, "OK");
     }
 
+    /// The list goes by length, where a slip would let a header through.
+    #[test]
+    fn every_header_the_proxy_sets_or_ends_is_dropped() {
+        for name in [
+            "connection",
+            "keep-alive",
+            "te",
+            "transfer-encoding",
+            "content-length",
+            "expect",
+            "proxy",
+            "upgrade",
+            "x-hb-client-addr",
+            "x-hb-forwarded-proto",
+            "x-hb-canary",
+            "x-hb-admitted",
+            "x-hb-port",
+            "x-real-ip",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-proto",
+            "x-scheme",
+            "x-forwarded-scheme",
+            "x-original-forwarded-for",
+            "x-original-forwarded-host",
+        ] {
+            assert!(dropped_request_header(name, false), "{name}");
+            assert!(dropped_request_header(&name.to_uppercase(), false), "{name}");
+        }
+        for name in ["accept", "cookie", "host", "x-request-id", "authorization", "x-forwarded-prefix", "x-user", "origin"] {
+            assert!(!dropped_request_header(name, false), "{name}");
+        }
+        assert!(!dropped_request_header("upgrade", true));
+    }
+
     #[test]
     fn normalize_path_like_nginx() {
         use std::borrow::Cow;
@@ -872,7 +921,7 @@ mod tests {
     #[test]
     fn writes_canonical_request_head() {
         let mut out = Vec::new();
-        write_request_head(&mut out, "GET", "/x", &[("Host", b"a")], &[("X-Real-IP", "1.2.3.4")]);
+        write_request_head(&mut out, "GET", "/x", [("Host", &b"a"[..])].into_iter(), &[("X-Real-IP", "1.2.3.4")]);
         assert_eq!(out, b"GET /x HTTP/1.1\r\nHost: a\r\nX-Real-IP: 1.2.3.4\r\n\r\n");
     }
 }

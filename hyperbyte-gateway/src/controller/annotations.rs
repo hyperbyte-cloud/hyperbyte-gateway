@@ -138,15 +138,7 @@ pub fn audit(ing: &Ingress) -> Vec<Finding> {
 }
 
 /// Keys that let someone in, or keep someone out.
-const ACCESS: [&str; 7] = [
-    "block-cidrs",
-    "block-referers",
-    "block-user-agents",
-    "denylist-source-range",
-    "global-auth-url",
-    "proxy-real-ip-cidr",
-    "use-forwarded-headers",
-];
+const ACCESS: [&str; 5] = ["block-cidrs", "block-referers", "block-user-agents", "denylist-source-range", "global-auth-url"];
 
 /// The keys of the controller's ConfigMap that will not do what they do on ingress-nginx.
 pub fn audit_configmap(config: &ConfigMap) -> Vec<Finding> {
@@ -251,13 +243,13 @@ mod tests {
     fn a_configmap_is_audited_too() {
         let config: ConfigMap = serde_json::from_value(serde_json::json!({"data": {
             "allow-snippet-annotations": "false", "proxy-body-size": "8m", "worker-processes": "4", "use-http2": "true",
-            "http-snippet": "x", "use-forwarded-headers": "true", "ssl-protocols": "TLSv1.3"
+            "http-snippet": "x", "global-auth-url": "http://a", "ssl-protocols": "TLSv1.3", "use-forwarded-headers": "true"
         }}))
         .unwrap();
         let found = audit_configmap(&config);
         let names: Vec<&str> = found.iter().map(|f| f.annotation.as_str()).collect();
-        assert_eq!(names, ["http-snippet", "ssl-protocols", "use-forwarded-headers"]);
-        assert!(found[2].message.contains("NO effect"), "{found:?}");
+        assert_eq!(names, ["global-auth-url", "http-snippet", "ssl-protocols"]);
+        assert!(found[0].message.contains("NO effect"), "{found:?}");
     }
 
     #[test]
