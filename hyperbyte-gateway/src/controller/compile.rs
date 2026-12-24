@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
@@ -58,6 +59,7 @@ impl Default for WatchConfig {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct ClusterView<'a> {
     pub ingresses: &'a [Ingress],
     pub services: &'a [Service],
@@ -70,6 +72,70 @@ pub struct ClusterView<'a> {
     pub http_routes: &'a [crate::controller::gateway::HTTPRoute],
     pub grants: &'a [crate::controller::gateway::ReferenceGrant],
     pub namespaces: &'a [k8s_openapi::api::core::v1::Namespace],
+}
+
+/// A [`ClusterView`] whose objects are found by name, not by looking through all of them for
+/// every path of every Ingress. Of two with one name, the first counts.
+pub(crate) struct Indexed<'a> {
+    view: ClusterView<'a>,
+    names: Rc<Names<'a>>,
+}
+
+/// Namespace and name.
+type Key<'a> = (&'a str, &'a str);
+
+struct Names<'a> {
+    services: HashMap<Key<'a>, &'a Service>,
+    secrets: HashMap<Key<'a>, &'a Secret>,
+    /// By the name of their Service.
+    slices: HashMap<Key<'a>, Vec<&'a EndpointSlice>>,
+}
+
+fn by_name<'a, T: kube::Resource>(items: &'a [T]) -> HashMap<Key<'a>, &'a T> {
+    let mut out = HashMap::with_capacity(items.len());
+    for item in items {
+        if let (Some(namespace), Some(name)) = (item.meta().namespace.as_deref(), item.meta().name.as_deref()) {
+            out.entry((namespace, name)).or_insert(item);
+        }
+    }
+    out
+}
+
+impl<'a> Indexed<'a> {
+    pub(crate) fn new(view: &ClusterView<'a>) -> Self {
+        let mut slices: HashMap<Key<'a>, Vec<&'a EndpointSlice>> = HashMap::new();
+        for slice in view.slices {
+            let service = slice.metadata.labels.as_ref().and_then(|l| l.get("kubernetes.io/service-name"));
+            if let (Some(namespace), Some(service)) = (slice.metadata.namespace.as_deref(), service) {
+                slices.entry((namespace, service)).or_default().push(slice);
+            }
+        }
+        let names = Names { services: by_name(view.services), secrets: by_name(view.secrets), slices };
+        Self { view: *view, names: Rc::new(names) }
+    }
+
+    fn with_gateways(&self, gateways: &'a [crate::controller::gateway::Gateway]) -> Self {
+        Self { view: ClusterView { gateways, ..self.view }, names: Rc::clone(&self.names) }
+    }
+
+    fn service(&self, namespace: &str, name: &str) -> Option<&'a Service> {
+        self.names.services.get(&(namespace, name)).copied()
+    }
+
+    pub(crate) fn secret(&self, namespace: &str, name: &str) -> Option<&'a Secret> {
+        self.names.secrets.get(&(namespace, name)).copied()
+    }
+
+    fn slices_of<'s>(&'s self, namespace: &'s str, service: &'s str) -> &'s [&'a EndpointSlice] {
+        self.names.slices.get(&(namespace, service)).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl<'a> std::ops::Deref for Indexed<'a> {
+    type Target = ClusterView<'a>;
+    fn deref(&self) -> &ClusterView<'a> {
+        &self.view
+    }
 }
 
 pub struct CompileOutput {
@@ -86,16 +152,18 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     // Dropping them is ingress-nginx's rule; the Gateway API has none.
     plan.underscores_in_headers |= cfg.only_gateway.is_some();
 
+    let view = &Indexed::new(view);
     let mut selected = Vec::new();
     let ingresses: &[Ingress] = if cfg.only_gateway.is_some() { &[] } else { view.ingresses };
     for ing in ingresses {
-        let name = object_name(&ing.metadata);
-        if snippet_present(ing) {
-            rejected.push(format!("{name}: snippet annotations are rejected (configuration-snippet, server-snippet)"));
-            log::error!("rejecting ingress {name}: snippet annotations inject raw nginx and are not supported");
+        // Another controller's Ingress is its business, whatever it asks for.
+        if !ingress_selected(ing, cfg) {
             continue;
         }
-        if !ingress_selected(ing, cfg) {
+        if snippet_present(ing) {
+            let name = object_name(&ing.metadata);
+            rejected.push(format!("{name}: snippet annotations are rejected (configuration-snippet, server-snippet)"));
+            log::error!("rejecting ingress {name}: snippet annotations inject raw nginx and are not supported");
             continue;
         }
         selected.push(ing);
@@ -118,17 +186,18 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
 
     let mut defaults = Vec::new();
     let mut host_certs = HostCerts::default();
+    let mut hosts = HashMap::new();
     for ing in primaries {
-        push_ingress(&mut plan, view, ing, &mut defaults, &mut host_certs, &mut rejected);
+        push_ingress(&mut plan, view, ing, &mut hosts, &mut defaults, &mut host_certs, &mut rejected);
     }
     host_certs.install(&mut plan, &mut rejected);
-    attach_canaries(&mut plan, view, &canaries);
+    attach_canaries(&mut plan, view, &hosts, &canaries);
     // A default backend is a `/` rule that loses to every path an Ingress spells out: the
     // first rule wins a tie, so these go last. Being a rule, it carries its Ingress's
     // annotations, access control included.
     for (host, rule) in defaults {
-        if let Some(route) = plan.hosts.iter_mut().find(|h| h.gateway.is_empty() && h.name == host) {
-            route.paths.push(rule);
+        if let Some(at) = hosts.get(&host) {
+            plan.hosts[*at].paths.push(rule);
         }
     }
     plan.hosts.iter_mut().for_each(enforce_regex);
@@ -141,7 +210,7 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
             .collect(),
         None => Vec::new(),
     };
-    let gw_view = ClusterView { gateways: if cfg.only_gateway.is_some() { &only } else { view.gateways }, ..*view };
+    let gw_view = view.with_gateways(if cfg.only_gateway.is_some() { &only } else { view.gateways });
     let gateway = if cfg.serve_gateways {
         crate::controller::gateway::merge(&mut plan, cfg, &gw_view)
     } else {
@@ -152,12 +221,13 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
 
     if let Some(secret) = view.default_secret {
         if let Some(cert) = secret_cert(secret) {
-            plan.default_cert = Some(Arc::new(cert));
+            plan.default_cert = Some(cert);
         }
     }
     if cfg.only_gateway.is_none() && plan.default_cert.is_none() {
         plan.default_cert = placeholder_cert();
     }
+    forget_unused_certs();
     CompileOutput { plan, rejected, gateway }
 }
 
@@ -239,7 +309,7 @@ struct Access {
     denied: bool,
 }
 
-fn access_of(view: &ClusterView<'_>, ing: &Ingress, rejected: &mut Vec<String>) -> Access {
+fn access_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut Vec<String>) -> Access {
     let mut out = Access::default();
     let mut deny = |why: String| {
         rejected.push(format!("{}: {why}; answering 503 instead of serving it unprotected", object_name(&ing.metadata)));
@@ -281,7 +351,7 @@ fn with_realm(mut auth: BasicAuth, ing: &Ingress) -> BasicAuth {
 }
 
 /// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
-fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
+fn auth_of(view: &Indexed<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
     let kind = annotation(ing, "nginx.ingress.kubernetes.io/auth-type").unwrap_or_default().trim().to_ascii_lowercase();
     if kind.is_empty() {
         return Ok(None);
@@ -294,9 +364,7 @@ fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, S
     };
     let own = ing.metadata.namespace.as_deref().unwrap_or("");
     let (ns, name) = reference.split_once('/').unwrap_or((own, reference.as_str()));
-    view.secrets
-        .iter()
-        .find(|s| s.metadata.namespace.as_deref() == Some(ns) && s.metadata.name.as_deref() == Some(name))
+    view.secret(ns, name)
         .and_then(secret_auth)
         .map(|auth| Some(with_realm(auth, ing)))
         .ok_or_else(|| format!("auth-secret {ns}/{name} is missing or has no `auth` key"))
@@ -304,13 +372,16 @@ fn auth_of(view: &ClusterView<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, S
 
 /// The route for `host`, created if this is its first Ingress: every Ingress for one host
 /// shares one server, as in ingress-nginx.
-fn ingress_host<'a>(plan: &'a mut Plan, host: &str) -> &'a mut HostRoute {
-    let at = plan.hosts.iter().position(|h| h.gateway.is_empty() && h.name == host).unwrap_or_else(|| {
+fn ingress_host<'a>(plan: &'a mut Plan, hosts: &mut Hosts, host: &str) -> &'a mut HostRoute {
+    let at = *hosts.entry(host.into()).or_insert_with(|| {
         plan.hosts.push(HostRoute { name: host.into(), gateway: String::new(), tls: false, multi_label: false, paths: Vec::new() });
         plan.hosts.len() - 1
     });
     &mut plan.hosts[at]
 }
+
+/// Where in the plan the hosts of the Ingresses are.
+type Hosts = HashMap<String, usize>;
 
 /// As ingress-nginx: one pattern on a host makes every path of the host a pattern, so all
 /// of them are tried longest first. Otherwise `/(.*)` would beat a plain `/api/v1`.
@@ -334,8 +405,9 @@ fn path_regex(path: &str) -> Result<regex::Regex, regex::Error> {
 
 fn push_ingress(
     plan: &mut Plan,
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     ing: &Ingress,
+    hosts: &mut Hosts,
     defaults: &mut Vec<(String, PathRule)>,
     host_certs: &mut HostCerts,
     rejected: &mut Vec<String>,
@@ -366,7 +438,7 @@ fn push_ingress(
     }
     if rules.is_empty() {
         if let Some(rule) = default_rule {
-            ingress_host(plan, "");
+            ingress_host(plan, hosts, "");
             defaults.push((String::new(), rule));
         }
         return;
@@ -389,7 +461,7 @@ fn push_ingress(
         // Every host of an Ingress with a tls section is served over HTTPS and redirected to
         // it, with the default certificate if nothing better is found.
         let tls = spec.tls.as_ref().is_some_and(|tls| !tls.is_empty());
-        let route = ingress_host(plan, &host);
+        let route = ingress_host(plan, hosts, &host);
         route.paths.extend(paths);
         route.tls |= tls;
         if let Some(rule) = &default_rule {
@@ -495,7 +567,7 @@ fn service_name(backend: &str) -> &str {
     backend.split('/').nth(1).unwrap_or(backend)
 }
 
-fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress]) {
+fn attach_canaries(plan: &mut Plan, view: &Indexed<'_>, hosts: &Hosts, canaries: &[&Ingress]) {
     for ing in canaries {
         let namespace = ing.metadata.namespace.clone().unwrap_or_default();
         let Some(spec) = ing.spec.as_ref() else {
@@ -515,7 +587,7 @@ fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress
             for path in &http.paths {
                 let path_str = path.path.clone().unwrap_or_else(|| "/".into());
                 let id = ensure_backend(plan, view, &namespace, &path.backend, ing);
-                if let Some(slot) = find_path_mut(plan, &host, &path_str) {
+                if let Some(slot) = find_path_mut(plan, hosts, &host, &path_str) {
                     let name = ing.metadata.name.as_deref().unwrap_or("");
                     let metrics = crate::metrics::route(name, &namespace, service_name(&id), &path_str);
                     slot.canary = Some(Canary { backend: id, metrics, weight, header: header.clone(), header_value: header_value.clone() });
@@ -525,14 +597,14 @@ fn attach_canaries(plan: &mut Plan, view: &ClusterView<'_>, canaries: &[&Ingress
     }
 }
 
-fn find_path_mut<'a>(plan: &'a mut Plan, host: &str, path: &str) -> Option<&'a mut PathRule> {
-    let route = plan.hosts.iter_mut().find(|h| h.name == host)?;
+fn find_path_mut<'a>(plan: &'a mut Plan, hosts: &Hosts, host: &str, path: &str) -> Option<&'a mut PathRule> {
+    let route = plan.hosts.get_mut(*hosts.get(host)?)?;
     route.paths.iter_mut().find(|p| p.path_label == path)
 }
 
 fn ensure_backend(
     plan: &mut Plan,
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     namespace: &str,
     backend: &k8s_openapi::api::networking::v1::IngressBackend,
     ing: &Ingress,
@@ -585,43 +657,33 @@ fn lb_policy(ing: &Ingress) -> LbPolicy {
     LbPolicy::RoundRobin
 }
 
-pub(crate) fn service_endpoints(view: &ClusterView<'_>, namespace: &str, service: &str, port: Option<i32>) -> Vec<SocketAddr> {
+pub(crate) fn service_endpoints(view: &Indexed<'_>, namespace: &str, service: &str, port: Option<i32>) -> Vec<SocketAddr> {
     let backend = port.map(|number| k8s_openapi::api::networking::v1::ServiceBackendPort { name: None, number: Some(number) });
     resolve_endpoints(view, namespace, service, backend.as_ref())
 }
 
-pub(crate) fn service_has_port(view: &ClusterView<'_>, namespace: &str, service: &str, port: Option<i32>) -> bool {
+pub(crate) fn service_has_port(view: &Indexed<'_>, namespace: &str, service: &str, port: Option<i32>) -> bool {
     let Some(port) = port else {
         return false;
     };
-    let Some(svc) =
-        view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service))
-    else {
+    let Some(svc) = view.service(namespace, service) else {
         return false;
     };
     svc.spec.as_ref().and_then(|spec| spec.ports.as_ref()).is_some_and(|ports| ports.iter().any(|item| item.port == port))
 }
 
 fn resolve_endpoints(
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     namespace: &str,
     service: &str,
     port: Option<&k8s_openapi::api::networking::v1::ServiceBackendPort>,
 ) -> Vec<SocketAddr> {
-    let svc =
-        view.services.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_deref() == Some(service));
+    let svc = view.service(namespace, service);
     let Some(wanted) = service_port(svc, port) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for slice in view.slices {
-        if slice.metadata.namespace.as_deref() != Some(namespace) {
-            continue;
-        }
-        let svc_label = slice.metadata.labels.as_ref().and_then(|l| l.get("kubernetes.io/service-name")).map(String::as_str);
-        if svc_label != Some(service) {
-            continue;
-        }
+    for slice in view.slices_of(namespace, service) {
         let ports = slice.ports.as_deref().unwrap_or(&[]);
         let Some(number) = wanted.in_slice(ports) else { continue };
         for ep in slice.endpoints.as_deref().unwrap_or(&[]) {
@@ -682,19 +744,17 @@ fn service_port(svc: Option<&Service>, backend: Option<&k8s_openapi::api::networ
 
 /// The certificates of an Ingress's `tls` section, each with the hosts it is listed for.
 fn listed_certs(
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     namespace: &str,
     spec: &k8s_openapi::api::networking::v1::IngressSpec,
 ) -> Vec<(Vec<String>, Arc<CertifiedKey>)> {
     let mut certs = Vec::new();
     for tls in spec.tls.iter().flatten() {
-        let Some(secret) = tls.secret_name.as_ref().and_then(|name| {
-            view.secrets.iter().find(|s| s.metadata.namespace.as_deref() == Some(namespace) && s.metadata.name.as_ref() == Some(name))
-        }) else {
+        let Some(secret) = tls.secret_name.as_ref().and_then(|name| view.secret(namespace, name)) else {
             continue;
         };
         if let Some(cert) = secret_cert(secret) {
-            certs.push((tls.hosts.iter().flatten().map(|host| host.to_ascii_lowercase()).collect(), Arc::new(cert)));
+            certs.push((tls.hosts.iter().flatten().map(|host| host.to_ascii_lowercase()).collect(), cert));
         }
     }
     certs
@@ -769,11 +829,35 @@ impl HostCerts {
     }
 }
 
-pub(crate) fn secret_cert(secret: &Secret) -> Option<CertifiedKey> {
+/// Certificates in use, by the hash of what they were parsed from. Parsing them all again
+/// for every change in the cluster took most of the time of a reconcile.
+static PARSED: Mutex<Option<HashMap<[u8; 32], Weak<CertifiedKey>>>> = Mutex::new(None);
+
+pub(crate) fn secret_cert(secret: &Secret) -> Option<Arc<CertifiedKey>> {
     let data = secret.data.as_ref()?;
     let crt = data.get("tls.crt")?.0.as_slice();
     let key = data.get("tls.key")?.0.as_slice();
-    CertifiedKey::from_pem(crt, key).ok()
+    let mut hash = openssl::sha::Sha256::new();
+    hash.update(&(crt.len() as u64).to_be_bytes());
+    hash.update(crt);
+    hash.update(key);
+    let hash = hash.finish();
+    let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+    let parsed = parsed.get_or_insert_default();
+    if let Some(cert) = parsed.get(&hash).and_then(Weak::upgrade) {
+        return Some(cert);
+    }
+    // With somebody else's key no handshake succeeds: better the default certificate.
+    let cert = CertifiedKey::from_pem(crt, key).ok().filter(CertifiedKey::belongs_together).map(Arc::new)?;
+    parsed.insert(hash, Arc::downgrade(&cert));
+    Some(cert)
+}
+
+/// Drop what no plan uses any more. The plan being served holds on to its own.
+fn forget_unused_certs() {
+    if let Some(parsed) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        parsed.retain(|_, cert| cert.strong_count() > 0);
+    }
 }
 
 fn secret_auth(secret: &Secret) -> Option<BasicAuth> {
@@ -1039,7 +1123,7 @@ mod external_tests {
             grants: &[],
             namespaces: &[],
         };
-        let found: Vec<String> = service_endpoints(&view, "s", "ext", Some(80)).iter().map(ToString::to_string).collect();
+        let found: Vec<String> = service_endpoints(&Indexed::new(&view), "s", "ext", Some(80)).iter().map(ToString::to_string).collect();
         assert_eq!(found, ["192.0.2.7:8443", "[2001:db8::7]:8443"]);
     }
 

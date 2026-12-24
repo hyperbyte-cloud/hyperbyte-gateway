@@ -39,6 +39,11 @@ impl CertifiedKey {
         Ok(Self { leaf, chain, key })
     }
 
+    /// Whether the key is the certificate's.
+    pub fn belongs_together(&self) -> bool {
+        self.leaf.public_key().is_ok_and(|public| public.public_eq(&self.key))
+    }
+
     /// Whether the certificate is valid for `host`: by its DNS names, or its common name
     /// when it has none. `*.example.com` covers one label.
     pub fn covers(&self, host: &str) -> bool {

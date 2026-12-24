@@ -872,3 +872,65 @@ fn an_ingress_is_chosen_by_its_class_or_the_old_annotation() {
         }
     }
 }
+
+/// Beside ingress-nginx, its Ingresses are its business.
+#[test]
+fn another_controllers_snippets_are_not_reported() {
+    use serde_json::json;
+    for (class, reported) in [("nginx", 1), ("other", 0)] {
+        let view = ClusterView {
+            ingresses: &[obj(json!({
+                "metadata": {"name": "i", "namespace": "shop",
+                    "annotations": {"nginx.ingress.kubernetes.io/configuration-snippet": "deny all;"}},
+                "spec": {"ingressClassName": class, "rules": [{"host": "a"}]}
+            }))],
+            services: &[],
+            slices: &[],
+            secrets: &[],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        assert_eq!(compile(&WatchConfig::default(), &view).rejected.len(), reported, "class {class}");
+    }
+}
+
+/// The same Secret is parsed once; a changed one is not mistaken for the old one, and a
+/// certificate with another's key is not used.
+#[test]
+fn certificates_are_kept_between_compiles_and_follow_their_secrets() {
+    use base64::Engine;
+    use serde_json::json;
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let issue = || ca.issue_server(&["a.test".into()]).unwrap();
+    let (first, second) = (issue(), issue());
+    let plan = |crt: &[u8], key: &[u8]| {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let view = ClusterView {
+            ingresses: &[obj(json!({
+                "metadata": {"name": "i", "namespace": "shop"},
+                "spec": {"ingressClassName": "nginx", "tls": [{"hosts": ["a.test"], "secretName": "t"}], "rules": [{"host": "a.test"}]}
+            }))],
+            services: &[],
+            slices: &[],
+            secrets: &[obj(json!({"metadata": {"name": "t", "namespace": "shop"}, "data": {"tls.crt": b64(crt), "tls.key": b64(key)}}))],
+            config: None,
+            default_secret: None,
+            gateway_classes: &[],
+            gateways: &[],
+            http_routes: &[],
+            grants: &[],
+            namespaces: &[],
+        };
+        compile(&WatchConfig::default(), &view).plan
+    };
+    let (one, again, renewed) = (plan(&first.0, &first.1), plan(&first.0, &first.1), plan(&second.0, &second.1));
+    assert!(std::sync::Arc::ptr_eq(&one.certs["a.test"], &again.certs["a.test"]), "parsed once");
+    let der = |plan: &Plan| plan.certs["a.test"].leaf.to_der().unwrap();
+    assert_ne!(der(&one), der(&renewed));
+    assert!(plan(&first.0, &second.1).certs.is_empty(), "the key of another certificate");
+}
