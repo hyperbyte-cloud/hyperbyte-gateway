@@ -77,3 +77,22 @@ fn binary_exit_codes() {
     let (rejected, text) = run_audit(MANIFESTS);
     assert_eq!(rejected, 2, "{text}");
 }
+
+/// What `kubectl get ingress -A -o yaml` prints, and the API's own list, whose items do not
+/// say what they are.
+#[test]
+fn lists_are_looked_into() {
+    let item = |kind: &str| {
+        format!(
+            "- metadata: {{name: login, namespace: shop, annotations: {{nginx.ingress.kubernetes.io/auth-url: 'https://a'}}}}\n  \
+             spec: {{ingressClassName: nginx}}\n{kind}"
+        )
+    };
+    let list = format!("kind: List\nitems:\n{}- kind: Service\n  metadata: {{name: s}}\n", item("  kind: Ingress\n"));
+    let api = format!("kind: IngressList\nitems:\n{}", item(""));
+    for yaml in [list, api] {
+        let results = audit_documents(&yaml, "nginx", false).unwrap();
+        assert_eq!(results.len(), 1, "{yaml}");
+        assert_eq!(results[0].1.len(), 1, "{yaml}");
+    }
+}
