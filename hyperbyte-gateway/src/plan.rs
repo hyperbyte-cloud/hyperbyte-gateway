@@ -1104,6 +1104,11 @@ pub struct Plan {
     /// ConfigMap `proxy-buffer-size`; ingress-nginx defaults to 4k.
     pub proxy_buffer_size: usize,
     pub https_port: u16,
+    /// nginx's `send_timeout` for HTTP/2 clients: how long one may go without taking any of
+    /// its answer. The HTTP/1 engine has its own.
+    pub client_send_timeout: Duration,
+    /// nginx's `keepalive_timeout` for HTTP/2 clients. Read once, at the start.
+    pub client_idle_timeout: Duration,
     /// ConfigMap `enable-underscores-in-headers`. See [`forwards_header`].
     pub underscores_in_headers: bool,
     /// `Strict-Transport-Security` for HTTPS responses, from the ConfigMap's `hsts` keys.
@@ -1130,6 +1135,8 @@ impl Plan {
             body_limit: 1024 * 1024,
             proxy_buffer_size: 4 * 1024,
             https_port: 443,
+            client_send_timeout: Duration::from_secs(60),
+            client_idle_timeout: Duration::from_secs(75),
             underscores_in_headers: false,
             hsts: None,
             exact_hosts: HashMap::new(),

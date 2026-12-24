@@ -105,6 +105,7 @@ impl ProxyHttp for IngressProxy {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let plan = Arc::clone(&ctx.plan);
+        session.as_downstream_mut().set_write_timeout(Some(plan.client_send_timeout));
         join_cookies(session.req_header_mut());
         let target_ok = settle_target(session.req_header_mut())?;
         fill_request(session, ctx);

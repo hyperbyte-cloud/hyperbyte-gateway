@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use pingora::apps::HttpServerOptions;
 use pingora::apps::ServerApp;
 use pingora::protocols::l4::stream::{L4BufferSettings, Stream as L4Stream};
 use pingora::protocols::tls::server::handshake_with_callback;
@@ -51,6 +52,13 @@ pub struct H2Service {
     drain: Arc<Drain>,
 }
 
+/// Pingora keeps idle HTTP/2 connections open for as long as the client does, unless told.
+pub fn client_options(plan: &Plan) -> HttpServerOptions {
+    let mut options = HttpServerOptions::default();
+    options.h2_idle_timeout = Some(plan.client_idle_timeout);
+    options
+}
+
 /// A connected sender and service.
 pub fn h2_handoff(
     plan: Arc<ArcSwap<Plan>>,
@@ -59,7 +67,9 @@ pub fn h2_handoff(
     drain: Arc<Drain>,
 ) -> anyhow::Result<(H2Sender, H2Service)> {
     let (tx, rx) = unbounded_channel();
-    let app = Arc::new(pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access }));
+    let mut app = pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access });
+    app.server_options = Some(client_options(&plan.load()));
+    let app = Arc::new(app);
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
     b.set_alpn_select_callback(|_, offered| pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK));
     let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }), drain };

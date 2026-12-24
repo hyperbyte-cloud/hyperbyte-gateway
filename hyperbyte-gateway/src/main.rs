@@ -283,6 +283,9 @@ fn run(args: Args) -> anyhow::Result<()> {
     let proxy = IngressProxy { plan: Arc::clone(&plan), access: access.clone() };
     // Cleartext HTTP/1 bypasses Pingora's phase machine. TLS and HTTP/2 stay on it.
     let mut service = pingora::proxy::http_proxy_service(&server.configuration, proxy);
+    if let Some(app) = service.app_logic_mut() {
+        app.server_options = Some(hyperbyte_gateway::runtime::h2_handoff::client_options(&plan.load()));
+    }
     // Pingora answers on this socket for either event loop: HTTPS and gRPC backends, and
     // bcrypt logins.
     let fast = matches!(args.http_engine, HttpEngine::Fast) || matches!(args.https_engine, HttpsEngine::Fast);

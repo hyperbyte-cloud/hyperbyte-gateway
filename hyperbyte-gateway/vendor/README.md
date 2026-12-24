@@ -39,6 +39,10 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
   check rejects a valid connection. With `tracing` capped at `warn` in release builds:
   +1.5% to +4% HTTP/2 requests per CPU-second on n3.
 
+- `protocols/http/v2/server.rs`: the write timeout runs while an HTTP/2 client takes
+  nothing, not over a whole block of the body, which would also end clients that are only
+  slow. `tests/h2_clients.rs::a_slow_reader_gets_everything` fails without it.
+
 ## pingora-proxy.patch
 
 Three changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails

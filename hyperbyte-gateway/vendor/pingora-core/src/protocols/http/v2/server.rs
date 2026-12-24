@@ -664,16 +664,9 @@ impl HttpSession {
 
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
-        match self.write_timeout {
-            Some(t) => match timeout(t, self.do_write_body(data, end)).await {
-                Ok(res) => res,
-                Err(_) => Error::e_explain(
-                    ErrorType::WriteTimedout,
-                    format!("writing body, timeout: {t:?}"),
-                ),
-            },
-            None => self.do_write_body(data, end).await,
-        }
+        // hyperbyte-gateway patch: `do_write_body` applies the write timeout to each part the
+        // client takes. Over all of `data` it would also end clients that are only slow.
+        self.do_write_body(data, end).await
     }
 
     async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
