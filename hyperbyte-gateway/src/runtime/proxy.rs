@@ -156,19 +156,14 @@ impl ProxyHttp for IngressProxy {
         ctx.read_timeout = plan.read_timeout;
         ctx.send_timeout = plan.send_timeout;
 
-        let header_pairs: Vec<(String, String)> = session
-            .req_header()
-            .headers
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
-            .collect();
-        let header_refs: Vec<(&str, &str)> = header_pairs.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let headers: Vec<(&str, &str)> =
+            session.req_header().headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
         let gateway = session
             .downstream_session
             .server_addr()
             .and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
             .and_then(|ip| plan.gateway_for(ip));
-        let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &header_refs) else {
+        let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &headers) else {
             return respond(session, 404, "not found\n").await.map(|_| true);
         };
         ctx.matched = true;
@@ -341,12 +336,11 @@ impl ProxyHttp for IngressProxy {
         let plan = &ctx.plan;
         let scheme = if is_https(session, ctx) { "https" } else { "http" };
         let port = if is_https(session, ctx) { plan.https_port.to_string() } else { "80".into() };
-        let host = ctx.host.clone();
-        header(upstream_request, "Host", &host)?;
+        header(upstream_request, "Host", &ctx.host)?;
         header(upstream_request, "X-Real-IP", &ctx.remote)?;
         // The client's own value is replaced, not extended: backends would trust it.
         header(upstream_request, "X-Forwarded-For", &ctx.remote)?;
-        header(upstream_request, "X-Forwarded-Host", &host)?;
+        header(upstream_request, "X-Forwarded-Host", &ctx.host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
         // ingress-nginx's own names for it, which applications behind it trust.

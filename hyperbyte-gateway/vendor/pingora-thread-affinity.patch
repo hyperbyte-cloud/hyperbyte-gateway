@@ -92,6 +92,46 @@ diff -ruN pingora-core-0.9.1/src/connectors/mod.rs pingora-core/src/connectors/m
  #[cfg(all(test, unix))]
  pub(crate) mod test_utils {
      use tokio::io::AsyncWriteExt;
+diff -ruN pingora-core-0.9.1/src/protocols/http/v1/body.rs pingora-core/src/protocols/http/v1/body.rs
+--- pingora-core-0.9.1/src/protocols/http/v1/body.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/protocols/http/v1/body.rs	2026-12-24 03:48:56.245438756 +0000
+@@ -174,13 +174,11 @@
+     }
+ 
+     fn prepare_buf(&mut self, buf_to_rewind: &[u8]) {
+-        let mut body_buf = BytesMut::with_capacity(self.body_buf_size.max(buf_to_rewind.len()));
+-        if !buf_to_rewind.is_empty() {
+-            self.rewind_buf_len = buf_to_rewind.len();
+-            // TODO: this is still 1 copy. Make it zero
+-            body_buf.put_slice(buf_to_rewind);
+-        }
+-        self.body_buf = Some(body_buf);
++        // Only what is there: a short body is often complete by now, and whoever has to read
++        // more makes room for it, as after [`Self::prepare_owned_buf`].
++        self.rewind_buf_len = buf_to_rewind.len();
++        // TODO: this is still 1 copy. Make it zero
++        self.body_buf = Some(BytesMut::from(buf_to_rewind));
+     }
+ 
+     /// Adopt `buf_to_rewind` as the body buffer instead of copying it.
+@@ -2049,6 +2047,17 @@
+     }
+ 
+     #[tokio::test]
++    async fn a_body_that_came_with_its_header_needs_no_large_buffer() {
++        let mut mock_io = Builder::new().build();
++        let mut body_reader = BodyReader::new(true);
++        body_reader.init_content_length(3, b"abc");
++        assert!(body_reader.body_buf.as_ref().unwrap().capacity() < BODY_BUFFER_SIZE);
++        let all = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
++        assert_eq!(body_reader.get_body(&all), b"abc");
++        assert!(body_reader.body_done());
++    }
++
++    #[tokio::test]
+     async fn partial_owned_body_allocates_only_remaining_content_length() {
+         let mut mock_io = Builder::new().read(b"bc").build();
+         let mut body_reader = BodyReader::new(false);
 diff -ruN pingora-core-0.9.1/src/protocols/http/v2/client.rs pingora-core/src/protocols/http/v2/client.rs
 --- pingora-core-0.9.1/src/protocols/http/v2/client.rs	2006-07-24 02:21:28.000000000 +0100
 +++ pingora-core/src/protocols/http/v2/client.rs	2026-12-18 10:27:27.260202386 +0000

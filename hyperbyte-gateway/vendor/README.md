@@ -43,6 +43,10 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
   nothing, not over a whole block of the body, which would also end clients that are only
   slow. `tests/h2_clients.rs::a_slow_reader_gets_everything` fails without it.
 
+- `protocols/http/v1/body.rs`: the buffer for a response body starts at the size of what
+  came with the header, not always at 64 KiB. With borrowed headers in `request_filter`,
+  2.9% fewer user instructions per small HTTP/2 request.
+
 ## pingora-proxy.patch
 
 Changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
