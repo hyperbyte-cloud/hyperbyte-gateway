@@ -793,9 +793,9 @@ fn the_configmaps_allow_list_applies_where_an_ingress_has_none() {
     assert_eq!(of(own, everyone), (vec!["192.0.2.0/24".to_string()], false, vec![]));
     let (_, denied, rejected) = of(json!({}), json!({"whitelist-source-range": "nonsense"}));
     assert!(denied && rejected.len() == 1, "{rejected:?}");
-    for key in ["denylist-source-range", "block-cidrs", "global-auth-url"] {
-        let (_, _, rejected) = of(json!({}), json!({key: "x"}));
-        assert!(rejected.len() == 1 && rejected[0].contains(key), "{key}: {rejected:?}");
+    for (key, shut) in [("denylist-source-range", true), ("block-cidrs", false), ("global-auth-url", true)] {
+        let (_, denied, rejected) = of(json!({}), json!({key: "x"}));
+        assert!(rejected.len() == 1 && rejected[0].contains(key) && denied == shut, "{key}: {rejected:?}");
     }
 }
 

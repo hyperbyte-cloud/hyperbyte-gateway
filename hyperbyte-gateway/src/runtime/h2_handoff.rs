@@ -25,22 +25,28 @@ use pingora::tls::ssl::{AlpnError, SslAcceptor, SslMethod};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::plan::Plan;
-use crate::runtime::{AccessLog, Drain, DynamicCerts, IngressProxy};
+use crate::runtime::{Acceptors, AccessLog, Drain, DynamicCerts, IngressProxy};
 
 /// Name of the service; also the name of its threads.
 pub const SERVICE_NAME: &str = "HTTP/2 handoff";
 
-/// The socket, the client, and the port a PROXY header says it connected to.
-type Conn = (std::net::TcpStream, SocketAddr, Option<u16>);
+/// A connection whose ClientHello was only looked at.
+pub struct Conn {
+    pub socket: std::net::TcpStream,
+    pub peer: SocketAddr,
+    /// The port a PROXY header says it connected to.
+    pub asked_port: Option<u16>,
+    pub sni: Option<String>,
+}
 
 /// Where the fast engine sends HTTP/2 connections.
 #[derive(Clone, Debug)]
 pub struct H2Sender(UnboundedSender<Conn>);
 
 impl H2Sender {
-    /// Hand over `socket`. False when the service has stopped (the socket is closed).
-    pub fn send(&self, socket: std::net::TcpStream, peer: SocketAddr, asked_port: Option<u16>) -> bool {
-        self.0.send((socket, peer, asked_port)).is_ok()
+    /// Hand over `conn`. False when the service has stopped (the socket is closed).
+    pub fn send(&self, conn: Conn) -> bool {
+        self.0.send(conn).is_ok()
     }
 }
 
@@ -48,7 +54,7 @@ impl H2Sender {
 pub struct H2Service {
     rx: Mutex<Option<UnboundedReceiver<Conn>>>,
     app: Arc<HttpProxy<IngressProxy>>,
-    acceptor: Arc<SslAcceptor>,
+    acceptors: Acceptors,
     certs: Arc<DynamicCerts>,
     drain: Arc<Drain>,
 }
@@ -71,9 +77,14 @@ pub fn h2_handoff(
     let mut app = pingora::proxy::http_proxy(conf, IngressProxy { plan: Arc::clone(&plan), access });
     app.server_options = Some(client_options(&plan.load()));
     let app = Arc::new(app);
-    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
-    b.set_alpn_select_callback(|_, offered| pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK));
-    let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptor: Arc::new(b.build()), certs: Arc::new(DynamicCerts { plan }), drain };
+    let acceptors = Acceptors::new(|| {
+        let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+        b.set_alpn_select_callback(|_, offered| {
+            pingora::tls::ssl::select_next_proto(b"\x02h2\x08http/1.1", offered).ok_or(AlpnError::NOACK)
+        });
+        Ok(b)
+    })?;
+    let service = H2Service { rx: Mutex::new(Some(rx)), app, acceptors, certs: Arc::new(DynamicCerts { plan }), drain };
     Ok((H2Sender(tx), service))
 }
 
@@ -89,8 +100,10 @@ impl BackgroundService for H2Service {
         // engine keeps accepting through the grace period, and Kubernetes keeps sending
         // new connections until the endpoint removal propagates. Sessions get the
         // shutdown signal and close gracefully.
-        while let Some((socket, peer, asked_port)) = rx.recv().await {
-            let (app, acceptor, certs) = (Arc::clone(&self.app), Arc::clone(&self.acceptor), Arc::clone(&self.certs));
+        while let Some(conn) = rx.recv().await {
+            let (app, certs) = (Arc::clone(&self.app), Arc::clone(&self.certs));
+            let acceptor = Arc::clone(self.acceptors.pick(&certs.plan.load(), conn.sni.as_deref()));
+            let peer = conn.peer;
             // A connection handed over after SIGTERM must not see the signal as new:
             // Pingora would send it GOAWAY at once. Marking it seen serves the connection
             // until the process exits, as the HTTP/1 engine does; connections from before
@@ -100,7 +113,7 @@ impl BackgroundService for H2Service {
             // The task registers the socket with the runtime it runs on, so every read
             // and write of this connection happens on that one thread.
             handles[next % handles.len()].spawn(async move {
-                if let Err(err) = serve(app, acceptor, certs, socket, (peer, asked_port), shutdown).await {
+                if let Err(err) = serve(app, acceptor, certs, conn, shutdown).await {
                     log::debug!("HTTP/2 handoff from {peer}: {err:#}");
                 }
             });
@@ -113,8 +126,7 @@ async fn serve(
     app: Arc<HttpProxy<IngressProxy>>,
     acceptor: Arc<SslAcceptor>,
     certs: Arc<DynamicCerts>,
-    socket: std::net::TcpStream,
-    (peer, asked_port): (SocketAddr, Option<u16>),
+    Conn { socket, peer, asked_port, sni: _ }: Conn,
     shutdown: ShutdownWatch,
 ) -> anyhow::Result<()> {
     let _open = crate::metrics::H2Connection::open();

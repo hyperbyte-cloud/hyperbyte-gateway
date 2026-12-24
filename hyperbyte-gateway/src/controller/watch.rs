@@ -166,6 +166,8 @@ struct Cluster {
     grants: Vec<ReferenceGrant>,
     namespaces: Vec<Namespace>,
     external: External,
+    /// The Secrets that Ingresses name, as of the last list of them.
+    named: std::collections::BTreeSet<(String, String)>,
     /// The kinds that were listed at least once, as their bits.
     listed: u32,
 }
@@ -213,14 +215,22 @@ impl Cluster {
             Ingress false ingresses,
             Service false services,
             EndpointSlice false slices,
-            Secret false secrets,
             GatewayClass true classes,
             Gateway true gateways,
             HttpRoute true routes,
             ReferenceGrant true grants,
             Namespace true namespaces,
         );
-        self.secrets.retain(|s| s.data.as_ref().is_some_and(|d| d.contains_key("tls.crt") || d.contains_key("auth")));
+        let named = crate::controller::access::secrets_used(&self.ingresses);
+        if !named.is_subset(&self.named) {
+            // One that nobody had asked for was not kept.
+            changes.put_back(Kind::Secret);
+        }
+        refresh!(Secret false secrets);
+        let is_named =
+            |s: &Secret| named.contains(&(s.metadata.namespace.clone().unwrap_or_default(), s.metadata.name.clone().unwrap_or_default()));
+        self.secrets.retain(|s| s.data.as_ref().is_some_and(|d| d.contains_key("tls.crt") || d.contains_key("auth")) || is_named(s));
+        self.named = named;
         result
     }
 
@@ -266,7 +276,7 @@ impl External {
         self.running = true;
         let send = self.send.clone();
         tokio::spawn(async move {
-            let lookups = names.into_iter().map(|(id, name)| async move { (id, resolve(&name).await) });
+            let lookups = names.into_iter().map(|(id, name)| async move { (id, crate::names::resolve(&name).await) });
             let _ = send.send(futures_util::future::join_all(lookups).await).await;
         });
     }
@@ -284,31 +294,6 @@ impl External {
         }
         changed
     }
-}
-
-async fn resolve(name: &str) -> Result<Vec<std::net::IpAddr>, String> {
-    let found = match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 0))).await {
-        Ok(Ok(found)) => found.map(|a| a.ip().to_canonical()).collect::<std::collections::BTreeSet<_>>(),
-        Ok(Err(err)) => return Err(format!("{name}: {err}")),
-        Err(_) => return Err(format!("{name}: timed out")),
-    };
-    let (usable, own): (Vec<_>, Vec<_>) = found.into_iter().partition(may_be_a_backend);
-    if !own.is_empty() {
-        log::error!("externalName {name}: {own:?} not used: loopback and link-local addresses are the gateway's own");
-    }
-    Ok(usable)
-}
-
-/// Kubernetes refuses these in EndpointSlices. Through a name they would lead to ports inside
-/// the gateway's pod, or to the cloud's metadata service.
-fn may_be_a_backend(ip: &std::net::IpAddr) -> bool {
-    let link_local = match ip {
-        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
-    };
-    // Amazon's metadata service over IPv6 is in a private range.
-    let metadata = *ip == std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254));
-    !(metadata || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || link_local)
 }
 
 /// `items`' object named by `spec` (`namespace/name`).
@@ -441,7 +426,7 @@ impl Controller {
         cluster: &Cluster,
         config: Option<&ConfigMap>,
     ) -> Result<(), anyhow::Error> {
-        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external, listed: _ } = cluster;
+        let Cluster { ingresses, services, slices, secrets, classes, gateways, routes, grants, namespaces, external, .. } = cluster;
         let with_external;
         let external = &external.addresses;
         let slices = if external.is_empty() {
@@ -1406,10 +1391,10 @@ mod external_tests {
     #[tokio::test]
     async fn external_names_cannot_lead_into_the_gateway() {
         for name in ["localhost", "127.0.0.1", "169.254.169.254", "0.0.0.0", "::1", "::ffff:127.0.0.1", "fe80::1", "fd00:ec2::254"] {
-            assert_eq!(resolve(name).await, Ok(Vec::new()), "{name}");
+            assert_eq!(crate::names::resolve(name).await, Ok(Vec::new()), "{name}");
         }
         for name in ["10.0.0.1", "192.0.2.1", "2001:db8::1", "fd00::1"] {
-            assert_eq!(resolve(name).await.unwrap().len(), 1, "{name}");
+            assert_eq!(crate::names::resolve(name).await.unwrap().len(), 1, "{name}");
         }
     }
 }

@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::{self, RouteMetrics};
-use crate::plan::{self, match_on, HashInput, InFlight, LbPolicy, LimitSlot, NextUpstream, Origin, Plan, Protocol, Via};
+use crate::plan::{
+    self, match_on, ClientCert, HostClientAuth, InFlight, LbPolicy, LimitSlot, NextUpstream, Origin, Plan, Protocol, Refusal, RequestVars,
+    Shown, Verdict, Via,
+};
 use crate::runtime::h1::framing::{is_forwarded, normalize_path, BodyKind, RequestHead};
 
 pub(crate) enum Action {
@@ -52,16 +55,31 @@ pub(crate) struct Timeouts {
     pub send: Duration,
 }
 
+fn refuse(auth: &HostClientAuth, refusal: Refusal) -> Action {
+    if let Some(page) = auth.error_page(refusal) {
+        return Action::Reply { status: 302, body: "", extra: vec![("location", page.to_string())] };
+    }
+    let (status, body) = refusal.answer();
+    reply(status, body)
+}
+
 fn reply(status: u16, body: &'static str) -> Action {
     Action::Reply { status, body, extra: Vec::new() }
 }
 
 /// Decide what to do with `req`. A reply is counted here; the engine records the rest once
 /// it knows how they ended.
-pub(crate) fn dispatch(plan: &Plan, req: &RequestHead<'_>, via: Via, local_ip: Option<IpAddr>, can_handoff: bool) -> Action {
+pub(crate) fn dispatch(
+    plan: &Plan,
+    req: &RequestHead<'_>,
+    via: Via,
+    cert: Option<&ClientCert>,
+    local_ip: Option<IpAddr>,
+    can_handoff: bool,
+) -> Action {
     let mut route = metrics::unmatched();
     let mut headers = Vec::new();
-    let mut action = decide(plan, req, via, local_ip, can_handoff, &mut route, &mut headers);
+    let mut action = decide(plan, req, via, cert, local_ip, can_handoff, &mut route, &mut headers);
     if let Action::Reply { status, extra, .. } = &mut action {
         route.count(*status);
         // Refusals carry them too: without CORS headers a script cannot tell a 401 from a
@@ -79,6 +97,7 @@ fn decide<'a>(
     plan: &'a Plan,
     req: &RequestHead<'_>,
     via: Via,
+    cert: Option<&ClientCert>,
     local_ip: Option<IpAddr>,
     can_handoff: bool,
     route: &mut &'a Arc<RouteMetrics>,
@@ -106,6 +125,9 @@ fn decide<'a>(
         Some(values.fold(one, |all, (_, more)| format!("{all}, {}", String::from_utf8_lossy(more))))
     });
     let client_ip = from.ip;
+    if !plan.blocked.is_empty() && plan.blocked.stops(client_ip, |name| header_value(&header_refs, name)) {
+        return reply(403, "forbidden\n");
+    }
     let gateway = local_ip.and_then(|ip| plan.gateway_for(ip));
     let Some(mut found) = match_on(plan, gateway, req.host, path, &header_refs) else {
         return reply(404, "not found\n");
@@ -129,6 +151,15 @@ fn decide<'a>(
     // The order is nginx's. Redirects and CORS preflights come first (rewrite phase), so
     // nobody is asked for a password over cleartext; then rate limits (preaccess), so they
     // slow down password guessing; then allow lists and passwords (access).
+    let client_auth = plan.hosts.get(found.host_idx).and_then(|host| host.client_auth.as_ref());
+    let mut shown = None;
+    if let Some(auth) = client_auth.filter(|_| secure) {
+        let ours = cert.is_some_and(|cert| plan.find_host(&cert.sni) == Some(found.host_idx));
+        shown = match auth.judge(cert, ours) {
+            Ok(shown) => Some(shown),
+            Err(refusal) => return refuse(auth, refusal),
+        };
+    }
     if let Some(rule) = rule {
         if rule.denied {
             return reply(503, "service unavailable\n");
@@ -155,13 +186,24 @@ fn decide<'a>(
         let loc = plan::https_location(plan, from.host.as_deref().unwrap_or(req.host), req.target);
         return Action::Reply { status: 308, body: "", extra: vec![("location", loc)] };
     }
+    if let Some(auth) = client_auth.filter(|_| !secure) {
+        shown = match auth.judge_cleartext(rule.is_some_and(|rule| rule.open)) {
+            Ok(shown) => Some(shown),
+            Err(refusal) => return refuse(auth, refusal),
+        };
+    }
+    let shown = shown.as_deref();
     let mut limit = None;
     if let Some(rule) = rule {
         limit = rule.limits.acquire(client_ip);
         if limit.is_none() {
             return reply(429, "too many requests\n");
         }
-        if !rule.whitelist.is_empty() && !rule.whitelist.iter().any(|net| net.contains(&client_ip)) {
+        let address = plan::address(&rule.denylist, &rule.whitelist, client_ip);
+        let external = rule.external.is_some();
+        // Whoever has a password to give is not turned away for the address alone.
+        let hopeless = !rule.satisfy_any || (rule.auth.is_none() && !external);
+        if address == Some(false) && hopeless {
             return reply(403, "forbidden\n");
         }
         if let BodyKind::Length(len) = req.body {
@@ -169,18 +211,28 @@ fn decide<'a>(
                 return reply(413, "payload too large\n");
             }
         }
-        if let Some(auth) = &rule.auth {
+        let settled = rule.satisfy_any && address == Some(true);
+        if external {
+            if !can_handoff {
+                return reply(503, "service unavailable\n");
+            }
+            // Pingora asks the service, if it comes to that. It looks at the password too, for a
+            // `401` may lead to the service's sign-in page.
+            let head = handoff_head(req, via, None, shown);
+            return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
+        }
+        if let Some(auth) = rule.auth.as_ref().filter(|_| !settled) {
             let header = header_value(&header_refs, "authorization");
             let allowed = match auth.check_quick(header) {
                 Some(allowed) => allowed,
                 // A bcrypt hash would hold up every connection of this worker.
                 None if can_handoff => {
-                    let head = handoff_head(req, via, None);
+                    let head = handoff_head(req, via, None, shown);
                     return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
                 }
                 None => auth.check(header),
             };
-            if !allowed {
+            if plan::weigh(rule.satisfy_any, address, Some(allowed), false) != Verdict::In {
                 return Action::Reply {
                     status: 401,
                     body: "unauthorized\n",
@@ -220,7 +272,7 @@ fn decide<'a>(
     let set = handle.set.load();
     // The backends behind these protocols are Ingress ones, which have no refused share.
     if set.protocol != Protocol::Http {
-        let head = handoff_head(req, via, use_canary);
+        let head = handoff_head(req, via, use_canary, shown);
         return Action::Handoff { head, timeouts, body_limit, head_limit, metrics: Arc::clone(route), limit };
     }
     if set.refuses() {
@@ -236,13 +288,15 @@ fn decide<'a>(
     let client = client_ip.to_string();
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
     let hash = match &set.policy {
-        LbPolicy::Hash(key) => Some(key.material(&HashInput {
+        LbPolicy::Hash(key) => Some(key.material(&RequestVars {
             target: req.target,
             path,
             query: req.query,
             host: req.host,
             client: &client,
             secure,
+            pass_scheme: &from.scheme,
+            best_host: from.host.as_deref().unwrap_or(req.host),
             method: req.method,
             headers: &header_refs,
         })),
@@ -261,7 +315,7 @@ fn decide<'a>(
     let backend = if use_canary == Some(true) { backend_id.to_string() } else { std::mem::take(&mut found.backend_id) };
     Action::Proxy(ProxyTarget {
         addr,
-        head: build_head(req, &target, rule, &client, plan, &from),
+        head: build_head(req, &target, rule, &client, plan, &from, shown),
         response_headers: std::mem::take(ours),
         limit,
         inflight: set.track(index),
@@ -277,7 +331,15 @@ fn decide<'a>(
 
 /// Upstream request head with the headers ingress-nginx sets. No `Connection` header:
 /// HTTP/1.1 is persistent by default, as with ingress-nginx's keepalive upstreams.
-fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>, client: &str, plan: &Plan, from: &Origin) -> Vec<u8> {
+fn build_head(
+    req: &RequestHead<'_>,
+    target: &str,
+    rule: Option<&plan::PathRule>,
+    client: &str,
+    plan: &Plan,
+    from: &Origin,
+    shown: Option<&Shown>,
+) -> Vec<u8> {
     let host = from.host.as_deref().unwrap_or(req.host);
     let id;
     let mut extra: Vec<(&str, &str)> = Vec::with_capacity(12);
@@ -297,7 +359,10 @@ fn build_head(req: &RequestHead<'_>, target: &str, rule: Option<&plan::PathRule>
     ]);
     extra.extend(from.original_for.as_deref().map(|value| ("X-Original-Forwarded-For", value)));
     extra.extend(from.original_host.as_deref().map(|value| ("X-Original-Forwarded-Host", value)));
-    write_head(req, target, rule, host, extra, plan.underscores_in_headers)
+    if let Some(shown) = shown {
+        extra.extend(shown.values().map(|(at, value)| (plan::CERT_HEADERS[at], value)));
+    }
+    write_head(req, target, rule, host, extra, plan.underscores_in_headers, shown.is_some())
 }
 
 fn is_request_id(name: &str) -> bool {
@@ -308,7 +373,7 @@ fn is_request_id(name: &str) -> bool {
 /// it: sending a rewritten path or a stripped password would apply the route twice.
 /// So with who it is from: Pingora gets what is known about the connection, in headers that
 /// only the handoff socket may carry, and what the client or its proxy said.
-fn handoff_head(req: &RequestHead<'_>, via: Via, canary: Option<bool>) -> Vec<u8> {
+fn handoff_head(req: &RequestHead<'_>, via: Via, canary: Option<bool>, shown: Option<&Shown>) -> Vec<u8> {
     let (peer, port) = (via.peer.to_string(), via.port.map(|port| port.to_string()));
     let mut extra = vec![("X-Hb-Client-Addr", peer.as_str()), ("X-Hb-Admitted", "1")];
     if via.tls {
@@ -319,10 +384,17 @@ fn handoff_head(req: &RequestHead<'_>, via: Via, canary: Option<bool>) -> Vec<u8
         extra.push(("X-Hb-Canary", if hit { "1" } else { "0" }));
     }
     extra.extend(req.forwarded.iter().filter_map(|(name, value)| Some((*name, std::str::from_utf8(value).ok()?))));
+    if let Some(shown) = shown {
+        extra.extend(shown.values().map(|(at, value)| (HANDED_OVER[at], value)));
+    }
     // Pingora drops the header names that should not pass.
-    write_head(req, req.target, None, req.host, extra, true)
+    write_head(req, req.target, None, req.host, extra, true, false)
 }
 
+/// [`plan::CERT_HEADERS`] on their way to Pingora.
+pub(crate) const HANDED_OVER: [&str; 4] = ["X-Hb-Cert-Verify", "X-Hb-Cert-Subject", "X-Hb-Cert-Issuer", "X-Hb-Cert-Pem"];
+
+/// `cert_said`: what the client itself says of its certificate is dropped.
 fn write_head<'a>(
     req: &'a RequestHead<'_>,
     target: &str,
@@ -330,6 +402,7 @@ fn write_head<'a>(
     host: &str,
     extra: Vec<(&'a str, &'a str)>,
     underscores: bool,
+    cert_said: bool,
 ) -> Vec<u8> {
     use crate::runtime::h1::framing::write_request_head;
     let length;
@@ -354,6 +427,7 @@ fn write_head<'a>(
         // An empty X-Request-ID is none, and has been replaced.
         !name.eq_ignore_ascii_case("host")
             && !(strip_auth && name.eq_ignore_ascii_case("authorization"))
+            && !(cert_said && plan::CERT_HEADERS.iter().any(|said| name.eq_ignore_ascii_case(said)))
             && plan::forwards_header(name, underscores)
     };
     let mods = rule.map(|r| &r.request_headers).filter(|m| !(m.set.is_empty() && m.add.is_empty() && m.remove.is_empty()));
@@ -474,7 +548,7 @@ mod tests {
 
     fn run_on(plan: &Plan, raw: &str, secure: bool) -> Action {
         let head = parse_request(raw.as_bytes()).unwrap().unwrap();
-        dispatch(plan, &head, Via { peer: CLIENT.parse().unwrap(), tls: secure, port: None }, None, true)
+        dispatch(plan, &head, Via { peer: CLIENT.parse().unwrap(), tls: secure, port: None }, None, None, true)
     }
 
     #[test]
@@ -494,7 +568,7 @@ mod tests {
             "nginx.ingress.kubernetes.io/limit-burst-multiplier": "1"
         }))]);
         let head = parse_request(b"GET / HTTP/1.1\r\nHost: app.example\r\n\r\n").unwrap().unwrap();
-        let from = |ip: &str| dispatch(&plan, &head, Via { peer: ip.parse().unwrap(), tls: false, port: None }, None, true);
+        let from = |ip: &str| dispatch(&plan, &head, Via { peer: ip.parse().unwrap(), tls: false, port: None }, None, None, true);
         let limited = |a: &Action| matches!(a, Action::Reply { status: 429, .. });
         assert!(!limited(&from("198.51.100.1")));
         assert!(!limited(&from("198.51.100.1")), "burst 1");

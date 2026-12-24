@@ -110,27 +110,26 @@ fn parse_length(v: &[u8]) -> Option<u64> {
 /// By length first: that alone lets most headers through.
 fn dropped_request_header(name: &str, upgrade: bool) -> bool {
     let any = |names: &[&str]| names.iter().any(|dropped| eq(name, dropped));
-    match name.len() {
+    (match name.len() {
         2 => any(&["te"]),
         5 => any(&["proxy"]),
         6 => any(&["expect"]),
         7 => !upgrade && any(&["upgrade"]),
         8 => any(&["x-scheme"]),
-        9 => any(&["x-real-ip", "x-hb-port"]),
+        9 => any(&["x-real-ip"]),
         10 => any(&["connection", "keep-alive"]),
-        11 => any(&["x-hb-canary"]),
-        13 => any(&["x-hb-admitted"]),
         14 => any(&["content-length"]),
         15 => any(&["x-forwarded-for"]),
-        16 => any(&["x-forwarded-host", "x-forwarded-port", "x-hb-client-addr"]),
+        16 => any(&["x-forwarded-host", "x-forwarded-port"]),
         17 => any(&["transfer-encoding", "x-forwarded-proto"]),
         18 => any(&["x-forwarded-scheme"]),
-        20 => any(&["x-hb-forwarded-proto"]),
         // What ingress-nginx calls the client's own values of others.
         24 => any(&["x-original-forwarded-for"]),
         25 => any(&["x-original-forwarded-host"]),
         _ => false,
-    }
+    })
+    // What the engines tell each other.
+    || name.as_bytes().get(..5).is_some_and(|start| start.eq_ignore_ascii_case(b"x-hb-"))
 }
 
 pub fn is_forwarded(name: &str) -> bool {

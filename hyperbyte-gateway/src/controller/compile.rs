@@ -12,9 +12,10 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use regex::RegexBuilder;
 
+use super::access::{access_of, client_auth_of, denied_anyway, with_realm, Access};
 use crate::plan::{
-    Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HashKey, HostRoute, LbPolicy, Limits, NextUpstream,
-    PathKind, PathRule, Plan, Protocol, RealIp,
+    Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HostClientAuth, HostRoute, LbPolicy, Limits, NextUpstream,
+    PathKind, PathRule, Plan, Protocol, RealIp, Template,
 };
 
 const SNIPPET_ANNOTATIONS: &[&str] = &[
@@ -218,6 +219,7 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
         crate::controller::gateway::merge(&mut Plan::empty(), cfg, &gw_view)
     };
     index_hosts(&mut plan);
+    plan.asks_for_certificates = plan.hosts.iter().any(|host| matches!(host.client_auth, Some(HostClientAuth::Asked(_))));
 
     if let Some(secret) = view.default_secret {
         if let Some(cert) = secret_cert(secret) {
@@ -254,12 +256,7 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
             rejected.push(msg);
         }
     }
-    // Not refused outright: that would take every host down.
-    for key in ["denylist-source-range", "block-cidrs", "block-user-agents", "block-referers", "global-auth-url"] {
-        if data.get(key).is_some_and(|v| !v.trim().is_empty()) {
-            rejected.push(format!("configmap key {key} is access control that is not supported; it has NO effect"));
-        }
-    }
+    plan.blocked = super::access::blocked(data, rejected);
     plan.underscores_in_headers = data.get("enable-underscores-in-headers").is_some_and(|v| truthy(v));
     plan.real_ip = real_ip(data, rejected);
     if data.get("hsts").is_some_and(|v| truthy(v)) {
@@ -334,84 +331,22 @@ fn real_ip(data: &std::collections::BTreeMap<String, String>, rejected: &mut Vec
 }
 
 /// `10.0.0.0/8` or `10.0.0.1`.
-fn net_or_address(text: &str) -> Option<ipnet::IpNet> {
+pub(super) fn net_or_address(text: &str) -> Option<ipnet::IpNet> {
     text.parse().ok().or_else(|| text.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
-}
-
-/// Who may use an Ingress, resolved once for all its paths.
-#[derive(Clone, Default)]
-struct Access {
-    whitelist: Vec<ipnet::IpNet>,
-    auth: Option<Arc<BasicAuth>>,
-    denied: bool,
-}
-
-fn access_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut Vec<String>) -> Access {
-    let mut out = Access::default();
-    let mut deny = |why: String| {
-        rejected.push(format!("{}: {why}; answering 503 instead of serving it unprotected", object_name(&ing.metadata)));
-        true
-    };
-    match whitelist_of(ing, view.config) {
-        Ok(nets) => out.whitelist = nets,
-        Err(why) => out.denied = deny(why),
-    }
-    if let Some(name) = unsupported_access(ing) {
-        out.denied = deny(format!("{name} is not supported"));
-    }
-    match auth_of(view, ing) {
-        Ok(auth) => out.auth = auth.map(Arc::new),
-        Err(why) => out.denied = deny(why),
-    }
-    out
-}
-
-/// An annotation that asks for access control this gateway does not have.
-fn unsupported_access(ing: &Ingress) -> Option<&'static str> {
-    let set = |key: &str| annotation(ing, key).is_some_and(|v| !v.trim().is_empty());
-    if set("nginx.ingress.kubernetes.io/auth-url") {
-        return Some("auth-url");
-    }
-    if set("nginx.ingress.kubernetes.io/denylist-source-range") {
-        return Some("denylist-source-range");
-    }
-    let unchecked = annotation(ing, "nginx.ingress.kubernetes.io/auth-tls-verify-client").is_some_and(|v| v.trim() == "off");
-    (set("nginx.ingress.kubernetes.io/auth-tls-secret") && !unchecked).then_some("auth-tls-secret")
-}
-
-/// `auth-realm`, safe to put between quotes in a header.
-fn with_realm(mut auth: BasicAuth, ing: &Ingress) -> BasicAuth {
-    if let Some(realm) = annotation(ing, "nginx.ingress.kubernetes.io/auth-realm") {
-        auth.realm = realm.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).collect();
-    }
-    auth
-}
-
-/// The users an Ingress's `auth-type` asks for; an error when they cannot be loaded.
-fn auth_of(view: &Indexed<'_>, ing: &Ingress) -> Result<Option<BasicAuth>, String> {
-    let kind = annotation(ing, "nginx.ingress.kubernetes.io/auth-type").unwrap_or_default().trim().to_ascii_lowercase();
-    if kind.is_empty() {
-        return Ok(None);
-    }
-    if kind != "basic" {
-        return Err(format!("auth-type {kind} is not supported"));
-    }
-    let Some(reference) = annotation(ing, "nginx.ingress.kubernetes.io/auth-secret") else {
-        return Err("auth-type is set without auth-secret".into());
-    };
-    let own = ing.metadata.namespace.as_deref().unwrap_or("");
-    let (ns, name) = reference.split_once('/').unwrap_or((own, reference.as_str()));
-    view.secret(ns, name)
-        .and_then(secret_auth)
-        .map(|auth| Some(with_realm(auth, ing)))
-        .ok_or_else(|| format!("auth-secret {ns}/{name} is missing or has no `auth` key"))
 }
 
 /// The route for `host`, created if this is its first Ingress: every Ingress for one host
 /// shares one server, as in ingress-nginx.
 fn ingress_host<'a>(plan: &'a mut Plan, hosts: &mut Hosts, host: &str) -> &'a mut HostRoute {
     let at = *hosts.entry(host.into()).or_insert_with(|| {
-        plan.hosts.push(HostRoute { name: host.into(), gateway: String::new(), tls: false, multi_label: false, paths: Vec::new() });
+        plan.hosts.push(HostRoute {
+            name: host.into(),
+            gateway: String::new(),
+            tls: false,
+            multi_label: false,
+            client_auth: None,
+            paths: Vec::new(),
+        });
         plan.hosts.len() - 1
     });
     &mut plan.hosts[at]
@@ -458,6 +393,7 @@ fn push_ingress(
     let certs = listed_certs(view, &namespace, spec);
 
     let access = access_of(view, ing, rejected);
+    let client_auth = client_auth_of(view, ing, rejected);
     let default_rule = spec.default_backend.as_ref().map(|backend| {
         let id = ensure_backend(plan, view, &namespace, backend, ing);
         finish_rule(ing, &namespace, &ingress_name, "/", PathKind::Prefix("/".into()), id, &access)
@@ -475,7 +411,7 @@ fn push_ingress(
     }
     if rules.is_empty() {
         if let Some(rule) = default_rule {
-            ingress_host(plan, hosts, "");
+            ingress_host(plan, hosts, "").asks(client_auth.as_ref());
             defaults.push((String::new(), rule));
         }
         return;
@@ -501,6 +437,7 @@ fn push_ingress(
         let route = ingress_host(plan, hosts, &host);
         route.paths.extend(paths);
         route.tls |= tls;
+        route.asks(client_auth.as_ref());
         if let Some(rule) = &default_rule {
             defaults.push((host, rule.clone()));
         }
@@ -550,6 +487,7 @@ fn finish_rule(
     access: &Access,
 ) -> PathRule {
     let service = service_name(&backend).to_string();
+    let (open, plain) = (access.is_open(path), access.stays_plain(path));
     let limits = Limits {
         rps: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rps")),
         rpm: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm")),
@@ -563,8 +501,8 @@ fn finish_rule(
         // A target equal to the path changes nothing, not even what follows the path.
         rewrite: annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").filter(|target| target != path),
         app_root: annotation(ing, "nginx.ingress.kubernetes.io/app-root"),
-        force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect").is_some_and(|v| truthy(&v)),
-        ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/ssl-redirect").map(|v| truthy(&v)),
+        force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect").is_some_and(|v| truthy(&v)) && !plain,
+        ssl_redirect: if plain { Some(false) } else { annotation(ing, "nginx.ingress.kubernetes.io/ssl-redirect").map(|v| truthy(&v)) },
         connect_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-connect-timeout").and_then(|v| parse_seconds(&v)),
         read_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-read-timeout").and_then(|v| parse_seconds(&v)),
         send_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-send-timeout").and_then(|v| parse_seconds(&v)),
@@ -586,7 +524,11 @@ fn finish_rule(
         affinity: affinity_of(ing, path),
         cors: cors_of(ing),
         whitelist: access.whitelist.clone(),
-        auth: access.auth.clone(),
+        denylist: access.denylist.clone(),
+        auth: access.auth.clone().filter(|_| !open),
+        external: access.external.clone().filter(|_| !open),
+        satisfy_any: access.satisfy_any,
+        open,
         denied: access.denied,
         headers: Vec::new(),
         request_headers: crate::plan::HeaderMod::default(),
@@ -685,7 +627,7 @@ fn ensure_backend(
 
 fn lb_policy(ing: &Ingress) -> LbPolicy {
     if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {
-        if let Ok(key) = HashKey::parse(&expr) {
+        if let Ok(key) = Template::parse(&expr) {
             return LbPolicy::Hash(key);
         }
     }
@@ -898,13 +840,6 @@ fn forget_unused_certs() {
     }
 }
 
-fn secret_auth(secret: &Secret) -> Option<BasicAuth> {
-    let data = secret.data.as_ref()?;
-    let raw = data.get("auth")?.0.clone();
-    let text = String::from_utf8(raw).ok()?;
-    Some(BasicAuth::from_htpasswd(&text))
-}
-
 fn index_hosts(plan: &mut Plan) {
     plan.exact_hosts.clear();
     plan.wildcards.clear();
@@ -970,23 +905,6 @@ fn above_zero(value: Option<String>) -> Option<u32> {
     value?.trim().parse().ok().filter(|n| *n > 0)
 }
 
-/// `whitelist-source-range`: CIDRs or single addresses. One bad entry is an error, as on
-/// ingress-nginx: guessing could lock users out or let everyone in.
-/// The ConfigMap's applies to Ingresses without their own.
-fn whitelist_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Vec<ipnet::IpNet>, String> {
-    let listed = annotation(ing, "nginx.ingress.kubernetes.io/whitelist-source-range")
-        .or_else(|| annotation(ing, "nginx.ingress.kubernetes.io/allowlist-source-range"))
-        .or_else(|| config?.data.as_ref()?.get("whitelist-source-range").cloned());
-    let Some(raw) = listed else {
-        return Ok(Vec::new());
-    };
-    raw.split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| net_or_address(part).ok_or_else(|| format!("whitelist-source-range entry {part:?} is not an address or CIDR")))
-        .collect()
-}
-
 /// Whether this controller serves `ing`, decided as ingress-nginx does: by
 /// `ingressClassName`, else by the annotation from before it, which cert-manager still uses
 /// for its challenges.
@@ -1002,15 +920,15 @@ fn snippet_present(ing: &Ingress) -> bool {
     SNIPPET_ANNOTATIONS.iter().any(|key| annotation(ing, key).is_some())
 }
 
-fn annotation(ing: &Ingress, key: &str) -> Option<String> {
+pub(super) fn annotation(ing: &Ingress, key: &str) -> Option<String> {
     ing.metadata.annotations.as_ref().and_then(|a| a.get(key)).cloned()
 }
 
-fn object_name(meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta) -> String {
+pub(super) fn object_name(meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta) -> String {
     format!("{}/{}", meta.namespace.as_deref().unwrap_or(""), meta.name.as_deref().unwrap_or(""))
 }
 
-fn truthy(value: &str) -> bool {
+pub(super) fn truthy(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
 }
 
@@ -1052,7 +970,7 @@ pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
     let namespace = ing.metadata.namespace.clone().unwrap_or_default();
     let name = ing.metadata.name.clone().unwrap_or_default();
     let auth = Arc::new(with_realm(auth, ing));
-    let denied = whitelist_of(ing, None).is_err() || unsupported_access(ing).is_some();
+    let denied = denied_anyway(ing);
     for host in &mut plan.hosts {
         for path in &mut host.paths {
             if path.namespace == namespace && path.ingress == name {

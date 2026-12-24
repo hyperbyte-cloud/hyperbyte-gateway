@@ -243,10 +243,10 @@ fn access_control_that_cannot_be_enforced_is_503() {
         json!({"whitelist-source-range": "127.0.0.0/8, nonsense"}),
         json!({"allowlist-source-range": "nonsense"}),
         // What this gateway cannot check must not be left open.
-        json!({"auth-url": "http://auth.example/check"}),
-        json!({"auth-tls-secret": "shop/ca"}),
-        json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "optional"}),
-        json!({"denylist-source-range": "192.0.2.0/24"}),
+        json!({"auth-url": "auth.example/check"}),
+        json!({"auth-url": "http://auth.example/", "auth-method": "BREW"}),
+        json!({"auth-type": "basic", "auth-secret": "s", "auth-secret-type": "other"}),
+        json!({"denylist-source-range": "nonsense"}),
     ] {
         let make = || plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr());
         for port in [start_fast(make()), start_pingora(make())] {
@@ -261,6 +261,9 @@ fn access_control_that_cannot_be_enforced_is_503() {
     for (annotations, status) in [
         (json!({"allowlist-source-range": "10.0.0.0/8"}), "403"),
         (json!({"allowlist-source-range": "127.0.0.0/8"}), "200"),
+        // The Secret is missing.
+        (json!({"auth-tls-secret": "shop/ca"}), "403"),
+        (json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "optional"}), "403"),
         (json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "off"}), "200"),
         (json!({"auth-url": ""}), "200"),
     ] {
@@ -370,8 +373,8 @@ fn a_handed_off_request_is_limited_once() {
 
 #[test]
 fn hashing_by_client_or_host_is_the_same_on_both_engines() {
-    use hyperbyte_gateway::plan::HashKey;
-    for key in ["$remote_addr", "$host", "$request_uri"].map(|expr| HashKey::parse(expr).unwrap()) {
+    use hyperbyte_gateway::plan::Template;
+    for key in ["$remote_addr", "$host", "$request_uri"].map(|expr| Template::parse(expr).unwrap()) {
         let origins: Vec<_> = (0..5).map(|_| RecordingOrigin::start(vec![OK2.to_vec()])).collect();
         let addrs: Vec<_> = origins.iter().map(|o| o.addr()).collect();
         let make = || {

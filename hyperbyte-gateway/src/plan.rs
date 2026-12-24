@@ -15,8 +15,11 @@ use pingora::tls::pkey::{PKey, Private};
 use pingora::tls::x509::X509;
 use regex::Regex;
 
-pub use crate::hash::{HashInput, HashKey};
+pub use crate::access::{address, weigh, Blocked, ExternalAuth, ExternalAuthText, Pattern, Verdict};
+pub use crate::client_cert::HEADERS as CERT_HEADERS;
+pub use crate::client_cert::{ClientAuth, ClientCert, Mode, Refusal, Shown};
 pub use crate::origin::{request_id, Origin, RealIp, RequestId, Via};
+pub use crate::template::{RequestVars, Template};
 
 /// Process-wide clock origin so health windows stay comparable across threads.
 pub fn mono_ms() -> u64 {
@@ -207,7 +210,7 @@ fn replace_prefix(path: &str, prefix: &str, repl: &str) -> String {
 pub enum LbPolicy {
     RoundRobin,
     LeastConn,
-    Hash(HashKey),
+    Hash(Template),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1105,7 +1108,14 @@ pub struct PathRule {
     pub affinity: Option<Affinity>,
     pub cors: Option<Cors>,
     pub whitelist: Vec<IpNet>,
+    pub denylist: Vec<IpNet>,
     pub auth: Option<Arc<BasicAuth>>,
+    /// `auth-url`: a service that says who gets in.
+    pub external: Option<Arc<ExternalAuth>>,
+    /// `satisfy: any`: one of address, password and that service is enough.
+    pub satisfy_any: bool,
+    /// Listed in `no-auth-locations`.
+    pub open: bool,
     /// The Ingress asks for access control that cannot be enforced (missing auth Secret,
     /// invalid allow list): answer 503, as ingress-nginx does, rather than serve it open.
     pub denied: bool,
@@ -1128,7 +1138,59 @@ pub struct HostRoute {
     pub tls: bool,
     /// Gateway `*.example.com` matches every name under that suffix. Ingress wildcards stay one label.
     pub multi_label: bool,
+    /// `auth-tls-secret`: clients show a certificate.
+    pub client_auth: Option<HostClientAuth>,
     pub paths: Vec<PathRule>,
+}
+
+impl HostRoute {
+    /// Another Ingress has its say. The first that asks for certificates decides for all paths
+    /// of the host, as on ingress-nginx.
+    pub fn asks(&mut self, auth: Option<&HostClientAuth>) {
+        if self.client_auth.is_none() {
+            self.client_auth = auth.cloned();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum HostClientAuth {
+    Asked(Arc<ClientAuth>),
+    /// `auth-tls-verify-client: off`. The backend is still told that nobody was checked.
+    Off,
+    /// It cannot be enforced, so nobody gets in: 403 for the whole host, as on ingress-nginx.
+    Broken,
+}
+
+impl HostClientAuth {
+    /// Who asks, over TLS. `conn` is missing on a connection from before certificates were
+    /// asked for.
+    pub fn judge(&self, conn: Option<&ClientCert>, sni_is_ours: bool) -> Result<Arc<Shown>, Refusal> {
+        match (self, conn) {
+            (Self::Broken, _) => Err(Refusal::Broken),
+            (Self::Off, _) => Ok(Shown::nobody()),
+            (Self::Asked(auth), Some(conn)) => conn.judge(auth, sni_is_ours),
+            (Self::Asked(_), None) => Err(Refusal::Misdirected),
+        }
+    }
+
+    /// Without TLS nobody can show a certificate. ingress-nginx lets everybody in then; here
+    /// only `open` paths are, on which certificates for the host are renewed.
+    pub fn judge_cleartext(&self, open: bool) -> Result<Arc<Shown>, Refusal> {
+        match self {
+            Self::Broken => Err(Refusal::Broken),
+            Self::Asked(auth) if !open => auth.judge(true, None, &[]).map(Arc::new),
+            _ => Ok(Shown::nobody()),
+        }
+    }
+
+    /// Where to send a client without a good certificate.
+    pub fn error_page(&self, refusal: Refusal) -> Option<&str> {
+        match self {
+            Self::Asked(auth) if refusal == Refusal::Certificate => auth.error_page.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 pub struct Plan {
@@ -1151,6 +1213,11 @@ pub struct Plan {
     pub hsts: Option<String>,
     /// Whom to believe about the client when a proxy stands in between.
     pub real_ip: RealIp,
+    pub blocked: Blocked,
+    /// Some host has [`HostRoute::client_auth`].
+    pub asks_for_certificates: bool,
+    /// Whether `auth-url` may lead to this machine itself, for tests.
+    pub local_services: bool,
     pub exact_hosts: HashMap<String, Vec<usize>>,
     pub hosts: Vec<HostRoute>,
     /// `(suffix without the star, host index, multi-label)`, longest suffix first.
@@ -1164,6 +1231,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// What clients have to show on a connection opened for `sni`.
+    pub fn client_auth_for(&self, sni: &str) -> Option<&Arc<ClientAuth>> {
+        if !self.asks_for_certificates {
+            return None;
+        }
+        match self.hosts.get(self.find_host(sni)?)?.client_auth.as_ref()? {
+            HostClientAuth::Asked(auth) => Some(auth),
+            HostClientAuth::Off | HostClientAuth::Broken => None,
+        }
+    }
+
     pub fn empty() -> Self {
         Self {
             ssl_redirect: true,
@@ -1178,6 +1256,9 @@ impl Plan {
             underscores_in_headers: false,
             hsts: None,
             real_ip: RealIp::default(),
+            blocked: Blocked::default(),
+            asks_for_certificates: false,
+            local_services: false,
             exact_hosts: HashMap::new(),
             hosts: Vec::new(),
             wildcards: Vec::new(),
@@ -1535,6 +1616,10 @@ mod tests {
             affinity: None,
             cors: None,
             whitelist: Vec::new(),
+            denylist: Vec::new(),
+            external: None,
+            satisfy_any: false,
+            open: false,
             auth: None,
             denied: false,
             headers: Vec::new(),
@@ -1565,6 +1650,7 @@ mod tests {
             gateway: String::new(),
             tls: false,
             multi_label: false,
+            client_auth: None,
             paths: vec![
                 rule(PathKind::Prefix("/".into()), "root"),
                 rule(PathKind::Prefix("/api".into()), "api"),
@@ -1591,6 +1677,7 @@ mod tests {
             gateway: String::new(),
             tls: true,
             multi_label: false,
+            client_auth: None,
             paths: vec![rule(PathKind::Prefix("/".into()), "wild")],
         });
         plan.wildcards.push(("ex.com".into(), 0, false));
@@ -1610,6 +1697,7 @@ mod tests {
             gateway: String::new(),
             tls: false,
             multi_label: false,
+            client_auth: None,
             paths: vec![broad, narrow],
         });
         plan.exact_hosts.insert("ex.com".into(), vec![0]);
@@ -1738,7 +1826,7 @@ mod tests {
     fn hashing_moves_only_the_keys_of_what_changed() {
         let addrs: Vec<SocketAddr> = (1..=10).map(|i| SocketAddr::from(([10, 0, 0, i], 80))).collect();
         let pick = |addrs: &[SocketAddr], key: u32| {
-            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(HashKey::parse("$remote_addr").unwrap()), Protocol::Http);
+            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(Template::parse("$remote_addr").unwrap()), Protocol::Http);
             addrs[set.select(Some(&key.to_be_bytes()), &[], None).unwrap()]
         };
         let before: Vec<SocketAddr> = (0..2000).map(|key| pick(&addrs, key)).collect();

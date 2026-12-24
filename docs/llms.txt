@@ -11,7 +11,7 @@ Key facts:
 - Cleartext HTTP/1 runs on the controller's own event loop. TLS and HTTP/2 run on Pingora.
 - There is no nginx configuration and no admission webhook. Annotations are parsed into typed settings.
 - The request counter is `nginx_ingress_controller_requests`, so ingress-nginx dashboards still read it.
-- Not supported yet: TLS passthrough, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, HTTPRoute method/query matches, response header changes, URL rewrite, and annotations outside the supported list (for example auth-url, custom-http-errors, ssl-passthrough).
+- Not supported yet: TLS passthrough, GRPCRoute, TLSRoute, TCPRoute, UDPRoute, HTTPRoute method/query matches, response header changes, URL rewrite, and annotations outside the supported list (for example custom-http-errors, server-alias, ssl-passthrough).
 
 ## Docs
 

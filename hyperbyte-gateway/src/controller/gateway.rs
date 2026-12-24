@@ -720,6 +720,7 @@ fn install_route(
                 gateway: gateway_id.to_string(),
                 tls: false,
                 multi_label,
+                client_auth: None,
                 paths: built.clone(),
             });
         }
@@ -770,6 +771,10 @@ fn make_rule(
         affinity: None,
         cors: None,
         whitelist: Vec::new(),
+        denylist: Vec::new(),
+        external: None,
+        satisfy_any: false,
+        open: false,
         auth: None,
         denied: false,
         headers,
