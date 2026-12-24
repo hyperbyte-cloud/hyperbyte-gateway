@@ -342,7 +342,18 @@ where
                         Err(e) => {
                             // Push the error to downstream and then quit
                             // Don't care if send fails: downstream already gone
-                            let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
+                            // hyperbyte-gateway patch: while the request is not all here, this
+                            // timeout is the client's.
+                            let e = if !request_done
+                                && !client_session.was_upgraded()
+                                && send_error.is_none()
+                                && matches!(e.etype(), ReadTimedout)
+                            {
+                                Error::explain(ReadTimedout, "the client sent no more of its request").into_down()
+                            } else {
+                                send_error.unwrap_or(e).into_up()
+                            };
+                            let _ = tx.send(HttpTask::Failed(e)).await;
                             // A response read error means the HTTP/1 message boundary was not
                             // established successfully, so the connection cannot be reused.
                             return Ok(false)

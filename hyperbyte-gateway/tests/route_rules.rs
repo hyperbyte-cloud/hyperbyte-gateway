@@ -240,6 +240,12 @@ fn access_control_that_cannot_be_enforced_is_503() {
         json!({"auth-type": "digest", "auth-secret": "s"}),
         json!({"whitelist-source-range": "127.0.0.1/33"}),
         json!({"whitelist-source-range": "127.0.0.0/8, nonsense"}),
+        json!({"allowlist-source-range": "nonsense"}),
+        // What this gateway cannot check must not be left open.
+        json!({"auth-url": "http://auth.example/check"}),
+        json!({"auth-tls-secret": "shop/ca"}),
+        json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "optional"}),
+        json!({"denylist-source-range": "192.0.2.0/24"}),
     ] {
         let make = || plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr());
         for port in [start_fast(make()), start_pingora(make())] {
@@ -251,6 +257,17 @@ fn access_control_that_cannot_be_enforced_is_503() {
     let single = plan_for_ingresses(ingress("/", json!({"whitelist-source-range": "127.0.0.1"}), false), origin.addr());
     let resp = text(&exchange(start_fast(single), &get("/", ""), WAIT));
     assert!(resp.starts_with("HTTP/1.1 200"), "a single address is a valid entry: {resp}");
+    for (annotations, status) in [
+        (json!({"allowlist-source-range": "10.0.0.0/8"}), "403"),
+        (json!({"allowlist-source-range": "127.0.0.0/8"}), "200"),
+        (json!({"auth-tls-secret": "shop/ca", "auth-tls-verify-client": "off"}), "200"),
+        (json!({"auth-url": ""}), "200"),
+    ] {
+        for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", annotations.clone(), false), origin.addr())) {
+            let resp = text(&exchange(port, &get("/", ""), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine} {annotations}: {resp}");
+        }
+    }
 }
 
 #[test]
@@ -420,6 +437,252 @@ fn an_unusable_backends_share_is_500_on_both_engines() {
     }
 }
 
+#[test]
+fn both_engines_answer_over_ipv6_and_name_ipv4_clients_plainly() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return;
+    }
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let make = || plan_for_ingresses(ingress("/", json!({"whitelist-source-range": "127.0.0.0/8, ::1"}), false), origin.addr());
+    let port = start_fast(make());
+    let mut six = std::net::TcpStream::connect(("::1", port)).unwrap();
+    six.write_all(&get("/six", "")).unwrap();
+    assert!(text(&read_until_quiet(&mut six)).starts_with("HTTP/1.1 200"));
+    assert!(text(&exchange(port, &get("/four", ""), WAIT)).starts_with("HTTP/1.1 200"), "an IPv4 allow list still matches");
+    let seen = origin.received_text();
+    assert!(seen.contains("X-Forwarded-For: ::1\r\n") && seen.contains("X-Forwarded-For: 127.0.0.1\r\n"), "{seen}");
+}
+
+#[test]
+fn split_cookies_reach_the_backend_as_one() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let port = start_pingora(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
+    exchange(port, &get("/", "Cookie: a=1\r\nCookie: b=2; c=3\r\nCookie: d=4\r\n"), WAIT);
+    let seen = origin.received_text().to_lowercase();
+    assert!(seen.contains("cookie: a=1; b=2; c=3; d=4\r\n") && seen.matches("cookie:").count() == 1, "{seen}");
+}
+
+#[test]
+fn headers_that_read_as_ours_do_not_reach_the_backend() {
+    // WSGI, Rack and PHP turn X_Real_IP and X-Real-IP into the same variable.
+    let odd = "X_Real_IP: 6.6.6.6\r\nX.Forwarded.For: 6.6.6.6\r\nuser_id: 7\r\nX-Fine: 1\r\n";
+    for underscores in [false, true] {
+        let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+        let make = || {
+            let mut plan = hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443);
+            plan.underscores_in_headers = underscores;
+            plan
+        };
+        for (engine, port) in both_engines(make) {
+            let before = origin.received_text().len();
+            exchange(port, &get("/", odd), WAIT);
+            let seen = origin.received_text()[before..].to_lowercase();
+            assert!(!seen.contains("6.6.6.6") && seen.contains("x-fine: 1"), "{engine}: {seen}");
+            assert_eq!(seen.contains("user_id: 7"), underscores, "{engine}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn refusals_keep_their_cors_headers_and_say_what_is_wrong() {
+    let origin = RecordingOrigin::with_handler(|_, _, _| false);
+    let cors = |more: serde_json::Value| {
+        let mut all = json!({"enable-cors": "true"});
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
+    for (annotations, status) in [
+        (cors(json!({"auth-type": "basic", "auth-realm": "Staff \"only\""})), "401"),
+        (cors(json!({"whitelist-source-range": "10.0.0.0/8"})), "403"),
+        (cors(json!({})), "502"),
+    ] {
+        for (engine, port) in both_engines(|| with_users_if_asked(&annotations, origin.addr())) {
+            let resp = text(&exchange(port, &get("/", "Origin: https://a.com\r\n"), WAIT));
+            assert!(resp.starts_with(&format!("HTTP/1.1 {status}")), "{engine}: {resp}");
+            assert!(resp.to_lowercase().contains("access-control-allow-origin: *"), "{engine} {status}: {resp}");
+            assert!(status != "401" || resp.contains("Basic realm=\"Staff only\""), "{engine}: {resp}");
+        }
+    }
+}
+
+fn with_users_if_asked(annotations: &serde_json::Value, origin: std::net::SocketAddr) -> Plan {
+    let list = ingress("/", annotations.clone(), false);
+    if annotations.get("auth-type").is_some() {
+        with_users(list, origin, "u:p")
+    } else {
+        plan_for_ingresses(list, origin)
+    }
+}
+
+#[test]
+fn small_things_ingress_nginx_does() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let ask = |port: u16, raw: &str| text(&exchange(port, raw.as_bytes(), WAIT));
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", json!({}), false), origin.addr())) {
+        assert!(ask(port, "TRACE / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405"), "{engine}");
+        assert!(text(&exchange(port, &get("/a%00b", ""), WAIT)).starts_with("HTTP/1.1 400"), "{engine}");
+    }
+    for (engine, port) in both_engines(|| with_users(ingress("/", json!({"auth-type": "basic"}), false), origin.addr(), "u:p")) {
+        assert!(text(&exchange(port, &get("/", "Authorization: BASIC dTpw\r\n"), WAIT)).starts_with("HTTP/1.1 200"), "{engine}");
+    }
+    let url = json!({"use-regex": "true", "rewrite-target": "https://b.example/$1"});
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/old/(.*)", url.clone(), false), origin.addr())) {
+        let resp = text(&exchange(port, &get("/old/x%20y?q=1", ""), WAIT));
+        assert!(resp.starts_with("HTTP/1.1 302") && resp.contains("https://b.example/x%20y?q=1\r\n"), "{engine}: {resp}");
+    }
+    let empty = || {
+        let mut plan = plan_for_ingresses(ingress("/", json!({}), false), origin.addr());
+        for handle in plan.backends.values_mut() {
+            *handle = BackendHandle::new(BackendSet::new("none", Vec::new(), LbPolicy::RoundRobin, Protocol::Http));
+        }
+        plan
+    };
+    for (engine, port) in both_engines(empty) {
+        assert!(text(&exchange(port, &get("/", ""), WAIT)).starts_with("HTTP/1.1 503"), "{engine}: no pods");
+    }
+}
+
+#[test]
+fn both_engines_drop_proxy_and_limit_the_head() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    for (engine, port) in both_engines(|| hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443)) {
+        let before = origin.received_text().len();
+        exchange(port, &get("/", "Proxy: http://evil:1\r\n"), WAIT);
+        assert!(!origin.received_text()[before..].contains("evil"), "{engine}");
+        let many: String = (0..9).map(|i| format!("X-{i}: {}\r\n", "a".repeat(4000))).collect();
+        for (target, extra, status) in [
+            (format!("/{}", "a".repeat(9000)), String::new(), "414"),
+            ("/".into(), format!("X-Long: {}\r\n", "a".repeat(9000)), "400"),
+            ("/".into(), many, "400"),
+            (format!("/{}", "a".repeat(7000)), format!("X-Long: {}\r\n", "a".repeat(7000)), "200"),
+        ] {
+            let resp = text(&exchange(port, &get(&target, &extra), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine}: {} byte target, {} byte headers", target.len(), extra.len());
+        }
+    }
+}
+
+#[test]
+fn both_engines_take_the_same_request_targets() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    for (engine, port) in both_engines(|| hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443)) {
+        for (head, status) in [
+            ("GET / HTTP/1.1\r\n", "400"),
+            ("GET ?x=1 HTTP/1.1\r\nHost: a\r\n", "400"),
+            ("OPTIONS * HTTP/1.1\r\nHost: a\r\n", "400"),
+            ("GET http://a/abs?q=1 HTTP/1.1\r\nHost: a\r\n", "200"),
+            ("GET http://b/abs HTTP/1.1\r\nHost: b\r\n", "404"),
+            // The URL's host wins in our engine; Pingora refuses two hosts that disagree.
+            ("GET http://a/abs?q=1 HTTP/1.1\r\nHost: b\r\n", if engine == "pingora" { "400" } else { "200" }),
+        ] {
+            let before = origin.received_text().len();
+            let resp = text(&exchange(port, format!("{head}Connection: close\r\n\r\n").as_bytes(), WAIT));
+            assert_eq!(resp.get(9..12), Some(status), "{engine}: {head}{resp}");
+            if status == "200" {
+                let seen = origin.received_text()[before..].to_lowercase();
+                assert!(seen.starts_with("get /abs?q=1 http/1.1\r\n") && seen.contains("host: a\r\n"), "{engine}: {seen}");
+            }
+        }
+    }
+}
+
+/// A gRPC backend without TLS: HTTP/2 from the first byte, a message, then the trailers.
+/// Returns its address and the `te` header of each request.
+fn grpc_origin() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Option<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, requests) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else { return };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let _ = seen.send(req.headers().get("te").map(|v| v.to_str().unwrap().to_string()));
+                        let head = http::Response::builder().header("content-type", "application/grpc").body(()).unwrap();
+                        let mut body = respond.send_response(head, false).unwrap();
+                        body.send_data(bytes::Bytes::from_static(b"message"), false).unwrap();
+                        body.send_trailers(http::HeaderMap::from_iter([("grpc-status".parse().unwrap(), "0".parse().unwrap())])).unwrap();
+                    }
+                });
+            }
+        });
+    });
+    (addr, requests)
+}
+
+#[test]
+fn a_grpc_backend_without_tls_is_spoken_to_in_http2() {
+    let (addr, requests) = grpc_origin();
+    let port = start_pingora(plan_for_ingresses(ingress("/", json!({"backend-protocol": "GRPC"}), false), addr));
+    let resp = text(&exchange(port, &get("/pkg.Service/Method", "TE: trailers\r\n"), WAIT));
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("message"), "{resp}");
+    assert_eq!(requests.recv_timeout(WAIT).unwrap().as_deref(), Some("trailers"));
+}
+
+/// The request buffer once had a gap, as wide as the request head, between "full" and
+/// "enough to connect": an upload that paused inside it hung.
+#[test]
+fn an_upload_that_pauses_near_the_buffer_size_goes_through() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let port = start_fast(hyperbyte_gateway::static_plan("a", "/", vec![origin.addr()], 443));
+    for short in [0, 1, 50, 100, 200, 300] {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 200000\r\nConnection: close\r\n\r\n").unwrap();
+        let first = 65536 - short;
+        client.write_all(&vec![b'x'; first]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        client.write_all(&vec![b'x'; 200_000 - first]).unwrap();
+        let resp = text(&read_until_quiet(&mut client));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{short} bytes short of the buffer: {resp:?}");
+    }
+}
+
+/// A connection gives way to others after a while. When everything it still has to move is
+/// here already nothing new wakes it, and it once waited for the next one-second tick.
+#[test]
+fn large_transfers_do_not_pause() {
+    const LATE: Duration = Duration::from_millis(200);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            // Let the upload pile up in the sockets on the way.
+            thread::sleep(LATE);
+            let (mut buf, mut seen) = (vec![0; 1 << 20], Vec::new());
+            while !seen.ends_with(b"END") {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(OK2);
+        }
+    });
+    let port = start_fast(plan_for_ingresses(ingress("/", json!({"proxy-body-size": "0"}), false), addr));
+    let transfer = |size: usize| {
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut request = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").into_bytes();
+        request.resize(request.len() + size - 3, b'x');
+        request.extend_from_slice(b"END");
+        let started = Instant::now();
+        client.write_all(&request).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        started.elapsed()
+    };
+    for size in (1..=6).map(|n| n * 3_000_000) {
+        // The middle one of three: a busy machine may hold up one of them.
+        let mut took = [transfer(size), transfer(size), transfer(size)];
+        took.sort();
+        assert!(took[1] < LATE + Duration::from_millis(400), "{size} bytes took {took:?}");
+    }
+}
+
 /// Two backends: the first dies after reading some of the body. Returns their addresses and
 /// how many body bytes the second received.
 fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
@@ -456,6 +719,7 @@ fn dying_backend_and_another() -> ([std::net::SocketAddr; 2], std::sync::Arc<std
 /// the request cannot go elsewhere.
 #[test]
 fn an_answer_that_has_begun_is_not_continued_by_another_backend() {
+    use std::io::Read;
     for (kind, head, piece) in [
         ("a length", "Content-Length: 100\r\n", None),
         ("chunks", "Transfer-Encoding: chunked\r\n", Some("32\r\n")),
@@ -574,6 +838,90 @@ fn a_partly_sent_upload_is_not_retried() {
         let stored = stored.lock().unwrap().clone();
         assert!(stored.iter().all(|n| *n == size), "{size} bytes sent, {stored:?} stored, answer {resp:?}");
         assert_eq!(resp.starts_with("HTTP/1.1 200"), retried, "{size}: {resp:?}");
+    }
+}
+
+/// One HTTPS request to the HTTP/1 engine, and one to Pingora over the socket on which the
+/// HTTP/1 engines hand requests over, both for `make`'s plan.
+fn over_https(make: impl Fn() -> Plan) -> [(&'static str, String); 2] {
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    let ca = hyperbyte_gateway::controller::ca::Ca::generate().unwrap();
+    let (crt, key) = ca.issue_server(&["a".into()]).unwrap();
+    let mut certified = make();
+    certified.default_cert = Some(Arc::new(hyperbyte_gateway::plan::CertifiedKey::from_pem(&crt, &key).unwrap()));
+    let tls = hyperbyte_gateway::runtime::tls_acceptor(Arc::new(arc_swap::ArcSwap::from_pointee(certified))).unwrap();
+    let port = start_fast_with(make(), ServeOptions { tls: Some(tls), ..ServeOptions::default() });
+    let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    connector.set_verify(SslVerifyMode::NONE);
+    let mut client = connector.build().connect("a", connect(port)).unwrap();
+    client.write_all(&get("/", "")).unwrap();
+    let mut fast = Vec::new();
+    let _ = client.read_to_end(&mut fast);
+
+    let path = temp_dir("over-https").join(format!("{port}.sock"));
+    start_pingora_uds(make(), &path);
+    let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    client.write_all(&get("/", "X-Hb-Client-Addr: 192.0.2.1\r\nX-Hb-Forwarded-Proto: https\r\n")).unwrap();
+    let mut pingora = Vec::new();
+    let _ = client.read_to_end(&mut pingora);
+    [("http/1", text(&fast).to_lowercase()), ("pingora", text(&pingora).to_lowercase())]
+}
+
+#[test]
+fn https_responses_carry_hsts_and_secure_cookies() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let make = || {
+        let mut plan = plan_for_ingresses(ingress("/", json!({"affinity": "cookie", "session-cookie-name": "pin"}), false), origin.addr());
+        plan.hsts = Some("max-age=60".into());
+        plan
+    };
+    for (engine, resp) in over_https(make) {
+        assert!(resp.starts_with("http/1.1 200"), "{engine}: {resp}");
+        assert!(resp.contains("strict-transport-security: max-age=60\r\n"), "{engine}: {resp}");
+        assert!(resp.contains("; secure; httponly"), "{engine}: {resp}");
+    }
+    for (engine, port) in both_engines(make) {
+        let resp = text(&exchange(port, &get("/", ""), WAIT)).to_lowercase();
+        assert!(resp.contains("set-cookie: pin=") && !resp.contains("secure"), "{engine}, no HTTPS: {resp}");
+        assert!(!resp.contains("strict-transport-security"), "{engine}, no HTTPS: {resp}");
+    }
+}
+
+#[test]
+fn a_client_is_not_pinned_to_an_endpoint_that_failed() {
+    // Reserved, so that no other test listens there.
+    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    for (engine, port) in both_engines(|| plan_for_ingresses(ingress("/", json!({"affinity": "cookie"}), false), closed)) {
+        let resp = text(&exchange(port, &get("/", ""), WAIT)).to_lowercase();
+        assert!(resp.starts_with("http/1.1 502") && !resp.contains("set-cookie"), "{engine}: {resp}");
+    }
+}
+
+/// Pingora's refusals pass through the HTTP/1 engine, which is still being sent the body.
+#[test]
+fn a_refusal_from_pingora_arrives_whole() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let users = format!("u:{}", bcrypt::hash("p", 4).unwrap());
+    let annotations = json!({"auth-type": "basic", "proxy-body-size": "0"});
+    let port = start_both("rules-refusal", || with_users(ingress("/", annotations.clone(), false), origin.addr(), &users));
+    for size in [100_000, 300_000] {
+        for round in 0..15 {
+            let mut request =
+                format!("POST / HTTP/1.1\r\nHost: a\r\nAuthorization: Basic dTp4\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
+            request.resize(request.len() + size, b'x');
+            let mut client = connect(port);
+            let _ = client.write_all(&request);
+            let mut resp = Vec::new();
+            let started = Instant::now();
+            let ended = client.read_to_end(&mut resp);
+            let (resp, took) = (text(&resp), started.elapsed());
+            assert!(
+                resp.starts_with("HTTP/1.1 401") && resp.ends_with("unauthorized\n"),
+                "{size} bytes, round {round}: {resp:?}, {ended:?} after {took:?}"
+            );
+            assert!(resp.to_lowercase().contains("content-length: 13\r\n"), "{resp:?}");
+        }
     }
 }
 

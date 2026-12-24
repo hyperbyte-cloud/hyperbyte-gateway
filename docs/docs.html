@@ -86,13 +86,13 @@
         <div class="facts">
           <div><span>Controller name</span><code>hyperbyte.cloud/ingress</code></div>
           <div><span>Default IngressClass</span><code>nginx</code></div>
-          <div><span>Image</span><code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.5</code> · amd64 and arm64</div>
+          <div><span>Image</span><code>ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6</code> · amd64 and arm64</div>
           <div><span>Ports</span><code>80</code> HTTP · <code>443</code> HTTPS · <code>10254</code> health and metrics</div>
           <div><span>License</span>Apache-2.0</div>
         </div>
         <p>What it is good at:</p>
         <ul>
-          <li><strong>Drop-in for ingress-nginx.</strong> 37 <code>nginx.ingress.kubernetes.io</code> annotations behave as they do on ingress-nginx; the four snippet annotations are refused instead of being silently ignored.</li>
+          <li><strong>Drop-in for ingress-nginx.</strong> 38 <code>nginx.ingress.kubernetes.io</code> annotations behave as they do on ingress-nginx; the four snippet annotations are refused instead of being silently ignored.</li>
           <li><strong>Fast HTTP/1.</strong> Cleartext HTTP/1.1 and HTTPS HTTP/1.1 run on a purpose-built per-thread event loop that serves more requests per CPU-second than nginx in the <a href="./#benchmark">benchmark</a>.</li>
           <li><strong>Gateway API.</strong> GATEWAY-HTTP conformance v1.7.0: 40 passed, 0 failed. Every Gateway gets its own data plane, which has no Kubernetes API access.</li>
         </ul>
@@ -142,11 +142,11 @@ curl -s localhost:10254/healthz                               # ok</code></pre>
         <h3>1. Audit</h3>
         <p>List what will not carry over, from manifests or from the live cluster:</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>hyperbyte-gateway audit -f k8s/manifests/     # or without -f to read the current cluster</code></pre>
-        <p>Exit status <code>0</code> means everything carries over, <code>1</code> that some annotations are unsupported and will be ignored, and <code>2</code> that a snippet annotation would stop an Ingress from being served. See <a href="#audit">Audit</a>.</p>
+        <p>Exit status <code>0</code> means everything carries over, <code>1</code> that some annotations are unsupported and will be ignored, and <code>2</code> that an Ingress would not be served, because of a snippet annotation or of access control that is not supported. See <a href="#audit">Audit</a>.</p>
         <p>The audit only knows <code>nginx.ingress.kubernetes.io/*</code> annotations. Coming from Traefik or another controller, translate their features by hand: a Traefik <code>ipAllowList</code> middleware becomes <a href="#access-control"><code>whitelist-source-range</code></a>, a <code>rateLimit</code> middleware becomes <a href="#rate-limiting"><code>limit-rpm</code> or <code>limit-rps</code></a>.</p>
 
         <h3>2. Run side by side</h3>
-        <p>The controller selects Ingresses by <code>ingressClassName</code> alone, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, so certificate renewals keep working.</p>
+        <p>The controller selects Ingresses by the name of their class alone, in <code>ingressClassName</code> or in the older <code>kubernetes.io/ingress.class</code> annotation, so it can serve the class your current controller uses, with no edits to the Ingresses. That also covers cert-manager's HTTP-01 challenge Ingresses, which use either, so certificate renewals keep working. (0.1.5 and earlier need <code>--watch-ingress-without-class</code> for the annotation.)</p>
         <pre class="code"><button class="copy" type="button">Copy</button><code>helm install hyperbyte-gateway hyperbyte/hyperbyte-gateway \
   -n hyperbyte-gateway --create-namespace \
   --set ingressClass.name=traefik --set ingressClass.create=false \
@@ -208,21 +208,21 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
         <ul>
           <li><strong>Replicas.</strong> Several controller replicas can share the Service. A Lease (<code>--election-id</code> in <code>--election-namespace</code>) picks the leader, which alone writes status and Events. Every replica serves traffic.</li>
           <li><strong>No reloads.</strong> Configuration changes swap the routing plan in place. Existing connections and pooled upstream connections are kept.</li>
-          <li><strong>Graceful shutdown.</strong> Pods wait 5 seconds in <code>preStop</code> while Kubernetes removes their endpoint, as ingress-nginx's <code>wait-shutdown</code> does. On SIGTERM, the default engines keep accepting connections for a 3 second grace period, and in-flight requests get 2 more seconds.</li>
+          <li><strong>Graceful shutdown.</strong> Pods wait 5 seconds in <code>preStop</code> while Kubernetes removes their endpoint, as ingress-nginx's <code>wait-shutdown</code> does. On SIGTERM the engines keep accepting connections for 3 seconds, then close idle ones and wait up to <code>--drain-timeout</code> (20 seconds) for requests in progress. That fits in Kubernetes' default 30 seconds; for longer requests raise <code>terminationGracePeriodSeconds</code> as well.</li>
           <li><strong>Upstream keep-alive.</strong> Upstream connections are pooled per worker thread and reused across requests.</li>
         </ul>
       </section>
 
       <section id="annotations">
         <h2>Annotations</h2>
-        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 37 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress.</p>
+        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 38 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress, except <a href="#rejected">what is refused</a>.</p>
         <div class="table-wrap"><table>
           <thead><tr><th>Annotation</th><th>Values and default</th><th>Behaviour</th></tr></thead>
           <tbody>
             <tr><td><code>ssl-redirect</code></td><td><code>true</code> when the host has TLS</td><td>Redirects HTTP to HTTPS with 308.</td></tr>
             <tr><td><code>force-ssl-redirect</code></td><td><code>false</code></td><td>Redirects even when the host has no TLS section.</td></tr>
-            <tr><td><code>rewrite-target</code></td><td>Path, may use <code>$1</code>…</td><td>Rewrites the path sent upstream. Use with <code>use-regex</code> for capture groups.</td></tr>
-            <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions, matched from the start of the path and ignoring case. The longest pattern that matches wins.</td></tr>
+            <tr><td><code>rewrite-target</code></td><td>Path, may use <code>$1</code>…</td><td>Rewrites the path sent upstream. Paths become regular expressions, as with <code>use-regex</code>, so capture groups work. A URL (<code>https://…</code>) redirects there with 302.</td></tr>
+            <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions, matched from the start of the path and ignoring case. The longest pattern that matches wins. As on ingress-nginx, one Ingress with this or <code>rewrite-target</code> makes every path of the host a pattern, other Ingresses' included.</td></tr>
             <tr><td><code>app-root</code></td><td>Path</td><td>Redirects <code>/</code> to this path (302, absolute URL).</td></tr>
             <tr><td><code>proxy-connect-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream connect timeout.</td></tr>
             <tr><td><code>proxy-read-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream read timeout.</td></tr>
@@ -234,20 +234,22 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates.</td></tr>
             <tr><td><code>backend-protocol</code></td><td><code>HTTP</code>, <code>HTTPS</code>, <code>GRPC</code>, <code>GRPCS</code></td><td>Protocol spoken to the backend.</td></tr>
             <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret with key <code>auth</code></td><td>Basic authentication. See <a href="#access-control">Allow lists and basic auth</a>.</td></tr>
-            <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs or addresses</td><td>Other client addresses get 403. An invalid entry answers 503 to everyone.</td></tr>
+            <tr><td><code>auth-realm</code></td><td>Text, default <code>ingress</code></td><td>The realm shown when the browser asks for a password.</td></tr>
+            <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs or addresses</td><td>Other client addresses get 403. An invalid entry answers 503 to everyone. <code>allowlist-source-range</code> is the same annotation.</td></tr>
             <tr><td><code>limit-rps</code>, <code>limit-rpm</code></td><td>Number</td><td>Requests per second or minute, per client IP. See <a href="#rate-limiting">Rate limiting</a>.</td></tr>
             <tr><td><code>limit-burst-multiplier</code></td><td>Number, default <code>5</code></td><td>Burst is the rate times this.</td></tr>
             <tr><td><code>limit-connections</code></td><td>Number</td><td>Concurrent requests for the path (across all clients for now).</td></tr>
             <tr><td><code>enable-cors</code></td><td><code>false</code></td><td>Answers preflight requests and adds CORS headers.</td></tr>
-            <tr><td><code>cors-allow-origin</code>, <code>cors-allow-methods</code>, <code>cors-allow-headers</code>, <code>cors-expose-headers</code>, <code>cors-allow-credentials</code>, <code>cors-max-age</code></td><td>As ingress-nginx</td><td>CORS response headers. <code>cors-allow-origin</code> takes a list, and <code>https://*.example.com</code> for any one label; the response names the origin that asked. <code>cors-enable</code> still works as an alias of <code>enable-cors</code>.</td></tr>
+            <tr><td><code>cors-allow-origin</code>, <code>cors-allow-methods</code>, <code>cors-allow-headers</code>, <code>cors-expose-headers</code>, <code>cors-allow-credentials</code>, <code>cors-max-age</code></td><td>As ingress-nginx</td><td>CORS response headers. <code>cors-allow-origin</code> takes a list, and <code>https://*.example.com</code> for any one label; the response names the origin that asked. <code>cors-allow-credentials</code> is <code>true</code> unless set to <code>"false"</code>. <code>cors-enable</code> still works as an alias of <code>enable-cors</code>.</td></tr>
             <tr><td><code>canary</code>, <code>canary-by-header</code>, <code>canary-by-header-value</code>, <code>canary-weight</code></td><td>As ingress-nginx</td><td>Splits traffic to a canary Ingress. See <a href="#traffic">Canary</a>.</td></tr>
             <tr><td><code>affinity</code>, <code>session-cookie-name</code>, <code>session-cookie-max-age</code></td><td><code>cookie</code>; name <code>INGRESSCOOKIE</code></td><td>Sticky sessions with a cookie.</td></tr>
             <tr><td><code>load-balance</code></td><td><code>round_robin</code> or <code>least_conn</code></td><td>Endpoint selection.</td></tr>
-            <tr><td><code>upstream-hash-by</code></td><td>nginx variable, for example <code>$request_uri</code></td><td>The same value goes to the same endpoint for as long as the endpoints stay the same: <code>$request_uri</code>, <code>$host</code> or <code>$remote_addr</code>.</td></tr>
+            <tr><td><code>upstream-hash-by</code></td><td>nginx variable, for example <code>$request_uri</code></td><td>The same value goes to the same endpoint. When an endpoint comes or goes, only its share of the values moves: <code>$request_uri</code>, <code>$host</code> or <code>$remote_addr</code>.</td></tr>
           </tbody>
         </table></div>
         <h3 id="rejected">Refused</h3>
         <p><code>configuration-snippet</code>, <code>server-snippet</code>, <code>auth-snippet</code> and <code>modsecurity-snippet</code> paste raw nginx configuration. An Ingress that uses one is <strong>not served</strong>, and a Warning Event says why, so a security setting can never be dropped silently. The ConfigMap keys <code>http-snippet</code>, <code>server-snippet</code> and <code>location-snippet</code> are refused the same way.</p>
+        <p><code>auth-url</code>, <code>auth-tls-secret</code> and <code>denylist-source-range</code> ask for access control that is not supported yet. Their Ingress answers <strong>503</strong> rather than being left open. <code>auth-tls-secret</code> with <code>auth-tls-verify-client: "off"</code> asks for none and is served.</p>
       </section>
 
       <section id="rate-limiting">
@@ -288,7 +290,7 @@ kubectl create secret generic basic-auth --from-file=auth
 # on the Ingress:
 #   nginx.ingress.kubernetes.io/auth-type: basic
 #   nginx.ingress.kubernetes.io/auth-secret: basic-auth</code></pre>
-        <p>Password hashes may be bcrypt (<code>$2y$</code>), Apache MD5 (<code>$apr1$</code>, the <code>htpasswd</code> default) or <code>{SHA}</code>. Wrong or missing credentials get <code>401</code> with realm <code>ingress</code>. As on ingress-nginx, the <code>Authorization</code> header is not passed to the backend.</p>
+        <p>Password hashes may be bcrypt (<code>$2y$</code>), Apache MD5 (<code>$apr1$</code>, the <code>htpasswd</code> default) or <code>{SHA}</code>. Wrong or missing credentials get <code>401</code> with the realm <code>auth-realm</code> names, or <code>ingress</code>. As on ingress-nginx, the <code>Authorization</code> header is not passed to the backend.</p>
         <p>Access control never fails open: if the Secret is missing, <code>auth-type</code> is anything but <code>basic</code>, or an allow list has an invalid entry, the Ingress answers <code>503</code> and the controller logs why.</p>
       </section>
 
@@ -296,10 +298,12 @@ kubectl create secret generic basic-auth --from-file=auth
         <h2>TLS and redirects</h2>
         <ul>
           <li>Certificates come from <code>kubernetes.io/tls</code> Secrets named in the Ingress <code>tls</code> section or on Gateway listeners. They are picked per connection by SNI, including wildcards, and update without a restart, so cert-manager works unchanged.</li>
-          <li><code>--default-ssl-certificate=&lt;namespace/name&gt;</code> answers clients that send no SNI or an unknown name.</li>
+          <li><code>--default-ssl-certificate=&lt;namespace/name&gt;</code> answers clients that send no SNI or an unknown name. A host not listed under <code>tls.hosts</code> gets any certificate of its Ingress that covers it, such as a wildcard. When several Ingresses share a host, the oldest one with a rule and a certificate for it decides. A certificate listed for a host that only other namespaces have rules for is not used, and the log says so.</li>
           <li>TLS 1.2 and 1.3 are accepted (Mozilla's intermediate profile). ALPN offers HTTP/2 and HTTP/1.1.</li>
           <li>Hosts with TLS redirect HTTP to HTTPS with <code>308</code> unless <code>ssl-redirect: "false"</code>. A request that arrived over TLS is never redirected.</li>
-          <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, with the client's address and the scheme and port it connected to. Values the client sends for them are replaced.</li>
+          <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, and ingress-nginx's <code>X-Scheme</code> and <code>X-Forwarded-Scheme</code>, with the client's address and the scheme and port it connected to. Values the client sends for them are replaced.</li>
+          <li>Client headers with underscores or dots in their names are dropped, as nginx does, because many applications read <code>X_Real_IP</code> and <code>X-Real-IP</code> as the same header. The ConfigMap key <code>enable-underscores-in-headers</code> lets them through, except names that read as one of the headers above.</li>
+          <li><code>Strict-Transport-Security</code> is off by default, unlike on ingress-nginx, because browsers remember it for a year. Turn it on with the ConfigMap key <code>hsts</code>.</li>
         </ul>
       </section>
 
@@ -308,7 +312,7 @@ kubectl create secret generic basic-auth --from-file=auth
         <h3>Canary</h3>
         <p>Mark a second Ingress for the same host and path with <code>canary: "true"</code>. With <code>canary-by-header</code>, a request whose header is <code>always</code> goes to the canary and <code>never</code> to the main backend; <code>canary-by-header-value</code> matches a specific value instead. Otherwise <code>canary-weight</code> (0–100) sends that share of requests to the canary.</p>
         <h3>Session affinity</h3>
-        <p><code>affinity: cookie</code> sets a cookie (<code>INGRESSCOOKIE</code> unless <code>session-cookie-name</code> says otherwise) that pins the client to one endpoint. <code>session-cookie-max-age</code> makes it persistent. When that endpoint goes away, the client settles on another.</p>
+        <p><code>affinity: cookie</code> sets a cookie (<code>INGRESSCOOKIE</code> unless <code>session-cookie-name</code> says otherwise) that pins the client to one endpoint. Its path is the Ingress path, and it is <code>Secure</code> over HTTPS. <code>session-cookie-max-age</code> makes it persistent. When that endpoint goes away, the client settles on another.</p>
         <h3>Load balancing</h3>
         <p>Round robin by default. <code>load-balance: least_conn</code> picks the endpoint with the fewest requests in flight; <code>upstream-hash-by</code> hashes a request value so the same key reaches the same endpoint. Failed endpoints are skipped and retried according to <code>proxy-next-upstream</code>.</p>
       </section>
@@ -323,6 +327,10 @@ kubectl create secret generic basic-auth --from-file=auth
             <tr><td><code>proxy-connect-timeout</code>, <code>proxy-read-timeout</code>, <code>proxy-send-timeout</code></td><td><code>60</code> seconds</td></tr>
             <tr><td><code>proxy-body-size</code></td><td><code>1m</code></td></tr>
             <tr><td><code>proxy-buffer-size</code></td><td><code>4k</code></td></tr>
+            <tr><td><code>enable-underscores-in-headers</code></td><td><code>false</code></td></tr>
+            <tr><td><code>whitelist-source-range</code></td><td>none; the allow list of Ingresses without their own</td></tr>
+            <tr><td><code>hsts</code></td><td><code>false</code></td></tr>
+            <tr><td><code>hsts-max-age</code>, <code>hsts-include-subdomains</code>, <code>hsts-preload</code></td><td><code>31536000</code>, <code>true</code>, <code>false</code>; used when <code>hsts</code> is on</td></tr>
           </tbody>
         </table>
         <p>Client-side timeouts follow ingress-nginx's defaults: 60 seconds for request headers and bodies, 75 seconds keep-alive, at most 1000 requests per connection.</p>
@@ -369,7 +377,7 @@ spec:
           <tbody>
             <tr><td><code>--ingress-class</code></td><td><code>nginx</code></td><td>IngressClass name to serve, matched by name.</td></tr>
             <tr><td><code>--controller-class</code></td><td><code>hyperbyte.cloud/ingress</code></td><td>Controller name for IngressClass and GatewayClass.</td></tr>
-            <tr><td><code>--watch-ingress-without-class</code></td><td><code>false</code></td><td>Also serve Ingresses with only the old <code>kubernetes.io/ingress.class</code> annotation.</td></tr>
+            <tr><td><code>--watch-ingress-without-class</code></td><td><code>false</code></td><td>Also serve Ingresses that name no class at all, neither in <code>ingressClassName</code> nor in the old <code>kubernetes.io/ingress.class</code> annotation.</td></tr>
             <tr><td><code>--configmap</code></td><td>none</td><td><code>namespace/name</code> of the defaults ConfigMap.</td></tr>
             <tr><td><code>--publish-service</code></td><td>none</td><td><code>namespace/name</code> of the Service whose address goes into Ingress status.</td></tr>
             <tr><td><code>--status-address</code></td><td>none</td><td>Address for Ingress status (and Gateway status in shared mode) when that Service has none.</td></tr>
@@ -377,6 +385,7 @@ spec:
             <tr><td><code>--http-port</code>, <code>--https-port</code></td><td><code>80</code>, <code>443</code></td><td>Listening ports.</td></tr>
             <tr><td><code>--healthz-port</code></td><td><code>10254</code></td><td><code>/healthz</code>, <code>/readyz</code> and <code>/metrics</code>.</td></tr>
             <tr><td><code>--threads</code></td><td>CPU count</td><td>Worker threads per engine.</td></tr>
+            <tr><td><code>--drain-timeout</code></td><td><code>20</code></td><td>Longest wait, in seconds, for requests in progress at shutdown.</td></tr>
             <tr><td><code>--http-engine</code></td><td><code>fast</code></td><td><code>fast</code> or <code>pingora</code> for cleartext HTTP.</td></tr>
             <tr><td><code>--https-engine</code></td><td><code>fast</code></td><td><code>fast</code> (HTTP/1.1 on the event loop, HTTP/2 handed to Pingora) or <code>pingora</code>.</td></tr>
             <tr><td><code>--handoff-socket</code></td><td><code>/run/hyperbyte-gateway/h1.sock</code></td><td>Unix socket to Pingora for HTTPS and gRPC backends.</td></tr>
@@ -402,11 +411,11 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <tbody>
             <tr><td><code>0</code></td><td>Every annotation carries over.</td></tr>
             <tr><td><code>1</code></td><td>Some annotations are unsupported and will be ignored.</td></tr>
-            <tr><td><code>2</code></td><td>A snippet annotation would stop an Ingress from being served.</td></tr>
+            <tr><td><code>2</code></td><td>An Ingress would not be served because of a snippet annotation, or would answer 503 because of access control that is not supported.</td></tr>
             <tr><td><code>3</code></td><td>The audit itself failed, for example an unreadable file.</td></tr>
           </tbody>
         </table>
-        <p>The running controller reports the same findings as Warning Events (<code>UnsupportedAnnotation</code>, <code>RejectedSnippet</code>) on each Ingress, once per revision.</p>
+        <p>The running controller reports the same findings as Warning Events (<code>UnsupportedAnnotation</code>, <code>RejectedSnippet</code>, <code>UnsupportedAccessControl</code>) on each Ingress, once per revision.</p>
       </section>
 
       <section id="observability">
@@ -415,7 +424,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <thead><tr><th>Endpoint on <code>:10254</code></th><th>Answers</th></tr></thead>
           <tbody>
             <tr><td><code>/healthz</code></td><td><code>200</code> while the process runs. Use it for liveness.</td></tr>
-            <tr><td><code>/readyz</code></td><td><code>200</code> once configured. A data plane answers <code>503</code> until its first snapshot arrives.</td></tr>
+            <tr><td><code>/readyz</code></td><td><code>200</code> once configured. Until the first configuration is served it answers <code>503</code>, so a rollout sends no traffic to a pod without routes. Use it for readiness.</td></tr>
             <tr><td><code>/metrics</code></td><td>Prometheus text.</td></tr>
           </tbody>
         </table>
@@ -469,7 +478,9 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <li>No raw TCP or UDP proxying (ingress-nginx's <code>tcp-services</code> ConfigMap, TCPRoute, UDPRoute).</li>
           <li>HTTP/2 is served by Pingora and is slower than nginx per CPU; HTTP/1.1 is faster.</li>
           <li><code>limit-connections</code> counts across all clients, not per client IP.</li>
-          <li><code>auth-realm</code> is not read; the realm is always <code>ingress</code>.</li>
+          <li>Services of type <code>ExternalName</code> are looked up in DNS every 30 seconds, not on every request. Loopback and link-local addresses are not used.</li>
+          <li>The ConfigMap keys <code>denylist-source-range</code>, <code>block-cidrs</code>, <code>block-user-agents</code>, <code>block-referers</code> and <code>global-auth-url</code> have no effect; the log says so.</li>
+          <li>Waiting for requests in progress at shutdown covers the default engines, not <code>--http-engine=pingora</code> or <code>--https-engine=pingora</code>.</li>
           <li>The access log covers Pingora-served requests only.</li>
           <li>Rate-limit state is per replica.</li>
           <li>Gateway API: see the <a href="#gateway-api">not-yet list</a>.</li>
@@ -480,7 +491,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
         <h2>Troubleshooting</h2>
         <dl class="faq">
           <dt>An Ingress is ignored.</dt>
-          <dd>Check that its <code>ingressClassName</code> matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
+          <dd>Check that its <code>ingressClassName</code>, or without one its <code>kubernetes.io/ingress.class</code> annotation, matches <code>--ingress-class</code>, and look for Warning Events: <code>kubectl describe ingress &lt;name&gt;</code>. A snippet annotation stops an Ingress from being served.</dd>
           <dt>Allow lists or rate limits apply to the wrong address.</dt>
           <dd>The controller sees the TCP peer. Set <code>externalTrafficPolicy: Local</code> on its Service so the client address is preserved.</dd>
           <dt>Gateway stays <code>AddressNotAssigned</code>.</dt>
@@ -489,8 +500,10 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <dd>It waits for its first configuration. Check that it can reach <code>hyperbyte-gateway-config</code> on port 18000 (NetworkPolicies) and read its log for <code>config stream</code> errors.</dd>
           <dt>An annotation I added disappeared.</dt>
           <dd>A GitOps tool reverted it. Put it in Git, or see the note in <a href="#migrate">Migrate</a>.</dd>
+          <dt>Requests get 503.</dt>
+          <dd>The Service has no ready endpoints, or access control is misconfigured (the log says which).</dd>
           <dt>Requests get 502.</dt>
-          <dd>The backend refused or reset the connection, or has no ready endpoints. With <code>backend-protocol: HTTPS</code> or <code>GRPC</code>, also check the handoff socket is writable (<code>/run/hyperbyte-gateway</code> is an <code>emptyDir</code> in the manifest).</dd>
+          <dd>The backend refused or reset the connection. With <code>backend-protocol: HTTPS</code> or <code>GRPC</code>, also check the handoff socket is writable (<code>/run/hyperbyte-gateway</code> is an <code>emptyDir</code> in the manifest).</dd>
         </dl>
       </section>
 
@@ -500,7 +513,7 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
 
   <footer class="site-footer">
     <div class="wrap legal">
-      <span>hyperbyte-gateway 0.1.5</span>
+      <span>hyperbyte-gateway 0.1.6</span>
       <a href="./">Home</a>
       <a href="https://github.com/hyperbyte-cloud/hyperbyte-gateway">GitHub</a>
       <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>

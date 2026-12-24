@@ -39,15 +39,27 @@ the patch changes nothing there. `tests/h2_affinity.rs` fails without it.
   check rejects a valid connection. With `tracing` capped at `warn` in release builds:
   +1.5% to +4% HTTP/2 requests per CPU-second on n3.
 
+- `protocols/http/v2/server.rs`: the write timeout runs while an HTTP/2 client takes
+  nothing, not over a whole block of the body, which would also end clients that are only
+  slow. `tests/h2_clients.rs::a_slow_reader_gets_everything` fails without it.
+
+- `protocols/http/v2/server.rs`: the idle timeout is one timer that looks, when it runs out,
+  whether there were requests since. Stock Pingora wakes the connection's task and sets a
+  new timer after every request. A connection is closed after one to two idle timeouts.
+- `protocols/http/v1/body.rs`: the buffer for a response body starts at the size of what
+  came with the header, not always at 64 KiB. With borrowed headers in `request_filter`,
+  2.9% fewer user instructions per small HTTP/2 request.
+
 ## pingora-proxy.patch
 
-Three changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
+Changes to the HTTP/1 backend loop in `proxy_h1.rs`. `tests/every_way.rs` fails
 without each of them.
 
 - A WebSocket closed after its handshake when the backend's 101 was read before the end of
   the request, which then counted as the end of the tunnel (cloudflare/pingora issues 946,
   1050 and 1142, open at the time of writing). Drop this once a release has a fix.
-- The read timeout ran while the client was still sending its request.
+- The read timeout ran while the client was still sending its request. It is now the client's
+  timeout until then (60 s, or the read timeout if longer), and its error the client's.
 - An answer without a length, from a backend that hung up during the request, was passed on
   as complete.
 

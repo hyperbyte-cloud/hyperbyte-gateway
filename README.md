@@ -4,7 +4,7 @@ Kubernetes ingress on Cloudflare Pingora. Existing Ingress objects keep `ingress
 
 HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own per-thread event loop. On the HTTPS port each ClientHello is read before the handshake; clients that offer HTTP/2 are handed to Pingora, which serves HTTP/2 on one thread per connection. `--https-engine pingora` lets Pingora terminate all TLS instead.
 
-Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.5`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
+Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
 
 ## Why we built it
 
@@ -43,7 +43,7 @@ hyperbyte-gateway audit -f k8s/manifests/          # or: hyperbyte-gateway audit
 Without installing anything, run it from the image:
 
 ```sh
-docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.5 audit -f /manifests
+docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6 audit -f /manifests
 ```
 
 Exit status 0 means everything carries over, 1 means some annotations are unsupported and will be ignored, and 2 means a snippet annotation would stop an Ingress from being served. The controller also reports these as Warning Events on each Ingress.
@@ -78,7 +78,7 @@ kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/re
 kubectl apply -f https://gateway.hyperbyte.cloud/install.yaml
 ```
 
-Either way, the Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /healthz` on port 10254, which also serves Prometheus metrics at `/metrics`. The chart can add a ServiceMonitor and [a Grafana dashboard](https://gateway.hyperbyte.cloud/docs.html#observability).
+Either way, the Deployment runs one replica behind a LoadBalancer Service on ports 80 and 443. Readiness is `GET /readyz` on port 10254 (200 once the first configuration is served) and liveness `GET /healthz`; the port also serves Prometheus metrics at `/metrics`. The chart can add a ServiceMonitor and [a Grafana dashboard](https://gateway.hyperbyte.cloud/docs.html#observability).
 
 On a cluster whose Service never receives an address (bare metal, kind), install a load balancer such as MetalLB. Until then, `--status-address` with an IP clients can open puts an address in Ingress status. Gateway data planes publish their own Service's address, so they need the load balancer. More than one replica can share the Service. Only the leader writes status.
 
@@ -98,7 +98,7 @@ The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enf
 
 - `ssl-redirect`, `force-ssl-redirect`, `rewrite-target`, `use-regex`, `app-root`
 - `proxy-connect-timeout`, `proxy-read-timeout`, `proxy-send-timeout`, `proxy-body-size`, `proxy-buffer-size` (largest upstream response head on port 80, default 4k), `proxy-next-upstream`, `proxy-next-upstream-tries`
-- `auth-type: basic`, `auth-secret` (the realm is always `ingress`; `auth-realm` is not read yet)
+- `auth-type: basic`, `auth-secret`, `auth-realm`
 - `enable-cors` and the `cors-*` annotations
 - `canary`, `canary-by-header`, `canary-by-header-value`, `canary-weight`
 - `affinity`, `session-cookie-name`, `session-cookie-max-age`

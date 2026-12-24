@@ -188,7 +188,7 @@ pub fn unmatched() -> &'static Arc<RouteMetrics> {
 pub struct WorkerStats {
     tls: bool,
     pub accepted: AtomicU64,
-    /// Refreshed once a second.
+    /// Refreshed on every pass of the event loop.
     pub clients: AtomicU64,
     pub upstreams: AtomicU64,
     pub upstreams_idle: AtomicU64,
@@ -224,6 +224,13 @@ impl Drop for H2Connection {
     fn drop(&mut self) {
         H2_CLOSED.inc();
     }
+}
+
+/// Open client connections of every kind.
+pub fn open_clients() -> u64 {
+    let fast: u64 = lock(workers()).iter().map(|w| w.clients.load(Relaxed)).sum();
+    let h2_closed = H2_CLOSED.get();
+    fast + H2_ACCEPTED.get().saturating_sub(h2_closed)
 }
 
 /// Requests Pingora sent on a new or a reused backend connection.

@@ -60,6 +60,14 @@ impl Stream {
         }
     }
 
+    /// Tell the backend nothing more will come, and keep reading.
+    pub(super) fn finish_writing(&self) {
+        let _ = match self {
+            Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Write),
+            Stream::Unix(s) => s.shutdown(std::net::Shutdown::Write),
+        };
+    }
+
     fn register(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         let interest = Interest::READABLE | Interest::WRITABLE;
         match self {
@@ -102,6 +110,8 @@ pub(super) struct Upstream {
     pub(super) stream: Stream,
     pub(super) connected: bool,
     pub(super) readable: bool,
+    /// The kernel has said that it closed or broke: only reading on shows how.
+    pub(super) closed: bool,
     pub(super) writable: bool,
     /// Slot of the client using it; `None` while idle in the pool.
     owner: Option<usize>,
@@ -176,6 +186,7 @@ impl Pool {
             stream,
             connected: false,
             readable: false,
+            closed: false,
             writable: false,
             owner: Some(owner),
             requests: 0,
@@ -225,10 +236,11 @@ impl Pool {
     }
 
     /// Record readiness. Returns the client to run, if one is using the connection.
-    pub(super) fn on_event(&mut self, id: usize, readable: bool, writable: bool) -> Option<usize> {
+    pub(super) fn on_event(&mut self, id: usize, readable: bool, writable: bool, closed: bool) -> Option<usize> {
         let up = self.conns.get_mut(id)?;
         up.readable |= readable;
         up.writable |= writable;
+        up.closed |= closed;
         if up.owner.is_none() && readable {
             // An idle connection only becomes readable when it closes or misbehaves.
             self.close(id);
@@ -315,15 +327,15 @@ mod tests {
         let id = backend.connect(&mut pool, now);
         assert_eq!(upstream_id(Token(UPSTREAM_BIT | id)), Some(id));
         assert_eq!(upstream_id(Token(id)), None);
-        assert_eq!(pool.on_event(id, false, true), Some(7));
+        assert_eq!(pool.on_event(id, false, true, false), Some(7));
         pool.give_back(id, now);
-        assert_eq!(pool.on_event(id, false, true), None);
+        assert_eq!(pool.on_event(id, false, true, false), None);
         assert_eq!(pool.take(backend.peer(), 9), Some(id));
-        assert_eq!(pool.on_event(id, true, false), Some(9));
+        assert_eq!(pool.on_event(id, true, false, false), Some(9));
         pool.give_back(id, now);
-        assert_eq!(pool.on_event(id, true, false), None);
+        assert_eq!(pool.on_event(id, true, false, false), None);
         assert!(pool.get(id).is_none(), "readable while idle: closed");
-        assert_eq!(pool.on_event(id, true, true), None, "a late event for a closed connection");
+        assert_eq!(pool.on_event(id, true, true, false), None, "a late event for a closed connection");
     }
 
     #[test]

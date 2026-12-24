@@ -13,7 +13,7 @@ use kube::Resource;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::controller::compile::{secret_cert, service_endpoints, service_has_port, ClusterView, WatchConfig};
+use crate::controller::compile::{secret_cert, service_endpoints, service_has_port, ClusterView, Indexed, WatchConfig};
 use crate::plan::{
     BackendHandle, BackendSet, HeaderMod, HostRoute, LbPolicy, Limits, PathKind, PathRule, Plan, Protocol, RedirectPath, RequestRedirect,
 };
@@ -99,7 +99,7 @@ fn mark_unaddressed(gateway: &mut StatusUpdate) {
     }
 }
 
-pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> GatewayReport {
+pub(crate) fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &Indexed<'_>) -> GatewayReport {
     let mut report = GatewayReport::default();
     let mut accepted_classes = Vec::new();
     for class in view.gateway_classes {
@@ -202,7 +202,7 @@ pub fn merge(plan: &mut Plan, cfg: &WatchConfig, view: &ClusterView<'_>) -> Gate
 }
 
 fn note_unmatched_parents(
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     cfg: &WatchConfig,
     routes: &[&HTTPRoute],
     accepted_classes: &[String],
@@ -264,7 +264,7 @@ struct ListenerOutcome {
 
 fn program_listener(
     plan: &mut Plan,
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     cfg: &WatchConfig,
     gateway: &Gateway,
     listener: &Listener,
@@ -364,7 +364,7 @@ struct Attachment {
     hosts: Vec<String>,
 }
 
-fn attachment_for(view: &ClusterView<'_>, listener: &Listener, route: &HTTPRoute, gw_ns: &str, gw_name: &str) -> Option<Attachment> {
+fn attachment_for(view: &Indexed<'_>, listener: &Listener, route: &HTTPRoute, gw_ns: &str, gw_name: &str) -> Option<Attachment> {
     let parents = route.spec.parent_refs.as_deref().unwrap_or(&[]);
     let targets_us = parents.iter().any(|parent| parent_targets(parent, route, gw_ns, gw_name));
     if !targets_us {
@@ -462,7 +462,7 @@ fn supported_route_kinds(listener: &Listener) -> (Vec<Value>, bool) {
     (supported, !invalid)
 }
 
-fn namespace_allowed(view: &ClusterView<'_>, listener: &Listener, gw_ns: &str, route_ns: &str) -> bool {
+fn namespace_allowed(view: &Indexed<'_>, listener: &Listener, gw_ns: &str, route_ns: &str) -> bool {
     let from =
         listener.allowed_routes.as_ref().and_then(|routes| routes.namespaces.as_ref()).and_then(|ns| ns.from.as_deref()).unwrap_or("Same");
     match from {
@@ -535,7 +535,7 @@ struct BackendPlan {
     service: String,
 }
 
-fn resolve_rule(view: &ClusterView<'_>, route_ns: &str, rule: &HTTPRouteRule) -> BackendPlan {
+fn resolve_rule(view: &Indexed<'_>, route_ns: &str, rule: &HTTPRouteRule) -> BackendPlan {
     let mut groups = Vec::new();
     let mut service = String::new();
     let mut refused = 0u32;
@@ -569,11 +569,7 @@ fn ref_weight(backend: &HTTPBackendRef) -> u32 {
     u32::try_from(backend.weight.unwrap_or(1)).unwrap_or(0)
 }
 
-fn resolve_one(
-    view: &ClusterView<'_>,
-    route_ns: &str,
-    backend: &HTTPBackendRef,
-) -> Result<(u32, Vec<SocketAddr>, String), (String, String)> {
+fn resolve_one(view: &Indexed<'_>, route_ns: &str, backend: &HTTPBackendRef) -> Result<(u32, Vec<SocketAddr>, String), (String, String)> {
     let kind = backend.kind.as_deref().unwrap_or("Service");
     if kind != "Service" {
         return Err(("InvalidKind".into(), format!("backend kind {kind} is not Service")));
@@ -619,7 +615,7 @@ pub(crate) fn grant_allows(view: &ClusterView<'_>, from_ns: &str, from_kind: &st
 
 fn install_route(
     plan: &mut Plan,
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     route: &HTTPRoute,
     route_ns: &str,
     route_name: &str,
@@ -744,7 +740,7 @@ fn make_rule(
     match_index: usize,
     plan: &mut Plan,
 ) -> PathRule {
-    let backend = if backends.groups.is_empty() || backends.groups.iter().all(|(_, addrs)| addrs.is_empty()) {
+    let backend = if backends.groups.is_empty() {
         String::new()
     } else {
         let id = format!("gw/{namespace}/{route_name}/{rule_index}/{match_index}");
@@ -893,7 +889,7 @@ fn rule_headers(rule: &HTTPRouteRule) -> HeaderMod {
 }
 
 fn resolve_listener_cert(
-    view: &ClusterView<'_>,
+    view: &Indexed<'_>,
     _gateway: &Gateway,
     listener: &Listener,
     gw_ns: &str,
@@ -921,13 +917,11 @@ fn resolve_listener_cert(
     if !grant_allows(view, gw_ns, "Gateway", &namespace, "Secret", &name) {
         return (false, "RefNotPermitted".into(), None);
     }
-    let Some(secret) = view.secrets.iter().find(|secret| {
-        secret.metadata.namespace.as_deref() == Some(namespace.as_str()) && secret.metadata.name.as_deref() == Some(name.as_str())
-    }) else {
+    let Some(secret) = view.secret(&namespace, &name) else {
         return (false, "InvalidCertificateRef".into(), None);
     };
     match secret_cert(secret) {
-        Some(cert) => (true, "ResolvedRefs".into(), Some(std::sync::Arc::new(cert))),
+        Some(cert) => (true, "ResolvedRefs".into(), Some(cert)),
         None => (false, "InvalidCertificateRef".into(), None),
     }
 }
@@ -1351,7 +1345,7 @@ mod tests {
         let gateways = vec![gateway(listeners)];
         let view = view(&classes, &gateways, &[], secrets);
         let mut plan = Plan::empty();
-        merge(&mut plan, &WatchConfig::default(), &view)
+        merge(&mut plan, &WatchConfig::default(), &Indexed::new(&view))
     }
 
     fn listener<'a>(report: &'a GatewayReport, name: &str) -> &'a Value {
@@ -1550,7 +1544,7 @@ mod selector_tests {
                 grants: &[],
                 namespaces: &[ns],
             };
-            namespace_allowed(&view, &listener, "gw", "shop")
+            namespace_allowed(&Indexed::new(&view), &listener, "gw", "shop")
         };
         let both = json!({"matchLabels": {"team": "a"}, "matchExpressions": [{"key": "env", "operator": "In", "values": ["prod"]}]});
         assert!(allowed(both.clone(), json!({"team": "a", "env": "prod"})));

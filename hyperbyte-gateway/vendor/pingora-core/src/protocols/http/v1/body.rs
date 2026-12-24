@@ -174,13 +174,11 @@ impl BodyReader {
     }
 
     fn prepare_buf(&mut self, buf_to_rewind: &[u8]) {
-        let mut body_buf = BytesMut::with_capacity(self.body_buf_size.max(buf_to_rewind.len()));
-        if !buf_to_rewind.is_empty() {
-            self.rewind_buf_len = buf_to_rewind.len();
-            // TODO: this is still 1 copy. Make it zero
-            body_buf.put_slice(buf_to_rewind);
-        }
-        self.body_buf = Some(body_buf);
+        // Only what is there: a short body is often complete by now, and whoever has to read
+        // more makes room for it, as after [`Self::prepare_owned_buf`].
+        self.rewind_buf_len = buf_to_rewind.len();
+        // TODO: this is still 1 copy. Make it zero
+        self.body_buf = Some(BytesMut::from(buf_to_rewind));
     }
 
     /// Adopt `buf_to_rewind` as the body buffer instead of copying it.
@@ -2046,6 +2044,17 @@ mod tests {
         let overread = body_reader.take_body_overread().unwrap();
         assert_eq!(overread.as_ptr(), rewind_ptr);
         assert_eq!(overread.as_ref(), b"next request");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_came_with_its_header_needs_no_large_buffer() {
+        let mut mock_io = Builder::new().build();
+        let mut body_reader = BodyReader::new(true);
+        body_reader.init_content_length(3, b"abc");
+        assert!(body_reader.body_buf.as_ref().unwrap().capacity() < BODY_BUFFER_SIZE);
+        let all = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
+        assert_eq!(body_reader.get_body(&all), b"abc");
+        assert!(body_reader.body_done());
     }
 
     #[tokio::test]

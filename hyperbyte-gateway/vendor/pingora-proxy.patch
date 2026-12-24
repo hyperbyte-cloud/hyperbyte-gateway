@@ -1,5 +1,5 @@
 --- pingora-proxy-0.9.1/src/proxy_h1.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-proxy/src/proxy_h1.rs	2026-12-23 20:59:26.013731092 +0000
++++ pingora-proxy/src/proxy_h1.rs	2026-12-24 01:20:02.666373305 +0000
 @@ -114,6 +114,14 @@
          }
  
@@ -65,7 +65,27 @@
                              if !upgraded && client_session.was_upgraded() {
                                  // upgrade can only happen once
                                  upgraded = true;
-@@ -324,12 +351,20 @@
+@@ -315,7 +342,18 @@
+                         Err(e) => {
+                             // Push the error to downstream and then quit
+                             // Don't care if send fails: downstream already gone
+-                            let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
++                            // hyperbyte-gateway patch: while the request is not all here, this
++                            // timeout is the client's.
++                            let e = if !request_done
++                                && !client_session.was_upgraded()
++                                && send_error.is_none()
++                                && matches!(e.etype(), ReadTimedout)
++                            {
++                                Error::explain(ReadTimedout, "the client sent no more of its request").into_down()
++                            } else {
++                                send_error.unwrap_or(e).into_up()
++                            };
++                            let _ = tx.send(HttpTask::Failed(e)).await;
+                             // A response read error means the HTTP/1 message boundary was not
+                             // established successfully, so the connection cannot be reused.
+                             return Ok(false)
+@@ -324,12 +362,20 @@
                  },
  
                  body = rx.recv(), if !request_done => {
@@ -87,7 +107,7 @@
                              }
                          },
                          Err(e) => {
-@@ -1072,6 +1107,20 @@
+@@ -1072,6 +1118,20 @@
      }
  }
  

@@ -38,6 +38,26 @@ impl CertifiedKey {
         let key = PKey::private_key_from_pem(key_pem).map_err(|e| e.to_string())?;
         Ok(Self { leaf, chain, key })
     }
+
+    /// Whether the key is the certificate's.
+    pub fn belongs_together(&self) -> bool {
+        self.leaf.public_key().is_ok_and(|public| public.public_eq(&self.key))
+    }
+
+    /// Whether the certificate is valid for `host`: by its DNS names, or its common name
+    /// when it has none. `*.example.com` covers one label.
+    pub fn covers(&self, host: &str) -> bool {
+        let matches = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            name == host || name.strip_prefix("*.").is_some_and(|suffix| host_matches_wildcard(host, suffix, false))
+        };
+        let names: Vec<String> = self.leaf.subject_alt_names().iter().flatten().filter_map(|n| n.dnsname().map(str::to_string)).collect();
+        if !names.is_empty() {
+            return names.iter().any(|name| matches(name));
+        }
+        let common = self.leaf.subject_name().entries_by_nid(openssl::nid::Nid::COMMONNAME);
+        common.filter_map(|entry| entry.data().to_string().ok()).any(|name| matches(&name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +134,7 @@ pub struct RequestRedirect {
 /// `path` is the request's path as the client sent it, still percent-encoded.
 pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query: &str, matched_prefix: &str) -> (u16, String) {
     let scheme = redir.scheme.as_deref().unwrap_or("http");
-    let name = redir.hostname.as_deref().unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+    let name = redir.hostname.as_deref().unwrap_or_else(|| host_name(host));
     let new_path = match &redir.path {
         Some(RedirectPath::Full(full)) => ensure_slash(full),
         Some(RedirectPath::Prefix(repl)) => {
@@ -131,9 +151,17 @@ pub fn redirect_location(redir: &RequestRedirect, host: &str, path: &str, query:
     (redir.status, loc)
 }
 
+/// The name in a `Host` header, without its port: `a.example`, `10.0.0.1` or `[::1]`.
+pub fn host_name(host: &str) -> &str {
+    match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or(host),
+    }
+}
+
 /// Where an HTTP request for `target` (path and query as sent) goes on HTTPS.
 pub fn https_location(plan: &Plan, host: &str, target: &str) -> String {
-    let name = host.split(':').next().unwrap_or(host);
+    let name = host_name(host);
     let port = if plan.https_port == 443 { String::new() } else { format!(":{}", plan.https_port) };
     format!("https://{name}{port}{target}")
 }
@@ -283,15 +311,23 @@ pub struct Affinity {
     pub cookie: String,
     /// `session-cookie-max-age`; without it the cookie is a session cookie, as in ingress-nginx.
     pub max_age: Option<u64>,
+    /// The cookie's `Path`: the route's own, as in ingress-nginx.
+    pub path: String,
 }
 
 impl Affinity {
     /// The Set-Cookie value that pins a client to `value` (the chosen endpoint).
-    pub fn set_cookie(&self, value: &str) -> String {
-        match self.max_age {
-            Some(age) => format!("{}={value}; Path=/; HttpOnly; Max-Age={age}", self.cookie),
-            None => format!("{}={value}; Path=/; HttpOnly", self.cookie),
+    /// `secure`: the client came over HTTPS, so the cookie stays there.
+    pub fn set_cookie(&self, value: &str, secure: bool) -> String {
+        let mut out = format!("{}={value}; Path={}", self.cookie, self.path);
+        if secure {
+            out.push_str("; Secure");
         }
+        out.push_str("; HttpOnly");
+        if let Some(age) = self.max_age {
+            out.push_str(&format!("; Max-Age={age}"));
+        }
+        out
     }
 }
 
@@ -353,6 +389,29 @@ impl Cors {
     }
 }
 
+/// Whether a client's header reaches the backend. As on nginx, names with anything but
+/// letters, digits and dashes do not: applications behind CGI-style interfaces (WSGI, Rack,
+/// PHP) read `X_Real_IP` and `X-Real-IP` as one variable, so a client could speak for the
+/// proxy. With `underscores` other names pass, but still none that reads as one of ours.
+pub fn forwards_header(name: &str, underscores: bool) -> bool {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return true;
+    }
+    let ours = [
+        "x-real-ip",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-forwarded-scheme",
+        "x-scheme",
+        "authorization",
+        "host",
+    ];
+    let dashed = || name.bytes().map(|b| if b.is_ascii_alphanumeric() { b.to_ascii_lowercase() } else { b'-' });
+    underscores && !ours.iter().any(|known| known.bytes().eq(dashed()))
+}
+
 /// Headers of ours that join the backend's instead of replacing them.
 pub fn adds_to_upstream(name: &str) -> bool {
     name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("vary")
@@ -367,7 +426,7 @@ impl Default for Cors {
                 .into(),
             expose_headers: String::new(),
             max_age: "1728000".into(),
-            allow_credentials: false,
+            allow_credentials: true,
         }
     }
 }
@@ -587,7 +646,10 @@ impl BasicAuth {
 
 /// User and password from an `Authorization: Basic` value.
 fn credentials(header: &str) -> Option<(String, String)> {
-    let encoded = header.strip_prefix("Basic ").or_else(|| header.strip_prefix("basic "))?;
+    let (scheme, encoded) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
     let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim()).ok()?;
     let (user, pass) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
     Some((user.to_string(), pass.to_string()))
@@ -945,14 +1007,22 @@ impl BackendSet {
                 pool.into_iter().min_by_key(|i| self.endpoints[*i].inflight.load(Ordering::Relaxed))?
             }
             LbPolicy::Hash(_) => {
-                let key = hash_key.unwrap_or(b"");
-                let h = fnv1a(key);
-                pool[h as usize % pool.len()]
+                // Rendezvous hashing: each key ranks the endpoints and takes the first. When
+                // one comes or goes, only the keys that rank it first move.
+                let key = fnv1a(hash_key.unwrap_or(b""));
+                pool.into_iter().max_by_key(|i| mix(key ^ fnv1a(self.endpoints[*i].addr.to_string().as_bytes())))?
             }
             LbPolicy::RoundRobin => pool[self.cursor.fetch_add(1, Ordering::Relaxed) % pool.len()],
         };
         Some(index)
     }
+}
+
+/// Spread the bits of `x` (the SplitMix64 finaliser), so similar inputs rank differently.
+fn mix(x: u64) -> u64 {
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -1039,6 +1109,15 @@ pub struct Plan {
     /// ConfigMap `proxy-buffer-size`; ingress-nginx defaults to 4k.
     pub proxy_buffer_size: usize,
     pub https_port: u16,
+    /// nginx's `send_timeout` for HTTP/2 clients: how long one may go without taking any of
+    /// its answer. The HTTP/1 engine has its own.
+    pub client_send_timeout: Duration,
+    /// nginx's `keepalive_timeout` for HTTP/2 clients. Read once, at the start.
+    pub client_idle_timeout: Duration,
+    /// ConfigMap `enable-underscores-in-headers`. See [`forwards_header`].
+    pub underscores_in_headers: bool,
+    /// `Strict-Transport-Security` for HTTPS responses, from the ConfigMap's `hsts` keys.
+    pub hsts: Option<String>,
     pub exact_hosts: HashMap<String, Vec<usize>>,
     pub hosts: Vec<HostRoute>,
     /// `(suffix without the star, host index, multi-label)`, longest suffix first.
@@ -1061,6 +1140,10 @@ impl Plan {
             body_limit: 1024 * 1024,
             proxy_buffer_size: 4 * 1024,
             https_port: 443,
+            client_send_timeout: Duration::from_secs(60),
+            client_idle_timeout: Duration::from_secs(75),
+            underscores_in_headers: false,
+            hsts: None,
             exact_hosts: HashMap::new(),
             hosts: Vec::new(),
             wildcards: Vec::new(),
@@ -1097,7 +1180,9 @@ impl Plan {
 
     /// `gateway` is `namespace/name`. `None` searches every table. An empty owner is Ingress and stays visible.
     pub fn find_host_on(&self, gateway: Option<&str>, host: &str) -> Option<usize> {
-        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        // `a.example.` names the same host as `a.example`.
+        let name = host_name(host);
+        let host = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if let Some(indexes) = self.exact_hosts.get(&host) {
             if let Some(idx) = self.pick(indexes, gateway) {
                 return Some(idx);
@@ -1240,6 +1325,18 @@ fn push_encoded(out: &mut String, decoded: &str, in_query: bool) {
             out.push(b as char);
         }
     }
+}
+
+/// Where a `rewrite-target` that is a URL sends the client, as nginx's `rewrite` does with
+/// a 302. Only its path takes captures: a client must not choose the host.
+pub fn rewrite_redirect(target: &str, captures: &[String], query: &str) -> Option<String> {
+    let rest = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://"))?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    if authority.is_empty() || authority.contains('$') {
+        return None;
+    }
+    let base = &target[..target.len() - path.len()];
+    Some(format!("{base}{}", apply_rewrite(path, captures, query)))
 }
 
 /// The upstream target for `rewrite-target` `target`: `$1`… replaced by captures from the
@@ -1575,6 +1672,66 @@ mod tests {
         assert_eq!(list.allowed(None), None);
         assert_eq!(list.headers(Some("https://evil.com")), [("vary", "Origin".to_string())]);
         assert_eq!(cors("*").allowed(None).as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn header_names_that_could_pass_for_ours_are_dropped() {
+        for (name, strict, relaxed) in [
+            ("X-Real-IP", true, true),
+            ("Accept", true, true),
+            ("X_Real_IP", false, false),
+            ("x_forwarded-for", false, false),
+            ("X.Forwarded.Proto", false, false),
+            ("AUTHORIZATION", true, true),
+            ("user_id", false, true),
+            ("X.Trace", false, true),
+        ] {
+            assert_eq!(forwards_header(name, false), strict, "{name}");
+            assert_eq!(forwards_header(name, true), relaxed, "{name} with underscores on");
+        }
+    }
+
+    #[test]
+    fn a_rewrite_to_a_url_is_a_redirect() {
+        let caps = ["".to_string(), "a b".to_string()];
+        assert_eq!(rewrite_redirect("https://b.example/$1", &caps, "x=1").as_deref(), Some("https://b.example/a%20b?x=1"));
+        assert_eq!(rewrite_redirect("http://b.example", &caps, "").as_deref(), Some("http://b.example/"));
+        assert_eq!(rewrite_redirect("https://$1/x", &caps, ""), None);
+        assert_eq!(rewrite_redirect("/$1", &caps, ""), None);
+    }
+
+    #[test]
+    fn hashing_moves_only_the_keys_of_what_changed() {
+        let addrs: Vec<SocketAddr> = (1..=10).map(|i| SocketAddr::from(([10, 0, 0, i], 80))).collect();
+        let pick = |addrs: &[SocketAddr], key: u32| {
+            let set = BackendSet::new("b", addrs.to_vec(), LbPolicy::Hash(HashKey::RemoteAddr), Protocol::Http);
+            addrs[set.select(Some(&key.to_be_bytes()), &[], None).unwrap()]
+        };
+        let before: Vec<SocketAddr> = (0..2000).map(|key| pick(&addrs, key)).collect();
+        for addr in &addrs {
+            let share = before.iter().filter(|a| *a == addr).count();
+            assert!((130..=270).contains(&share), "{addr} has {share} of 2000 keys");
+        }
+        let fewer: Vec<SocketAddr> = addrs[..9].to_vec();
+        for (key, was) in before.iter().enumerate() {
+            if *was != addrs[9] {
+                assert_eq!(pick(&fewer, key as u32), *was, "key {key} had no reason to move");
+            }
+        }
+    }
+
+    #[test]
+    fn host_names_lose_their_port_and_trailing_dot() {
+        for (host, name) in
+            [("a.example", "a.example"), ("a.example:80", "a.example"), ("[::1]:8080", "[::1]"), ("[::1]", "[::1]"), ("", "")]
+        {
+            assert_eq!(host_name(host), name);
+        }
+        let plan = crate::static_plan("a.example", "/", vec!["127.0.0.1:1".parse().unwrap()], 443);
+        for host in ["a.example.", "A.example.:80"] {
+            assert!(match_request(&plan, host, "/").is_some(), "{host}");
+        }
+        assert_eq!(https_location(&plan, "[::1]:8080", "/x"), "https://[::1]/x");
     }
 
     #[test]

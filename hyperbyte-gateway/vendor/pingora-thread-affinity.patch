@@ -1,6 +1,6 @@
 diff -ruN pingora-core-0.9.1/src/apps/mod.rs pingora-core/src/apps/mod.rs
 --- pingora-core-0.9.1/src/apps/mod.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/apps/mod.rs	2026-12-14 18:44:35.196153612 +0000
++++ pingora-core/src/apps/mod.rs	2026-12-18 10:27:27.252202230 +0000
 @@ -329,7 +329,8 @@
                  |h2_stream, guard| {
                      let app = app.clone();
@@ -13,7 +13,7 @@ diff -ruN pingora-core-0.9.1/src/apps/mod.rs pingora-core/src/apps/mod.rs
                          let _guard = guard;
 diff -ruN pingora-core-0.9.1/src/connectors/http/v2.rs pingora-core/src/connectors/http/v2.rs
 --- pingora-core-0.9.1/src/connectors/http/v2.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/connectors/http/v2.rs	2026-12-14 18:44:35.196153612 +0000
++++ pingora-core/src/connectors/http/v2.rs	2026-12-18 10:27:27.256202308 +0000
 @@ -489,8 +489,8 @@
              let idle_meta = IdleConnection::new(meta);
              let pool = self.idle_pool.clone(); //clone the arc
@@ -45,7 +45,7 @@ diff -ruN pingora-core-0.9.1/src/connectors/http/v2.rs pingora-core/src/connecto
              id,
 diff -ruN pingora-core-0.9.1/src/connectors/mod.rs pingora-core/src/connectors/mod.rs
 --- pingora-core-0.9.1/src/connectors/mod.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/connectors/mod.rs	2026-12-14 21:24:59.432644448 +0000
++++ pingora-core/src/connectors/mod.rs	2026-12-18 10:27:27.256202308 +0000
 @@ -261,7 +261,7 @@
                          // test_reusable_stream: we assume server would never actively send data
                          // first on an idle stream.
@@ -92,9 +92,49 @@ diff -ruN pingora-core-0.9.1/src/connectors/mod.rs pingora-core/src/connectors/m
  #[cfg(all(test, unix))]
  pub(crate) mod test_utils {
      use tokio::io::AsyncWriteExt;
+diff -ruN pingora-core-0.9.1/src/protocols/http/v1/body.rs pingora-core/src/protocols/http/v1/body.rs
+--- pingora-core-0.9.1/src/protocols/http/v1/body.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/protocols/http/v1/body.rs	2026-12-24 03:48:56.245438756 +0000
+@@ -174,13 +174,11 @@
+     }
+ 
+     fn prepare_buf(&mut self, buf_to_rewind: &[u8]) {
+-        let mut body_buf = BytesMut::with_capacity(self.body_buf_size.max(buf_to_rewind.len()));
+-        if !buf_to_rewind.is_empty() {
+-            self.rewind_buf_len = buf_to_rewind.len();
+-            // TODO: this is still 1 copy. Make it zero
+-            body_buf.put_slice(buf_to_rewind);
+-        }
+-        self.body_buf = Some(body_buf);
++        // Only what is there: a short body is often complete by now, and whoever has to read
++        // more makes room for it, as after [`Self::prepare_owned_buf`].
++        self.rewind_buf_len = buf_to_rewind.len();
++        // TODO: this is still 1 copy. Make it zero
++        self.body_buf = Some(BytesMut::from(buf_to_rewind));
+     }
+ 
+     /// Adopt `buf_to_rewind` as the body buffer instead of copying it.
+@@ -2049,6 +2047,17 @@
+     }
+ 
+     #[tokio::test]
++    async fn a_body_that_came_with_its_header_needs_no_large_buffer() {
++        let mut mock_io = Builder::new().build();
++        let mut body_reader = BodyReader::new(true);
++        body_reader.init_content_length(3, b"abc");
++        assert!(body_reader.body_buf.as_ref().unwrap().capacity() < BODY_BUFFER_SIZE);
++        let all = body_reader.read_body(&mut mock_io).await.unwrap().unwrap();
++        assert_eq!(body_reader.get_body(&all), b"abc");
++        assert!(body_reader.body_done());
++    }
++
++    #[tokio::test]
+     async fn partial_owned_body_allocates_only_remaining_content_length() {
+         let mut mock_io = Builder::new().read(b"bc").build();
+         let mut body_reader = BodyReader::new(false);
 diff -ruN pingora-core-0.9.1/src/protocols/http/v2/client.rs pingora-core/src/protocols/http/v2/client.rs
 --- pingora-core-0.9.1/src/protocols/http/v2/client.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/protocols/http/v2/client.rs	2026-12-14 18:44:35.204153733 +0000
++++ pingora-core/src/protocols/http/v2/client.rs	2026-12-18 10:27:27.260202386 +0000
 @@ -590,7 +590,8 @@
          let dropped2 = dropped.clone();
  
@@ -105,9 +145,103 @@ diff -ruN pingora-core-0.9.1/src/protocols/http/v2/client.rs pingora-core/src/pr
                  do_ping_pong(ping_pong, interval, tx, dropped2, id).await;
              });
          } else {
+diff -ruN pingora-core-0.9.1/src/protocols/http/v2/server.rs pingora-core/src/protocols/http/v2/server.rs
+--- pingora-core-0.9.1/src/protocols/http/v2/server.rs	2006-07-24 02:21:28.000000000 +0100
++++ pingora-core/src/protocols/http/v2/server.rs	2026-12-24 06:37:20.361484756 +0000
+@@ -144,6 +144,9 @@
+     let mut malformed_streams = 0usize;
+     // In-flight sessions, decremented by the `StreamGuard` given to `on_session`.
+     let active = Arc::new(ActiveSessions::new());
++    // hyperbyte-gateway patch: one timer for many requests, see `wait_for_quiet`.
++    let quiet = wait_for_quiet(&active, idle_timeout.unwrap_or_default());
++    tokio::pin!(quiet);
+     loop {
+         let h2_stream = if shutdown_initiated {
+             HttpSession::from_h2_conn_with_malformed_budget(
+@@ -168,10 +171,7 @@
+                     digest.clone(),
+                     &mut malformed_streams,
+                 ) => h2_stream,
+-                // Any accepted stream cancels this future. The next iteration
+-                // waits for all active streams to finish before starting a fresh
+-                // idle period.
+-                _ = wait_for_idle_timeout(&active, idle_timeout.unwrap_or_default()), if idle_timeout.is_some() => {
++                _ = &mut quiet, if idle_timeout.is_some() => {
+                     // Idle with nothing in flight: drop `conn` to close the
+                     // socket now (no graceful GOAWAY wait that could hang on
+                     // a dead peer).
+@@ -207,6 +207,7 @@
+ 
+ impl Drop for StreamGuard {
+     fn drop(&mut self) {
++        self.0.finished.fetch_add(1, Ordering::Relaxed);
+         if self.0.count.fetch_sub(1, Ordering::Relaxed) == 1 {
+             self.0.idle.notify_one();
+         }
+@@ -215,6 +216,8 @@
+ 
+ struct ActiveSessions {
+     count: AtomicUsize,
++    /// How many have ended so far.
++    finished: AtomicUsize,
+     idle: Notify,
+ }
+ 
+@@ -222,6 +225,7 @@
+     fn new() -> Self {
+         Self {
+             count: AtomicUsize::new(0),
++            finished: AtomicUsize::new(0),
+             idle: Notify::new(),
+         }
+     }
+@@ -238,6 +242,23 @@
+     }
+ }
+ 
++/// Return once no session was active for a whole `idle_timeout`, or up to twice as long. A
++/// timer that starts over after each session would wake the connection's task and set a new
++/// timer for every request.
++async fn wait_for_quiet(active: &ActiveSessions, idle_timeout: Duration) {
++    if idle_timeout.is_zero() {
++        return wait_for_idle_timeout(active, idle_timeout).await;
++    }
++    loop {
++        let before = active.finished.load(Ordering::Relaxed);
++        pingora_timeout::sleep(idle_timeout).await;
++        // One that began since then is either active or finished.
++        if active.count.load(Ordering::Relaxed) == 0 && active.finished.load(Ordering::Relaxed) == before {
++            return;
++        }
++    }
++}
++
+ async fn wait_for_idle_timeout(active: &ActiveSessions, idle_timeout: Duration) {
+     active.wait_until_idle().await;
+     if !idle_timeout.is_zero() {
+@@ -664,16 +685,9 @@
+ 
+     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
+     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
+-        match self.write_timeout {
+-            Some(t) => match timeout(t, self.do_write_body(data, end)).await {
+-                Ok(res) => res,
+-                Err(_) => Error::e_explain(
+-                    ErrorType::WriteTimedout,
+-                    format!("writing body, timeout: {t:?}"),
+-                ),
+-            },
+-            None => self.do_write_body(data, end).await,
+-        }
++        // hyperbyte-gateway patch: `do_write_body` applies the write timeout to each part the
++        // client takes. Over all of `data` it would also end clients that are only slow.
++        self.do_write_body(data, end).await
+     }
+ 
+     async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
 diff -ruN pingora-core-0.9.1/src/protocols/l4/stream.rs pingora-core/src/protocols/l4/stream.rs
 --- pingora-core-0.9.1/src/protocols/l4/stream.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/protocols/l4/stream.rs	2026-12-14 21:55:24.632306068 +0000
++++ pingora-core/src/protocols/l4/stream.rs	2026-12-18 10:27:27.264202464 +0000
 @@ -625,7 +625,9 @@
  
      /// Set the read and write buffer sizes
@@ -121,7 +255,7 @@ diff -ruN pingora-core-0.9.1/src/protocols/l4/stream.rs pingora-core/src/protoco
          // we take the raw stream out of them and put it in new buffers with the size we want
 diff -ruN pingora-core-0.9.1/src/services/listening.rs pingora-core/src/services/listening.rs
 --- pingora-core-0.9.1/src/services/listening.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-core/src/services/listening.rs	2026-12-14 18:44:35.208153793 +0000
++++ pingora-core/src/services/listening.rs	2026-12-18 10:27:27.264202464 +0000
 @@ -229,7 +229,10 @@
                  Ok(io) => {
                      let app = app_logic.clone();
@@ -156,7 +290,7 @@ diff -ruN pingora-core-0.9.1/src/services/listening.rs pingora-core/src/services
  
 diff -ruN pingora-runtime-0.9.1/src/lib.rs pingora-runtime/src/lib.rs
 --- pingora-runtime-0.9.1/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
-+++ pingora-runtime/src/lib.rs	2026-12-14 18:44:35.208153793 +0000
++++ pingora-runtime/src/lib.rs	2026-12-18 10:27:27.268202543 +0000
 @@ -585,6 +585,16 @@
      }
  }

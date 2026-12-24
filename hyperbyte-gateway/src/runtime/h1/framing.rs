@@ -277,7 +277,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<RequestHead<'_>>, FramingError
 }
 
 /// `http://host/path` → (`Some(host)`, `/path`). Origin-form passes through.
-fn split_absolute(target: &str) -> (Option<&str>, &str) {
+pub fn split_absolute(target: &str) -> (Option<&str>, &str) {
     // Compare bytes: slicing the str at a fixed index could split a multi-byte character.
     // After an ASCII prefix matched, the index is a character boundary.
     let bytes = target.as_bytes();
@@ -565,6 +565,10 @@ pub fn normalize_path(raw: &str) -> Result<std::borrow::Cow<'_, str>, FramingErr
             let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) else {
                 return Err(FramingError::BadRequest);
             };
+            // As nginx: no path has a NUL in it, and C programs would stop reading there.
+            if (hi, lo) == (0, 0) {
+                return Err(FramingError::BadRequest);
+            }
             decoded.push((hi * 16 + lo) as u8);
             i += 3;
         } else {

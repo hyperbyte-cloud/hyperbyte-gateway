@@ -23,7 +23,8 @@ ingressClass:
   # Mark it as the cluster default (ingressclass.kubernetes.io/is-default-class).
   default: false
 
-# Also serve Ingresses that only set the old kubernetes.io/ingress.class annotation.
+# Also serve Ingresses that name no class, neither in ingressClassName nor in the old
+# kubernetes.io/ingress.class annotation.
 watchIngressWithoutClass: false
 
 # Controller name on the IngressClass and GatewayClass.

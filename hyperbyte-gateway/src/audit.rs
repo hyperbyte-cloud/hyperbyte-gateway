@@ -32,11 +32,17 @@ pub fn audit_documents(yaml: &str, class: &str, without_class: bool) -> anyhow::
     let mut out = Vec::new();
     for doc in serde_yaml::Deserializer::from_str(yaml) {
         let value = serde_yaml::Value::deserialize(doc)?;
-        if value.get("kind").and_then(|k| k.as_str()) != Some("Ingress") {
-            continue;
+        let kind = |value: &serde_yaml::Value| value.get("kind").and_then(|k| k.as_str()).map(str::to_string);
+        // `kubectl get -o yaml` prints one List; an IngressList's items carry no kind.
+        let (items, implied) = match kind(&value).as_deref() {
+            Some("List") => (value.get("items").and_then(|i| i.as_sequence()).cloned().unwrap_or_default(), false),
+            Some("IngressList") => (value.get("items").and_then(|i| i.as_sequence()).cloned().unwrap_or_default(), true),
+            _ => (vec![value], false),
+        };
+        for item in items.iter().filter(|item| implied || kind(item).as_deref() == Some("Ingress")) {
+            let ing: Ingress = serde_json::from_value(serde_json::to_value(item)?)?;
+            out.extend(report_one(&ing, &cfg));
         }
-        let ing: Ingress = serde_json::from_value(serde_json::to_value(&value)?)?;
-        out.extend(report_one(&ing, &cfg));
     }
     Ok(out)
 }
@@ -53,7 +59,7 @@ pub fn exit_code(results: &[(String, Vec<Finding>)]) -> i32 {
     let mut code = 0;
     for f in all {
         code = code.max(match f.support {
-            Support::Rejected => 2,
+            Support::Rejected | Support::Refused => 2,
             Support::Unsupported => 1,
             Support::Enforced => 0,
         });
@@ -67,6 +73,7 @@ pub fn render_text(results: &[(String, Vec<Finding>)]) -> String {
         for f in findings {
             let support = match f.support {
                 Support::Rejected => "rejected",
+                Support::Refused => "refused",
                 Support::Unsupported => "unsupported",
                 Support::Enforced => "enforced",
             };

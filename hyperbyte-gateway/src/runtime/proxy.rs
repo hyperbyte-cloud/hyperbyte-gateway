@@ -105,6 +105,9 @@ impl ProxyHttp for IngressProxy {
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let plan = Arc::clone(&ctx.plan);
+        session.as_downstream_mut().set_write_timeout(Some(plan.client_send_timeout));
+        join_cookies(session.req_header_mut());
+        let target_ok = settle_target(session.req_header_mut())?;
         fill_request(session, ctx);
         // The port-80 engine hands requests over a local Unix socket and names the client
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
@@ -130,6 +133,18 @@ impl ProxyHttp for IngressProxy {
         session.req_header_mut().remove_header("x-hb-forwarded-proto");
         session.req_header_mut().remove_header("x-hb-canary");
         session.req_header_mut().remove_header("x-hb-admitted");
+        if session.req_header().method == http::Method::TRACE {
+            return respond(session, 405, "method not allowed\n").await.map(|_| true);
+        }
+        if !target_ok {
+            return respond(session, 400, "bad request\n").await.map(|_| true);
+        }
+        if let Some((status, body)) = too_large(session.req_header()) {
+            return respond(session, status, body).await.map(|_| true);
+        }
+        // Many programs take `Proxy` for the HTTP_PROXY variable (httpoxy).
+        session.req_header_mut().remove_header("proxy");
+        drop_odd_headers(session.req_header_mut(), plan.underscores_in_headers);
         // nginx matches locations on the normalized path and forwards the original URI.
         match crate::runtime::h1::framing::normalize_path(&ctx.path) {
             Ok(std::borrow::Cow::Owned(normal)) => ctx.path = normal,
@@ -141,19 +156,14 @@ impl ProxyHttp for IngressProxy {
         ctx.read_timeout = plan.read_timeout;
         ctx.send_timeout = plan.send_timeout;
 
-        let header_pairs: Vec<(String, String)> = session
-            .req_header()
-            .headers
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str().to_string(), value.to_str().ok()?.to_string())))
-            .collect();
-        let header_refs: Vec<(&str, &str)> = header_pairs.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let headers: Vec<(&str, &str)> =
+            session.req_header().headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
         let gateway = session
             .downstream_session
             .server_addr()
-            .and_then(|addr| addr.as_inet().map(|sock| sock.ip()))
+            .and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
             .and_then(|ip| plan.gateway_for(ip));
-        let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &header_refs) else {
+        let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &headers) else {
             return respond(session, 404, "not found\n").await.map(|_| true);
         };
         ctx.matched = true;
@@ -181,40 +191,40 @@ impl ProxyHttp for IngressProxy {
             }
             // Same order as the fast engine's `dispatch`.
             if rule.denied {
-                return respond(session, 503, "service unavailable\n").await.map(|_| true);
+                return refuse(session, ctx, 503, "service unavailable\n").await.map(|_| true);
             }
             if let Some(root) = rule.app_root.as_deref() {
                 if ctx.path == "/" {
                     // nginx's `rewrite ... redirect` answers with an absolute URL.
                     let scheme = if is_https(session, ctx) { "https" } else { "http" };
                     let loc = format!("{scheme}://{}{root}", ctx.host);
-                    return redirect(session, 302, &loc).await.map(|_| true);
+                    return redirect(session, ctx, 302, &loc).await.map(|_| true);
                 }
             }
             if let Some(cors) = &rule.cors {
                 let origin = origin(session);
                 if session.req_header().method == http::Method::OPTIONS && cors.allowed(origin.as_deref()).is_some() {
                     let mut resp = ResponseHeader::build(StatusCode::NO_CONTENT, None)?;
-                    apply_cors(&mut resp, cors, origin.as_deref())?;
+                    add_ours(&mut resp, session, ctx)?;
                     session.write_response_header(Box::new(resp), true).await?;
                     return Ok(true);
                 }
             }
             if wants_redirect(&plan, session, ctx) {
                 let loc = https_location(&plan, &ctx.host, &raw_target(session));
-                return redirect(session, 308, &loc).await.map(|_| true);
+                return redirect(session, ctx, 308, &loc).await.map(|_| true);
             }
             if !admitted {
                 let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
                 let Some(slot) = rule.limits.acquire(client) else {
-                    return respond(session, 429, "too many requests\n").await.map(|_| true);
+                    return refuse(session, ctx, 429, "too many requests\n").await.map(|_| true);
                 };
                 ctx._limit = Some(slot);
             }
             if !rule.whitelist.is_empty() {
                 let ok = ctx.remote.parse::<std::net::IpAddr>().ok().is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
                 if !ok {
-                    return respond(session, 403, "forbidden\n").await.map(|_| true);
+                    return refuse(session, ctx, 403, "forbidden\n").await.map(|_| true);
                 }
             }
             if let Some(redir) = &rule.redirect {
@@ -223,7 +233,10 @@ impl ProxyHttp for IngressProxy {
                     _ => String::new(),
                 };
                 let (status, loc) = crate::plan::redirect_location(redir, &ctx.host, session.req_header().uri.path(), &ctx.query, &prefix);
-                return redirect(session, status, &loc).await.map(|_| true);
+                return redirect(session, ctx, status, &loc).await.map(|_| true);
+            }
+            if too_long(session, ctx) {
+                return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
             }
             if let Some(auth) = &rule.auth {
                 let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
@@ -231,14 +244,17 @@ impl ProxyHttp for IngressProxy {
                     Some(allowed) => allowed,
                     None => match check_slowly(auth, header).await {
                         Some(allowed) => allowed,
-                        None => return respond(session, 503, "service unavailable\n").await.map(|_| true),
+                        None => return refuse(session, ctx, 503, "service unavailable\n").await.map(|_| true),
                     },
                 };
                 if !allowed {
                     let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
+                    add_ours(&mut resp, session, ctx)?;
                     resp.insert_header("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))?;
+                    const BODY: &[u8] = b"unauthorized\n";
+                    resp.insert_header("content-length", BODY.len())?;
                     session.write_response_header(Box::new(resp), false).await?;
-                    session.write_response_body(Some(Bytes::from_static(b"unauthorized\n")), true).await?;
+                    session.write_response_body(Some(Bytes::from_static(BODY)), true).await?;
                     return Ok(true);
                 }
             }
@@ -254,12 +270,15 @@ impl ProxyHttp for IngressProxy {
         }
 
         if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().refuses()) {
-            return respond(session, 500, "no backend\n").await.map(|_| true);
+            return refuse(session, ctx, 500, "no backend\n").await.map(|_| true);
         }
-        if let Some(len) = content_length(session.req_header()) {
-            if len > ctx.body_limit {
-                return respond(session, 413, "payload too large\n").await.map(|_| true);
-            }
+        let elsewhere =
+            path_rule(&plan, ctx).and_then(|rule| crate::plan::rewrite_redirect(rule.rewrite.as_deref()?, &ctx.captures, &ctx.query));
+        if let Some(location) = elsewhere {
+            return redirect(session, ctx, 302, &location).await.map(|_| true);
+        }
+        if too_long(session, ctx) {
+            return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
         }
         Ok(false)
     }
@@ -290,8 +309,9 @@ impl ProxyHttp for IngressProxy {
             .cloned()
             .ok_or_else(|| Error::explain(pingora::ErrorType::InternalError, format!("unknown backend {}", ctx.backend_id)))?;
         let set = handle.set.load();
-        let choice = choose_endpoint(&set, session, &ctx.host, &ctx.remote, &ctx.tried, ctx.sticky)
-            .ok_or_else(|| Error::explain(pingora::ErrorType::HTTPStatus(502), "no endpoint left to try"))?;
+        let choice = choose_endpoint(&set, session, &ctx.host, &ctx.remote, &ctx.tried, ctx.sticky).ok_or_else(|| {
+            Error::explain(pingora::ErrorType::HTTPStatus(if set.endpoints.is_empty() { 503 } else { 502 }), "no endpoint left to try")
+        })?;
         ctx.addr = Some(choice.addr);
         ctx.sent_at.get_or_insert_with(Instant::now);
         ctx._inflight = choice.inflight;
@@ -299,7 +319,7 @@ impl ProxyHttp for IngressProxy {
             if let Some(affinity) = &rule.affinity {
                 // Also when the endpoint in the cookie is gone: the client settles on this one.
                 if ctx.sticky != Some(choice.addr) {
-                    ctx.set_cookie = Some(affinity.set_cookie(&choice.addr.to_string()));
+                    ctx.set_cookie = Some(affinity.set_cookie(&choice.addr.to_string(), is_https(session, ctx)));
                 }
             }
         }
@@ -316,12 +336,11 @@ impl ProxyHttp for IngressProxy {
         let plan = &ctx.plan;
         let scheme = if is_https(session, ctx) { "https" } else { "http" };
         let port = if is_https(session, ctx) { plan.https_port.to_string() } else { "80".into() };
-        let host = ctx.host.clone();
-        header(upstream_request, "Host", &host)?;
+        header(upstream_request, "Host", &ctx.host)?;
         header(upstream_request, "X-Real-IP", &ctx.remote)?;
         // The client's own value is replaced, not extended: backends would trust it.
         header(upstream_request, "X-Forwarded-For", &ctx.remote)?;
-        header(upstream_request, "X-Forwarded-Host", &host)?;
+        header(upstream_request, "X-Forwarded-Host", &ctx.host)?;
         header(upstream_request, "X-Forwarded-Port", &port)?;
         header(upstream_request, "X-Forwarded-Proto", scheme)?;
         // ingress-nginx's own names for it, which applications behind it trust.
@@ -380,11 +399,7 @@ impl ProxyHttp for IngressProxy {
 
     async fn response_filter(&self, session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> Result<()> {
         ctx.header_took = ctx.header_took.or(ctx.sent_at.map(|at| at.elapsed()));
-        if let Some(rule) = path_rule(&ctx.plan, ctx) {
-            if let Some(cors) = &rule.cors {
-                apply_cors(upstream_response, cors, origin(session).as_deref())?;
-            }
-        }
+        add_ours(upstream_response, session, ctx)?;
         if let Some(cookie) = &ctx.set_cookie {
             upstream_response.append_header("set-cookie", cookie)?;
         }
@@ -411,6 +426,13 @@ impl ProxyHttp for IngressProxy {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        if *e.esource() == pingora::ErrorSource::Downstream {
+            // The client left, or fell silent. That says nothing about the backend.
+            self.note_attempt(ctx, false);
+            let mut e = e;
+            e.set_retry(false);
+            return e;
+        }
         let timeout = is_timeout(&e);
         self.note_attempt(ctx, timeout || is_connect_error(&e));
         if *e.esource() == pingora::ErrorSource::Upstream && ctx.header_took.is_none() && !client_reused {
@@ -444,14 +466,24 @@ impl ProxyHttp for IngressProxy {
             (ErrorType::HTTPStatus(code), _) => *code,
             // The client is gone.
             (ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed, ErrorSource::Downstream) => 0,
+            (ErrorType::ReadTimedout, ErrorSource::Downstream) => 408,
             (_, ErrorSource::Downstream) => 400,
             // As the HTTP/1 engine answers, and nginx.
             _ if is_timeout(e) => 504,
             _ if ctx.sent_at.is_some() => 502,
             _ => 500,
         };
-        if code > 0 {
-            if let Err(err) = session.respond_error(code).await {
+        // Too late once a response has begun.
+        if code > 0 && session.response_written().is_none() {
+            let body = match code {
+                413 => "payload too large\n",
+                503 => "no backend\n",
+                504 => "gateway timeout\n",
+                400 => "bad request\n",
+                408 => "request timeout\n",
+                _ => "bad gateway\n",
+            };
+            if let Err(err) = refuse(session, ctx, code, body).await {
                 log::debug!("error response to {}: {err}", ctx.remote);
             }
         }
@@ -564,6 +596,64 @@ fn path_rule<'a>(plan: &'a Plan, ctx: &Ctx) -> Option<&'a PathRule> {
     plan.hosts.get(ctx.host_idx)?.paths.get(idx)
 }
 
+/// Accept the targets the HTTP/1 engine accepts: a path, or a whole URL whose authority
+/// replaces `Host`, which the backend then gets as a path. HTTP/1.1 also needs a host.
+/// False when the request is to be refused.
+fn settle_target(req: &mut RequestHeader) -> Result<bool> {
+    if req.version > http::Version::HTTP_11 {
+        // Not `uri.path()`: that is "/" for a target of "?x=1".
+        return Ok(req.raw_path().starts_with(b"/"));
+    }
+    let Ok(raw) = std::str::from_utf8(req.raw_path()).map(str::to_string) else {
+        return Ok(false);
+    };
+    let (host, target) = crate::runtime::h1::framing::split_absolute(&raw);
+    if !target.starts_with('/') {
+        return Ok(false);
+    }
+    if let Some(host) = host {
+        req.set_raw_path(target.as_bytes())?;
+        header(req, "host", host)?;
+    }
+    Ok(req.version != http::Version::HTTP_11 || req.headers.contains_key("host"))
+}
+
+/// The HTTP/1 engine's limits, which are nginx's, for HTTP/2.
+fn too_large(req: &RequestHeader) -> Option<(u16, &'static str)> {
+    use crate::runtime::h1::framing::{MAX_HEADER_BLOCK, MAX_LINE};
+    if req.uri.path_and_query().is_some_and(|pq| pq.as_str().len() > MAX_LINE) {
+        return Some((414, "request-uri too large\n"));
+    }
+    // A name, a colon, a space and a value, as they would be on the wire.
+    let lines = || req.headers.iter().map(|(name, value)| name.as_str().len() + value.len() + 4);
+    (lines().any(|line| line > MAX_LINE) || lines().sum::<usize>() > MAX_HEADER_BLOCK).then_some((400, "bad request\n"))
+}
+
+/// See [`crate::plan::forwards_header`].
+fn drop_odd_headers(req: &mut RequestHeader, underscores: bool) {
+    let odd: Vec<http::HeaderName> =
+        req.headers.keys().filter(|name| !crate::plan::forwards_header(name.as_str(), underscores)).cloned().collect();
+    for name in odd {
+        req.remove_header(&name);
+    }
+}
+
+/// HTTP/2 clients may split `Cookie` into several fields; RFC 9113 has a proxy join them
+/// for HTTP/1.1, where applications expect one.
+fn join_cookies(req: &mut RequestHeader) {
+    let crumbs: Vec<&[u8]> = req.headers.get_all("cookie").iter().map(|v| v.as_bytes()).collect();
+    if crumbs.len() < 2 {
+        return;
+    }
+    let joined = crumbs.join(&b"; "[..]);
+    if let Err(err) = http::HeaderValue::from_bytes(&joined)
+        .map_err(|e| e.to_string())
+        .and_then(|v| req.insert_header("cookie", v).map_err(|e| e.to_string()))
+    {
+        log::debug!("joining cookies: {err}");
+    }
+}
+
 fn fill_request(session: &Session, ctx: &mut Ctx) {
     let req = session.req_header();
     ctx.host = req
@@ -579,7 +669,7 @@ fn fill_request(session: &Session, ctx: &mut Ctx) {
 }
 
 fn client_ip(session: &Session) -> Option<std::net::IpAddr> {
-    session.client_addr().and_then(|addr| addr.as_inet().map(|sock| sock.ip()))
+    session.client_addr().and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
 }
 
 fn header(req: &mut RequestHeader, name: &'static str, value: &str) -> Result<()> {
@@ -620,21 +710,55 @@ async fn respond(session: &mut Session, status: u16, body: &'static str) -> Resu
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = ResponseHeader::build(code, None)?;
     resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", body.len())?;
     session.write_response_header(Box::new(resp), false).await?;
     session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
     Ok(())
 }
 
-async fn redirect(session: &mut Session, status: u16, location: &str) -> Result<()> {
+/// The request says its body is over `proxy-body-size`.
+fn too_long(session: &Session, ctx: &Ctx) -> bool {
+    content_length(session.req_header()).is_some_and(|len| len > ctx.body_limit)
+}
+
+/// `location` may hold what the client sent, which need not be ASCII.
+async fn redirect(session: &mut Session, ctx: &Ctx, status: u16, location: &str) -> Result<()> {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
     let mut resp = ResponseHeader::build(code, None)?;
+    let location = http::HeaderValue::from_bytes(location.as_bytes())
+        .map_err(|err| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("location: {err}")))?;
     resp.insert_header("location", location)?;
+    resp.insert_header("content-length", 0)?;
+    add_ours(&mut resp, session, ctx)?;
     session.write_response_header(Box::new(resp), true).await?;
     Ok(())
 }
 
 fn origin(session: &Session) -> Option<String> {
     session.req_header().headers.get("origin").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// The headers every response of the route carries: CORS, and HSTS over HTTPS.
+fn add_ours(resp: &mut ResponseHeader, session: &Session, ctx: &Ctx) -> Result<()> {
+    if let Some(cors) = path_rule(&ctx.plan, ctx).and_then(|rule| rule.cors.as_ref()) {
+        apply_cors(resp, cors, origin(session).as_deref())?;
+    }
+    if let Some(hsts) = ctx.plan.hsts.as_ref().filter(|_| is_https(session, ctx)) {
+        resp.insert_header("strict-transport-security", hsts)?;
+    }
+    Ok(())
+}
+
+/// [`respond`] for a request that matched a route.
+async fn refuse(session: &mut Session, ctx: &Ctx, status: u16, body: &'static str) -> Result<()> {
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp = ResponseHeader::build(code, None)?;
+    resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", body.len())?;
+    add_ours(&mut resp, session, ctx)?;
+    session.write_response_header(Box::new(resp), false).await?;
+    session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
+    Ok(())
 }
 
 fn apply_cors(resp: &mut ResponseHeader, cors: &crate::plan::Cors, origin: Option<&str>) -> Result<()> {

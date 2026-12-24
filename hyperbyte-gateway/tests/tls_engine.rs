@@ -137,3 +137,49 @@ fn plain_http_on_the_tls_port_is_not_served() {
     assert!(!String::from_utf8_lossy(&out).contains("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&out));
     assert_eq!(origin.connections(), 0);
 }
+
+/// Many requests in one TLS record, and records that end inside a request: what OpenSSL holds
+/// already, no event will announce.
+#[test]
+fn requests_that_share_records_are_all_answered() {
+    let origin = RecordingOrigin::start(vec![OK2.to_vec()]);
+    let port = start(tls_plan(&origin, &["example.com"], free_port(), false));
+    let mut s = connect(port, "example.com");
+    s.get_ref().set_nodelay(true).unwrap();
+    let all = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".repeat(50);
+    for size in [all.len(), 1000, 37, 7] {
+        for record in all.chunks(size) {
+            s.write_all(record).unwrap();
+        }
+        let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+        while got.windows(6).filter(|w| w == b"\r\n\r\nok").count() < 50 {
+            let n = s.read(&mut buf).unwrap_or_else(|e| panic!("records of {size}: {e} after {} bytes", got.len()));
+            assert!(n > 0, "records of {size}: closed after {} bytes", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+/// Bodies larger than any buffer on the way, in records of every size.
+#[test]
+fn uploads_arrive_whole_whatever_their_records() {
+    let echo = support::stack::backend(false, |sock, head, got| {
+        let Some(body) = support::stack::read_body(sock, &head, got) else { return };
+        let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+        let _ = sock.write_all(&body);
+    });
+    let mut plan = static_plan("example.com", "/", vec![echo], 443);
+    plan.certs.insert("example.com".into(), cert("example.com"));
+    let port = start(plan);
+    for (size, record) in [(700_000, 16_384), (700_000, 16_000), (300_000, 5_000), (40_000, 100), (3_000, 1)] {
+        let body: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let mut s = connect(port, "example.com");
+        write!(s, "POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n").unwrap();
+        for piece in body.chunks(record) {
+            s.write_all(piece).unwrap();
+        }
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200") && resp.ends_with(&body), "{size} in records of {record}: {} bytes", resp.len());
+    }
+}

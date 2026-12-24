@@ -6,13 +6,12 @@ use bytes::BytesMut;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 use crate::metrics;
 
 pub struct Health {
     pub port: u16,
-    /// `/readyz` answers 200 once set. A data plane sets it when its first config arrives.
+    /// `/readyz` answers 200 once set: when the first config is served.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
     /// What is being served, for the metrics about backends and certificates.
     pub plan: Arc<arc_swap::ArcSwap<crate::plan::Plan>>,
@@ -21,7 +20,7 @@ pub struct Health {
 #[async_trait]
 impl BackgroundService for Health {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let listener = match TcpListener::bind(("0.0.0.0", self.port)).await {
+        let listener = match crate::listen_everywhere(self.port).await {
             Ok(listener) => listener,
             Err(err) => {
                 log::error!("healthz bind {}: {err}", self.port);
@@ -37,7 +36,11 @@ impl BackgroundService for Health {
                     }
                 }
                 accepted = listener.accept() => {
-                    let Ok((mut sock, _)) = accepted else { continue };
+                    let Ok((mut sock, _)) = accepted else {
+                        // Out of file descriptors, most likely: do not spin.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
                     let ready = self.ready.load(std::sync::atomic::Ordering::Relaxed);
                     let plan = Arc::clone(&self.plan);
                     tokio::spawn(async move {

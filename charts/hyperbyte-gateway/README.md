@@ -40,7 +40,7 @@ Test every host through the node ports, then move ports 80 and 443 over: `servic
 | `ingressClass.name` | `nginx` | IngressClass name served. |
 | `ingressClass.create` | `true` | Create the IngressClass object. |
 | `ingressClass.default` | `false` | Make it the cluster's default class. |
-| `watchIngressWithoutClass` | `false` | Also serve Ingresses with only the old `kubernetes.io/ingress.class` annotation. |
+| `watchIngressWithoutClass` | `false` | Also serve Ingresses that name no class, neither in `ingressClassName` nor in the old `kubernetes.io/ingress.class` annotation. |
 | `controllerName` | `hyperbyte.cloud/ingress` | Controller name on the IngressClass and GatewayClass. |
 | `gatewayClass.create` | `true` | Create the GatewayClass (needs the Gateway API CRDs). |
 | `gatewayClass.name` | `hyperbyte` | GatewayClass name. |

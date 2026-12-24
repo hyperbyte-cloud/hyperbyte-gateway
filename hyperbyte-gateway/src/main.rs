@@ -11,13 +11,15 @@ use std::sync::Arc;
 
 use clap::Parser;
 use pingora::listeners::tls::TlsSettings;
+use pingora::listeners::TcpSocketOptions;
 use pingora::server::configuration::Opt;
-use pingora::server::Server;
+use pingora::server::{RunArgs, Server};
 use pingora::services::background::background_service;
 
 use hyperbyte_gateway::controller::{Controller, Flags, GatewayMode};
 use hyperbyte_gateway::health::Health;
 use hyperbyte_gateway::runtime::{serve_http_with, AccessLog, DynamicCerts, IngressProxy, ServeOptions};
+use hyperbyte_gateway::runtime::{Drain, DrainSignal};
 use hyperbyte_gateway::{share, static_plan};
 
 #[derive(Parser, Debug)]
@@ -40,7 +42,8 @@ struct Args {
     /// namespace/name of the default TLS secret.
     #[arg(long)]
     default_ssl_certificate: Option<String>,
-    /// Also select Ingresses that only set the historical kubernetes.io/ingress.class annotation.
+    /// Also serve Ingresses that name no class, neither in ingressClassName nor in the old
+    /// kubernetes.io/ingress.class annotation.
     #[arg(long, default_value_t = false)]
     watch_ingress_without_class: bool,
     /// Lease name used for leader election.
@@ -99,6 +102,11 @@ struct Args {
     /// Gateway is served by this process on its address (run one Gateway per controller).
     #[arg(long, value_enum, default_value_t = GatewayModeArg::Provisioned)]
     gateway_mode: GatewayModeArg,
+    /// Longest wait, in seconds, for requests in progress when the process is stopped. With
+    /// the 5 s preStop delay and 3 s for the endpoint to be removed, 20 fits in Kubernetes'
+    /// default 30 s; raise terminationGracePeriodSeconds along with it.
+    #[arg(long, default_value_t = 20)]
+    drain_timeout: u64,
     /// Image for provisioned data planes. Normally the controller's own image.
     #[arg(long)]
     dataplane_image: Option<String>,
@@ -152,7 +160,8 @@ struct AuditArgs {
     /// IngressClass the controller will serve.
     #[arg(long, default_value = "nginx")]
     ingress_class: String,
-    /// Also include Ingresses without a class that set the old kubernetes.io/ingress.class annotation.
+    /// Also include Ingresses that name no class, neither in ingressClassName nor in the old
+    /// kubernetes.io/ingress.class annotation.
     #[arg(long)]
     watch_ingress_without_class: bool,
     #[arg(long, value_enum, default_value_t = AuditFormat::Text)]
@@ -269,57 +278,75 @@ fn run(args: Args) -> anyhow::Result<()> {
     } else {
         share(hyperbyte_gateway::plan::Plan::empty())
     };
+    let drain = Arc::new(Drain::default());
     let access = args.access_log.as_deref().map(AccessLog::open).transpose()?;
     let proxy = IngressProxy { plan: Arc::clone(&plan), access: access.clone() };
     // Cleartext HTTP/1 bypasses Pingora's phase machine. TLS and HTTP/2 stay on it.
     let mut service = pingora::proxy::http_proxy_service(&server.configuration, proxy);
+    if let Some(app) = service.app_logic_mut() {
+        app.server_options = Some(hyperbyte_gateway::runtime::h2_handoff::client_options(&plan.load()));
+    }
+    // Pingora answers on this socket for either event loop: HTTPS and gRPC backends, and
+    // bcrypt logins.
+    let fast = matches!(args.http_engine, HttpEngine::Fast) || matches!(args.https_engine, HttpsEngine::Fast);
+    let handoff = match fast.then(|| prepare_handoff_socket(&args.handoff_socket)) {
+        None => None,
+        Some(Ok(())) => {
+            use std::os::unix::fs::PermissionsExt;
+            service.add_uds(&args.handoff_socket.to_string_lossy(), Some(std::fs::Permissions::from_mode(0o600)));
+            Some(args.handoff_socket.clone())
+        }
+        Some(Err(err)) => {
+            log::warn!("handoff socket {}: {err}; HTTPS and gRPC backends answer 502", args.handoff_socket.display());
+            None
+        }
+    };
+    // `[::]` takes IPv4 clients too.
+    let both_families = || {
+        let mut options = TcpSocketOptions::default();
+        options.ipv6_only = Some(false);
+        options
+    };
     match args.http_engine {
         HttpEngine::Fast => {
-            let handoff = match prepare_handoff_socket(&args.handoff_socket) {
-                Ok(()) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let path = args.handoff_socket.to_string_lossy().into_owned();
-                    service.add_uds(&path, Some(std::fs::Permissions::from_mode(0o600)));
-                    Some(args.handoff_socket.clone())
-                }
-                Err(err) => {
-                    log::warn!(
-                        "handoff socket {}: {err}; HTTPS and gRPC backends answer 502 on port {}",
-                        args.handoff_socket.display(),
-                        args.http_port
-                    );
-                    None
-                }
-            };
-            let opts = ServeOptions { handoff, ..ServeOptions::default() };
+            let handoff = handoff.clone();
+            let opts = ServeOptions { handoff, drain: Arc::clone(&drain), ..ServeOptions::default() };
             serve_http_with(Arc::clone(&plan), args.http_port, threads, opts)?;
         }
-        HttpEngine::Pingora => service.add_tcp(&format!("0.0.0.0:{}", args.http_port)),
+        HttpEngine::Pingora => {
+            let addr = hyperbyte_gateway::any_address(args.http_port);
+            let options = if addr.is_ipv6() { both_families() } else { Default::default() };
+            service.add_tcp_with_settings(&addr.to_string(), options);
+        }
     }
     match args.https_engine {
         HttpsEngine::Fast => {
-            let handoff = prepare_handoff_socket(&args.handoff_socket).is_ok().then(|| args.handoff_socket.clone());
             let tls = hyperbyte_gateway::runtime::tls_acceptor(Arc::clone(&plan))?;
             // Clients that offer h2 in their ClientHello are served HTTP/2 by Pingora.
-            let (h2, h2_service) =
-                hyperbyte_gateway::runtime::h2_handoff::h2_handoff(Arc::clone(&plan), access.clone(), &server.configuration)?;
+            let (h2, h2_service) = hyperbyte_gateway::runtime::h2_handoff::h2_handoff(
+                Arc::clone(&plan),
+                access.clone(),
+                &server.configuration,
+                Arc::clone(&drain),
+            )?;
             // One runtime thread per worker; each connection stays on one of them.
             let mut h2_service = background_service(hyperbyte_gateway::runtime::h2_handoff::SERVICE_NAME, h2_service);
             h2_service.threads = Some(threads);
             server.add_service(h2_service);
-            let opts = ServeOptions { tls: Some(tls), h2: Some(h2), handoff, ..ServeOptions::default() };
+            let opts = ServeOptions { tls: Some(tls), h2: Some(h2), handoff, drain: Arc::clone(&drain), ..ServeOptions::default() };
             serve_http_with(Arc::clone(&plan), args.https_port, threads, opts)?;
         }
         HttpsEngine::Pingora => {
             let mut tls =
                 TlsSettings::with_callbacks(Box::new(DynamicCerts { plan: Arc::clone(&plan) })).map_err(|e| anyhow::anyhow!("tls: {e}"))?;
             tls.enable_h2();
-            service.add_tls_with_settings(&format!("0.0.0.0:{}", args.https_port), None, tls);
+            let addr = hyperbyte_gateway::any_address(args.https_port);
+            service.add_tls_with_settings(&addr.to_string(), addr.is_ipv6().then(both_families), tls);
         }
     }
 
-    // A data plane is ready only once the controller has sent its config.
-    let ready = Arc::new(AtomicBool::new(args.static_mode || args.gateway.is_none()));
+    // Until the first config every host is answered with 404: a rollout must not send traffic.
+    let ready = Arc::new(AtomicBool::new(args.static_mode));
     let health = background_service("health", Health { port: args.healthz_port, ready: Arc::clone(&ready), plan: Arc::clone(&plan) });
     server.add_service(service);
     server.add_service(health);
@@ -355,7 +382,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         };
         server.add_service(background_service("controller", controller));
     }
-    server.run_forever();
+    let signal = DrainSignal { drain, limit: std::time::Duration::from_secs(args.drain_timeout) };
+    server.run(RunArgs { shutdown_signal: Box::new(signal) });
+    Ok(())
 }
 
 /// Create the socket's directory and remove a stale socket file. A socket that another
@@ -370,6 +399,9 @@ fn prepare_handoff_socket(path: &std::path::Path) -> anyhow::Result<()> {
         }
         std::fs::remove_file(path)?;
     }
+    // Pingora panics when it cannot listen, and takes its other ports down with it.
+    std::os::unix::net::UnixListener::bind(path)?;
+    std::fs::remove_file(path)?;
     Ok(())
 }
 
@@ -399,9 +431,9 @@ fn write_server_conf(threads: usize) -> anyhow::Result<String> {
     let pid = dir.join("hyperbyte-gateway.pid");
     let upgrade = dir.join("upgrade.sock");
     let body = format!(
-        // grace_period / graceful_shutdown_timeout: keep listening 3 s after SIGTERM so endpoint
-        // removal propagates, then give in-flight requests 2 s: 5 s in total, Istio's default drain. Pingora's defaults wait minutes, past any pod grace period.
-        "---\nversion: 1\nthreads: {threads}\npid_file: {}\nupgrade_sock: {}\ndaemon: false\nwork_stealing: false\nupstream_keepalive_pool_size: 1024\ngrace_period_seconds: 3\ngraceful_shutdown_timeout_seconds: 2\n",
+        // Connections are drained before Pingora hears of the signal (runtime/drain.rs), so
+        // what is left is quick. Its defaults wait minutes, past any pod grace period.
+        "---\nversion: 1\nthreads: {threads}\npid_file: {}\nupgrade_sock: {}\ndaemon: false\nwork_stealing: false\nupstream_keepalive_pool_size: 1024\ngrace_period_seconds: 0\ngraceful_shutdown_timeout_seconds: 1\n",
         pid.display(),
         upgrade.display()
     );
@@ -413,12 +445,22 @@ fn write_server_conf(threads: usize) -> anyhow::Result<String> {
 #[cfg(test)]
 mod server_conf_tests {
     #[test]
+    fn an_unusable_handoff_socket_is_found_before_pingora_needs_it() {
+        let dir = std::env::temp_dir().join(format!("hb-handoff-{}", std::process::id()));
+        let usable = dir.join("h1.sock");
+        super::prepare_handoff_socket(&usable).unwrap();
+        assert!(!usable.exists());
+        assert!(super::prepare_handoff_socket(&dir.join("x".repeat(120))).is_err(), "longer than a socket's path may be");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn each_process_writes_its_own_complete_server_conf() {
         let path = super::write_server_conf(2).unwrap();
         assert!(path.contains(&std::process::id().to_string()), "per-process file: {path}");
         let conf: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(conf["grace_period_seconds"], 3);
-        assert_eq!(conf["graceful_shutdown_timeout_seconds"], 2);
+        assert_eq!(conf["grace_period_seconds"], 0);
+        assert_eq!(conf["graceful_shutdown_timeout_seconds"], 1);
         assert_eq!(conf["threads"], 2);
         let dir = std::path::Path::new(&path).parent().unwrap();
         let leftovers = std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
