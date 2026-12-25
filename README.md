@@ -4,7 +4,7 @@ Kubernetes ingress on Cloudflare Pingora. Existing Ingress objects keep `ingress
 
 HTTP/1.1, cleartext and over TLS, runs on hyperbyte-gateway's own per-thread event loop. On the HTTPS port each ClientHello is read before the handshake; clients that offer HTTP/2 are handed to Pingora, which serves HTTP/2 on one thread per connection. `--https-engine pingora` lets Pingora terminate all TLS instead.
 
-Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
+Image: `ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.7`, for `linux/amd64` and `linux/arm64`. Controller name: `hyperbyte.cloud/ingress`. License: Apache-2.0.
 
 ## Why we built it
 
@@ -43,7 +43,7 @@ hyperbyte-gateway audit -f k8s/manifests/          # or: hyperbyte-gateway audit
 Without installing anything, run it from the image:
 
 ```sh
-docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6 audit -f /manifests
+docker run --rm -v "$PWD/k8s/manifests:/manifests:ro" ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.7 audit -f /manifests
 ```
 
 Exit status 0 means everything carries over, 1 means some annotations are unsupported and will be ignored, and 2 means a snippet annotation would stop an Ingress from being served. The controller also reports these as Warning Events on each Ingress.
@@ -97,6 +97,7 @@ Not in this release: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, TLS passthrough, m
 The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enforced:
 
 - `ssl-redirect`, `force-ssl-redirect`, `rewrite-target`, `use-regex`, `app-root`
+- `permanent-redirect`, `temporal-redirect` and their `-code`, `from-to-www-redirect`, `server-alias`
 - `proxy-connect-timeout`, `proxy-read-timeout`, `proxy-send-timeout`, `proxy-body-size`, `proxy-buffer-size` (largest upstream response head on port 80, default 4k), `proxy-next-upstream`, `proxy-next-upstream-tries`
 - `auth-type: basic`, `auth-secret`, `auth-secret-type`, `auth-realm`
 - `auth-url`, `auth-method`, `auth-signin`, `auth-signin-redirect-param`, `auth-request-redirect`, `auth-response-headers`, `auth-always-set-cookie`, `enable-global-auth`

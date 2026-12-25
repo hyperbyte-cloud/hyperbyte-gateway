@@ -30,6 +30,8 @@ enum Part {
     Method,
     Header(String),
     Cookie(String),
+    /// `$1`: what a group of the path's pattern matched.
+    Capture(usize),
 }
 
 /// The request, as both engines can describe it.
@@ -48,6 +50,8 @@ pub struct RequestVars<'a> {
     pub best_host: &'a str,
     pub method: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
+    /// `$0` first, then the groups.
+    pub captures: &'a [String],
 }
 
 impl Template {
@@ -64,6 +68,8 @@ impl Template {
             };
             let word = |s: &str| s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(s.len());
             let (name, tail) = match after.strip_prefix('{') {
+                // nginx's captures have one digit: `$10` is `$1` and a zero.
+                None if after.starts_with(|c: char| c.is_ascii_digit()) => after.split_at(1),
                 Some(braced) => braced.split_once('}').ok_or_else(|| format!("{expr:?} has no closing brace"))?,
                 None => after.split_at(word(after)),
             };
@@ -98,6 +104,7 @@ impl Template {
                 Part::PassScheme => out.extend_from_slice(input.pass_scheme.as_bytes()),
                 Part::BestHost => out.extend_from_slice(input.best_host.as_bytes()),
                 Part::EscapedUri => out.extend_from_slice(escape_component(input.target).as_bytes()),
+                Part::Capture(n) => out.extend_from_slice(input.captures.get(*n).map_or("", String::as_str).as_bytes()),
                 Part::Method => out.extend_from_slice(input.method.as_bytes()),
                 Part::Header(name) => {
                     let found = input.headers.iter().find(|(have, _)| {
@@ -131,6 +138,7 @@ impl Part {
             "best_http_host" => Self::BestHost,
             "escaped_request_uri" => Self::EscapedUri,
             "request_method" => Self::Method,
+            digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => Self::Capture(usize::from(digit.as_bytes()[0] - b'0')),
             _ => {
                 named("arg_").map(Self::Arg).or_else(|| named("cookie_").map(Self::Cookie)).or_else(|| named("http_").map(Self::Header))?
             }
@@ -184,6 +192,7 @@ mod tests {
             best_host: "shop.example",
             method: "GET",
             headers: &headers,
+            captures: &["/a b".to_string(), "b".to_string()],
         };
         String::from_utf8(Template::parse(expr).unwrap().material(&input)).unwrap()
     }
@@ -196,6 +205,7 @@ mod tests {
             ("$args", "q=1&User=bob"),
             ("$arg_user", "bob"),
             ("$arg_none", ""),
+            ("$1-$10-${1}0-$2", "b-b0-b0-"),
             ("$host", "shop.example"),
             ("$http_host", "Shop.Example:8443"),
             ("$http_x_user", "ann"),

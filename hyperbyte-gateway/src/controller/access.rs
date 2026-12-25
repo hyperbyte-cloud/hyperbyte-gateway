@@ -24,6 +24,8 @@ pub(super) struct Access {
     pub denied: bool,
     /// `no-auth-locations`: paths that start so need no login.
     open: Vec<String>,
+    /// `force-ssl-redirect`.
+    pub force_https: bool,
     /// `no-tls-redirect-locations`.
     plain: Vec<String>,
 }
@@ -46,6 +48,10 @@ pub(super) fn access_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut Vec<St
     let paths = |key| entries(setting(view.config, key).unwrap_or(CHALLENGES)).map(str::to_string).collect();
     let mut out = Access {
         satisfy_any: annotation(ing, "nginx.ingress.kubernetes.io/satisfy").is_some_and(|v| v.trim() == "any"),
+        force_https: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect")
+            .as_deref()
+            .or_else(|| setting(view.config, "force-ssl-redirect"))
+            .is_some_and(truthy),
         open: paths("no-auth-locations"),
         plain: paths("no-tls-redirect-locations"),
         ..Access::default()
@@ -175,7 +181,10 @@ fn users_in_map(secret: &Secret) -> Option<BasicAuth> {
 /// The Ingress's own service, else the ConfigMap's for all.
 fn external_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Option<ExternalAuth>, String> {
     let rules = ing.spec.as_ref().and_then(|spec| spec.rules.as_deref()).unwrap_or(&[]);
-    let any_host = rules.is_empty() || rules.iter().any(|rule| rule.host.as_deref().unwrap_or("").is_empty());
+    let aliases = annotation(ing, "nginx.ingress.kubernetes.io/server-alias").unwrap_or_default();
+    let any_host = rules.is_empty()
+        || rules.iter().any(|rule| rule.host.as_deref().unwrap_or("").is_empty())
+        || entries(&aliases).any(|alias| alias.starts_with('~') || alias.ends_with(".*"));
     let own = |key: &str| annotation(ing, key).unwrap_or_default();
     let url = own("nginx.ingress.kubernetes.io/auth-url");
     if !url.trim().is_empty() {

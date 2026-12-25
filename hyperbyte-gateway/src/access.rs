@@ -282,6 +282,7 @@ mod tests {
                 best_host: host,
                 method: "GET",
                 headers: &[],
+                captures: &[],
             })
         };
         for host in ["a", "a.example:8080", "10.0.0.1", "[fd00::1]:80", "x_y-z.example."] {

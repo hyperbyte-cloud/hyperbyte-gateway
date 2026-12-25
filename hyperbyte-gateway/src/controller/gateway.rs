@@ -775,6 +775,7 @@ fn make_rule(
         external: None,
         satisfy_any: false,
         open: false,
+        elsewhere: None,
         auth: None,
         denied: false,
         headers,

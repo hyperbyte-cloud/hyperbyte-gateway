@@ -61,6 +61,7 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
             external: None,
             satisfy_any: false,
             open: false,
+            elsewhere: None,
             auth: None,
             denied: false,
             headers: Vec::new(),

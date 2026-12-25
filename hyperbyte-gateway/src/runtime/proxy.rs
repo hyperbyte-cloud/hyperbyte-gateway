@@ -204,6 +204,9 @@ impl ProxyHttp for IngressProxy {
             .server_addr()
             .and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
             .and_then(|ip| plan.gateway_for(ip));
+        if let Some(location) = ctx.from.as_ref().and_then(|from| plan.other_www(&ctx.host, from, &raw_target(session))) {
+            return redirect(session, ctx, plan.redirect_code, &location).await.map(|_| true);
+        }
         let Some(found) = match_on(&plan, gateway, &ctx.host, &ctx.path, &headers) else {
             return respond(session, 404, "not found\n").await.map(|_| true);
         };
@@ -267,9 +270,13 @@ impl ProxyHttp for IngressProxy {
                     return Ok(true);
                 }
             }
+            if let Some(elsewhere) = &rule.elsewhere {
+                let to = with_vars(session, ctx, |vars| elsewhere.location(vars));
+                return redirect(session, ctx, elsewhere.status, &to).await.map(|_| true);
+            }
             if wants_redirect(&plan, ctx) {
                 let loc = https_location(&plan, forwarded_host(ctx), &raw_target(session));
-                return redirect(session, ctx, 308, &loc).await.map(|_| true);
+                return redirect(session, ctx, plan.redirect_code, &loc).await.map(|_| true);
             }
             if let Some(auth) = client_auth.filter(|_| !is_https(session, ctx)) {
                 match auth.judge_cleartext(rule.open) {
@@ -798,6 +805,7 @@ fn with_vars<T>(session: &Session, ctx: &Ctx, use_them: impl FnOnce(&RequestVars
         best_host: forwarded_host(ctx),
         method: req.method.as_str(),
         headers: &headers,
+        captures: &ctx.captures,
     })
 }
 
