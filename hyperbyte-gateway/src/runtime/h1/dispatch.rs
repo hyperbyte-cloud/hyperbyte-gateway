@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::metrics::{self, RouteMetrics};
-use crate::plan::{self, match_on, HashKey, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
+use crate::plan::{self, match_on, HashInput, InFlight, LbPolicy, LimitSlot, NextUpstream, Plan, Protocol};
 use crate::runtime::h1::framing::{normalize_path, BodyKind, RequestHead};
 
 pub(crate) enum Action {
@@ -234,7 +234,19 @@ fn decide<'a>(
     };
     let client = client_ip.to_string();
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
-    let hash = hash_material(set.policy, req, &client);
+    let hash = match &set.policy {
+        LbPolicy::Hash(key) => Some(key.material(&HashInput {
+            target: req.target,
+            path,
+            query: req.query,
+            host: req.host,
+            client: &client,
+            secure,
+            method: req.method,
+            headers: &header_refs,
+        })),
+        _ => None,
+    };
     let Some(index) = set.select(hash.as_deref(), &[], sticky) else {
         return reply(503, "no backend\n");
     };
@@ -366,17 +378,6 @@ fn cookie_addr(headers: &[(&str, &str)], name: &str) -> Option<SocketAddr> {
     raw.split(';').find_map(|part| {
         let (key, value) = part.trim().split_once('=')?;
         (key == name).then(|| value.trim().parse().ok()).flatten()
-    })
-}
-
-fn hash_material(policy: LbPolicy, req: &RequestHead<'_>, client_ip: &str) -> Option<Vec<u8>> {
-    let LbPolicy::Hash(key) = policy else {
-        return None;
-    };
-    Some(match key {
-        HashKey::RequestUri => req.target.as_bytes().to_vec(),
-        HashKey::Host => req.host.as_bytes().to_vec(),
-        HashKey::RemoteAddr => client_ip.as_bytes().to_vec(),
     })
 }
 

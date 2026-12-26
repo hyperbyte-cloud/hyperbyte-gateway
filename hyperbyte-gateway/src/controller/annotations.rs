@@ -1,63 +1,25 @@
-//! Which `nginx.ingress.kubernetes.io/*` annotations hyperbyte-gateway enforces, rejects,
-//! or does not support. One list, checked against what the compiler actually reads.
+//! What this gateway does with each setting of ingress-nginx: its
+//! `nginx.ingress.kubernetes.io/*` annotations and the keys of its ConfigMap.
+//!
+//! `nginx_settings.txt` has all of them, by the names in ingress-nginx's own program. Tests
+//! hold it against those names and against what the compiler reads.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::api::networking::v1::Ingress;
 use serde::Serialize;
 
+use crate::plan::{HashKey, NextUpstream, Protocol};
+
 pub const PREFIX: &str = "nginx.ingress.kubernetes.io/";
 
-/// Annotations the compiler reads and enforces (suffixes after `PREFIX`).
-pub const ENFORCED: [&str; 38] = [
-    "affinity",
-    "app-root",
-    "auth-realm",
-    "auth-secret",
-    "auth-type",
-    "backend-protocol",
-    "canary",
-    "canary-by-header",
-    "canary-by-header-value",
-    "canary-weight",
-    "cors-allow-credentials",
-    "cors-allow-headers",
-    "cors-allow-methods",
-    "cors-allow-origin",
-    "cors-expose-headers",
-    "cors-max-age",
-    "enable-cors",
-    "force-ssl-redirect",
-    "limit-burst-multiplier",
-    "limit-connections",
-    "limit-rpm",
-    "limit-rps",
-    "load-balance",
-    "proxy-body-size",
-    "proxy-buffer-size",
-    "proxy-connect-timeout",
-    "proxy-next-upstream",
-    "proxy-next-upstream-tries",
-    "proxy-read-timeout",
-    "proxy-send-timeout",
-    "proxy-ssl-verify",
-    "rewrite-target",
-    "session-cookie-max-age",
-    "session-cookie-name",
-    "ssl-redirect",
-    "upstream-hash-by",
-    "use-regex",
-    "whitelist-source-range",
-];
+const SETTINGS: &str = include_str!("nginx_settings.txt");
 
-/// Snippet annotations: they paste raw nginx configuration, so an Ingress using one is not served.
-pub const REJECTED: [&str; 4] = ["configuration-snippet", "server-snippet", "auth-snippet", "modsecurity-snippet"];
-
-/// Access control this gateway does not have. Ignoring these would leave open what they
-/// protect, so the Ingress answers 503. `auth-tls-*` do nothing without `auth-tls-secret`.
-pub const REFUSED: [&str; 3] = ["auth-tls-secret", "auth-url", "denylist-source-range"];
-
-/// Earlier releases of this project read `cors-enable`; it still works as `enable-cors`.
-/// ingress-nginx itself has `allowlist-source-range` as `whitelist-source-range`.
-const ALIASES: [&str; 2] = ["allowlist-source-range", "cors-enable"];
+/// Not in ingress-nginx: earlier releases of this project read `cors-enable`, and it still
+/// works as `enable-cors`.
+const OUR_OWN: &str = "cors-enable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,17 +32,31 @@ pub enum Support {
     Unsupported,
 }
 
+/// The word `nginx_settings.txt` has for a setting; `kind` is `annotation` or `configmap`.
+fn status(kind: &str, name: &str) -> Option<&'static str> {
+    static ALL: OnceLock<HashMap<(&str, &str), &str>> = OnceLock::new();
+    let all = ALL.get_or_init(|| settings(SETTINGS).map(|(kind, name, status)| ((kind, name), status)).collect());
+    all.get(&(kind, name)).copied()
+}
+
+/// Kind, name and status of each line that is not a comment.
+fn settings(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    text.lines().filter(|line| !line.starts_with('#')).filter_map(|line| {
+        let mut words = line.split_whitespace();
+        Some((words.next()?, words.next()?, words.next().unwrap_or("")))
+    })
+}
+
 /// How a full annotation key is handled. `None` for keys outside `nginx.ingress.kubernetes.io/`.
 pub fn classify(key: &str) -> Option<Support> {
     let name = key.strip_prefix(PREFIX)?;
-    Some(if ENFORCED.contains(&name) || ALIASES.contains(&name) {
-        Support::Enforced
-    } else if REJECTED.contains(&name) {
-        Support::Rejected
-    } else if REFUSED.contains(&name) {
-        Support::Refused
-    } else {
-        Support::Unsupported
+    Some(match status("annotation", name) {
+        // Nothing here for it to change is as good as done.
+        Some("supported" | "tuning") => Support::Enforced,
+        Some("rejected") => Support::Rejected,
+        Some("refused") => Support::Refused,
+        _ if name == OUR_OWN => Support::Enforced,
+        _ => Support::Unsupported,
     })
 }
 
@@ -91,26 +67,104 @@ pub struct Finding {
     pub message: String,
 }
 
+/// Settings for which `false` asks for something this gateway does not do. For all others that
+/// it lacks, off is what it does.
+const FALSE_MATTERS: [&str; 4] = ["ignore-invalid-headers", "session-cookie-secure", "strict-validate-path-type", "use-http2"];
+
+/// Whether `value` turns off what this gateway does not do anyway.
+fn is_off(name: &str, value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || !FALSE_MATTERS.contains(&name) && ["false", "off"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// What becomes of a value that a supported annotation has on ingress-nginx but not here.
+fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
+    let value = value.trim();
+    let ignored = |what: String| Some((Support::Unsupported, what));
+    match name {
+        "auth-type" if !value.is_empty() && !value.eq_ignore_ascii_case("basic") => {
+            Some((Support::Refused, format!("{value:?} is not supported; this Ingress answers 503")))
+        }
+        "backend-protocol" if Protocol::parse(value).is_none() => {
+            ignored(format!("{value:?} is not supported; the backend is sent plain HTTP"))
+        }
+        "load-balance" if !["", "round_robin", "least_conn"].contains(&value) => {
+            ignored(format!("{value:?} is not supported; endpoints take turns (round_robin)"))
+        }
+        // There it takes a `proxy-ssl-secret` with the CA; without one nothing is verified.
+        "proxy-ssl-verify" if ["on", "true"].iter().any(|on| value.eq_ignore_ascii_case(on)) => ignored(
+            "the backend's certificate has to be signed by a public CA; ingress-nginx verifies only with proxy-ssl-secret, \
+             which is not supported"
+                .into(),
+        ),
+        "affinity" if value != "cookie" => ignored(format!("{value:?} is not supported; clients are not pinned to an endpoint")),
+        "upstream-hash-by" => match HashKey::parse(value) {
+            Err(what) if !value.is_empty() => ignored(format!("{what} is not supported; endpoints take turns (round_robin)")),
+            _ => None,
+        },
+        "proxy-next-upstream" => {
+            let unknown = NextUpstream::unknown(value);
+            if unknown.is_empty() {
+                return None;
+            }
+            ignored(format!("{} is not supported and is ignored", unknown.join(", ")))
+        }
+        _ => None,
+    }
+}
+
 /// The annotations on `ing` that will not behave as on ingress-nginx, sorted by name.
 pub fn audit(ing: &Ingress) -> Vec<Finding> {
-    let mut out: Vec<Finding> = ing
-        .metadata
-        .annotations
-        .iter()
-        .flatten()
-        .filter_map(|(key, _)| {
-            let support = classify(key)?;
-            let message = match support {
-                Support::Enforced => return None,
-                Support::Rejected => format!("{key} pastes raw nginx configuration; this Ingress is not served"),
-                Support::Refused => format!("{key} is access control that hyperbyte-gateway does not support; this Ingress answers 503"),
-                Support::Unsupported => format!("{key} is not supported by hyperbyte-gateway and is ignored"),
+    let annotations = ing.metadata.annotations.iter().flatten();
+    // A BTreeMap: they come sorted.
+    annotations
+        .filter_map(|(key, value)| {
+            let name = key.strip_prefix(PREFIX)?;
+            let (support, message) = match classify(key)? {
+                Support::Enforced => {
+                    let (support, message) = unsupported_value(name, value)?;
+                    (support, format!("{key}: {message}"))
+                }
+                Support::Rejected => (Support::Rejected, format!("{key} pastes raw nginx configuration; this Ingress is not served")),
+                Support::Refused => {
+                    (Support::Refused, format!("{key} is access control that hyperbyte-gateway does not support; this Ingress answers 503"))
+                }
+                Support::Unsupported if is_off(name, value) => return None,
+                Support::Unsupported => (Support::Unsupported, format!("{key} is not supported by hyperbyte-gateway and is ignored")),
             };
             Some(Finding { annotation: key.clone(), support, message })
         })
-        .collect();
-    out.sort_by(|a, b| a.annotation.cmp(&b.annotation));
-    out
+        .collect()
+}
+
+/// Keys that let someone in, or keep someone out.
+const ACCESS: [&str; 7] = [
+    "block-cidrs",
+    "block-referers",
+    "block-user-agents",
+    "denylist-source-range",
+    "global-auth-url",
+    "proxy-real-ip-cidr",
+    "use-forwarded-headers",
+];
+
+/// The keys of the controller's ConfigMap that will not do what they do on ingress-nginx.
+pub fn audit_configmap(config: &ConfigMap) -> Vec<Finding> {
+    let data = config.data.iter().flatten();
+    data.filter_map(|(key, value)| {
+        let message = match status("configmap", key) {
+            Some("supported" | "tuning") => return None,
+            Some("rejected") => format!("{key} pastes raw nginx configuration and has no effect"),
+            _ if is_off(key, value) || (key == "use-http2" && value.trim() == "true") => return None,
+            // Say so louder: someone relies on it to decide who gets in.
+            _ if ACCESS.contains(&key.as_str()) => {
+                format!("{key} decides who has access, and is not supported by hyperbyte-gateway: it has NO effect")
+            }
+            _ => format!("{key} is not supported by hyperbyte-gateway and is ignored"),
+        };
+        Some(Finding { annotation: key.clone(), support: Support::Unsupported, message })
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -123,14 +177,87 @@ mod tests {
         re.captures_iter(source).map(|c| c[1].to_string()).collect()
     }
 
+    fn named(text: &str, statuses: &[&str]) -> std::collections::BTreeSet<String> {
+        settings(text).filter(|(_, _, status)| statuses.contains(status)).map(|(kind, name, _)| format!("{kind} {name}")).collect()
+    }
+
+    /// Nothing that ingress-nginx has may go without a decision. For a newer ingress-nginx,
+    /// replace the file of names and give each new one a status.
     #[test]
-    fn registry_matches_what_the_compiler_reads() {
+    fn every_setting_of_ingress_nginx_has_a_status() {
+        let theirs = named(include_str!("../../tests/data/ingress-nginx-v1.15.1.txt"), &[""]);
+        let ours = named(SETTINGS, &["supported", "rejected", "refused", "missing", "left-out", "tuning"]);
+        assert!(theirs.len() > 300, "{}", theirs.len());
+        assert_eq!(theirs.difference(&ours).collect::<Vec<_>>(), Vec::<&String>::new(), "without a status");
+        assert_eq!(ours.difference(&theirs).collect::<Vec<_>>(), Vec::<&String>::new(), "not in ingress-nginx");
+    }
+
+    #[test]
+    fn what_is_said_to_be_supported_is_what_the_compiler_reads() {
         let mut read = keys_in(include_str!("compile.rs"));
         read.extend(keys_in(include_str!("watch.rs")));
-        let mut known: std::collections::BTreeSet<String> = ENFORCED.iter().chain(REJECTED.iter()).map(|s| s.to_string()).collect();
-        known.extend(ALIASES.iter().chain(REFUSED.iter()).map(|s| s.to_string()));
+        let mut known: std::collections::BTreeSet<String> = named(SETTINGS, &["supported", "rejected", "refused"])
+            .iter()
+            .filter_map(|line| Some(line.strip_prefix("annotation ")?.to_string()))
+            .collect();
+        known.insert(OUR_OWN.into());
+        // Only whether it is off.
         known.insert("auth-tls-verify-client".into());
-        assert_eq!(read, known, "update ENFORCED/REJECTED when the compiler starts or stops reading an annotation");
+        assert_eq!(read, known);
+        let source = include_str!("compile.rs");
+        for line in named(SETTINGS, &["supported"]) {
+            if let Some(key) = line.strip_prefix("configmap ") {
+                assert!(source.contains(&format!("\"{key}\"")), "ConfigMap key {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_does_nothing_is_reported() {
+        let findings = |name: &str, value: &str| {
+            let ing: Ingress =
+                serde_json::from_value(serde_json::json!({"metadata": {"annotations": {format!("{PREFIX}{name}"): value}}})).unwrap();
+            audit(&ing).into_iter().map(|f| (f.support, f.message)).collect::<Vec<_>>()
+        };
+        for (name, value, says) in [
+            ("upstream-hash-by", "$geoip_city", "$geoip_city is not supported"),
+            ("backend-protocol", "FCGI", "plain HTTP"),
+            ("load-balance", "ewma", "round_robin"),
+            ("proxy-ssl-verify", "on", "proxy-ssl-secret"),
+            ("proxy-next-upstream", "error http_418", "http_418"),
+            ("custom-http-errors", "404", "ignored"),
+            ("a-new-one", "x", "ignored"),
+        ] {
+            let found = findings(name, value);
+            assert!(found.len() == 1 && found[0].0 == Support::Unsupported && found[0].1.contains(says), "{name}: {found:?}");
+        }
+        assert_eq!(findings("auth-type", "digest")[0].0, Support::Refused);
+        for (name, value) in [
+            ("upstream-hash-by", "$cookie_user-$uri"),
+            ("backend-protocol", "grpcs"),
+            ("load-balance", "round_robin"),
+            ("proxy-next-upstream", "error timeout http_502 non_idempotent"),
+            ("auth-type", "basic"),
+            ("proxy-buffers-number", "8"),
+            // Off is what it is here.
+            ("enable-modsecurity", "false"),
+            ("service-upstream", "false"),
+        ] {
+            assert_eq!(findings(name, value), [], "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn a_configmap_is_audited_too() {
+        let config: ConfigMap = serde_json::from_value(serde_json::json!({"data": {
+            "allow-snippet-annotations": "false", "proxy-body-size": "8m", "worker-processes": "4", "use-http2": "true",
+            "http-snippet": "x", "use-forwarded-headers": "true", "ssl-protocols": "TLSv1.3"
+        }}))
+        .unwrap();
+        let found = audit_configmap(&config);
+        let names: Vec<&str> = found.iter().map(|f| f.annotation.as_str()).collect();
+        assert_eq!(names, ["http-snippet", "ssl-protocols", "use-forwarded-headers"]);
+        assert!(found[2].message.contains("NO effect"), "{found:?}");
     }
 
     #[test]

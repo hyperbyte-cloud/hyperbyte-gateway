@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod controller;
+mod hash;
 pub mod health;
 pub mod metrics;
 pub mod plan;

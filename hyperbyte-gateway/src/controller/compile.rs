@@ -629,13 +629,14 @@ fn ensure_backend(
     if protocol != Protocol::Http {
         id.push_str(&format!("/{protocol:?}").to_ascii_lowercase());
     }
-    id.push_str(match policy {
-        LbPolicy::RoundRobin => "",
-        LbPolicy::LeastConn => "/least_conn",
-        LbPolicy::Hash(HashKey::RequestUri) => "/hash_uri",
-        LbPolicy::Hash(HashKey::Host) => "/hash_host",
-        LbPolicy::Hash(HashKey::RemoteAddr) => "/hash_remote_addr",
-    });
+    match &policy {
+        LbPolicy::RoundRobin => {}
+        LbPolicy::LeastConn => id.push_str("/least_conn"),
+        LbPolicy::Hash(_) => {
+            id.push_str("/hash ");
+            id.push_str(annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by").unwrap_or_default().trim());
+        }
+    }
     if plan.backends.contains_key(&id) {
         return id;
     }
@@ -647,7 +648,7 @@ fn ensure_backend(
 
 fn lb_policy(ing: &Ingress) -> LbPolicy {
     if let Some(expr) = annotation(ing, "nginx.ingress.kubernetes.io/upstream-hash-by") {
-        if let Some(key) = HashKey::parse(&expr) {
+        if let Ok(key) = HashKey::parse(&expr) {
             return LbPolicy::Hash(key);
         }
     }
@@ -1032,7 +1033,7 @@ pub fn apply_basic_auth(plan: &mut Plan, ing: &Ingress, auth: BasicAuth) {
 /// Load-balance policy stored on the backend must follow the ingress annotation.
 /// Called after [`compile`] so tests can inspect the set.
 pub fn backend_policy(plan: &Plan, id: &str) -> Option<LbPolicy> {
-    plan.backends.get(id).map(|h| h.set.load().policy)
+    plan.backends.get(id).map(|h| h.set.load().policy.clone())
 }
 
 /// EndpointSlices for ExternalName Services, from the addresses their names resolve to

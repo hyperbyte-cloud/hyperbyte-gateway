@@ -395,6 +395,11 @@ impl Controller {
             if current && !changes.any() && latest == config {
                 continue;
             }
+            if latest != config {
+                for finding in latest.iter().flat_map(crate::controller::annotations::audit_configmap) {
+                    log::warn!("ConfigMap: {}", finding.message);
+                }
+            }
             config = latest;
             let result = match cluster.refresh(&client, &changes).await {
                 Err(err) if !cluster.complete() => Err(err),
