@@ -683,6 +683,8 @@ impl Conn {
     }
 
     /// Advance the state machine once.
+    // Every request comes through this one call: do not leave inlining it to chance.
+    #[inline(always)]
     fn step(&mut self, registry: &Registry, pool: &mut Pool, now: Instant, plan: &Plan, scratch: &mut [u8]) -> Alive {
         let state = std::mem::replace(&mut self.state, State::Taken);
         match state {

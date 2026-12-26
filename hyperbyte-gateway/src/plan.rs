@@ -166,6 +166,7 @@ pub fn host_name(host: &str) -> &str {
 }
 
 /// `host` without port and in lower case. `a.example.` names the same host as `a.example`.
+#[inline]
 fn bare_host(host: &str) -> String {
     let name = host_name(host);
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
@@ -199,6 +200,7 @@ impl Elsewhere {
         Ok(Self { status, to: Template::parse(to).map_err(|what| format!("{what} is not supported"))?, complete })
     }
 
+    #[cold]
     pub fn location(&self, vars: &RequestVars<'_>) -> String {
         // These are decoded, and could end the header.
         let captures: Vec<String> = vars.captures.iter().map(|capture| encode_uri(capture)).collect();
@@ -1347,10 +1349,17 @@ impl Plan {
     }
 
     /// Where a host of [`Plan::www`] sends its clients.
+    #[inline]
     pub fn other_www(&self, host: &str, from: &Origin, target: &str) -> Option<String> {
         if self.www.is_empty() {
-            return None;
+            None
+        } else {
+            self.look_up_www(host, from, target)
         }
+    }
+
+    #[cold]
+    fn look_up_www(&self, host: &str, from: &Origin, target: &str) -> Option<String> {
         let to = self.www.get(&bare_host(host))?;
         let usual = if from.scheme == "https" { "443" } else { "80" };
         let port = if from.port == usual { String::new() } else { format!(":{}", from.port) };
