@@ -33,6 +33,9 @@ fn a_route_can_lead_elsewhere() {
         // What is decoded for matching must not end the header.
         (json!({"permanent-redirect": "https://new.example$uri"}), 301, "https://new.example/old/a%0Db"),
         (json!({"permanent-redirect": "https://new.example/$1", "use-regex": "true"}), 301, "https://new.example/a%0Db"),
+        // A path is one of the same host.
+        (json!({"permanent-redirect": "/new?a=1"}), 301, "SCHEME://HOST/new?a=1"),
+        (json!({"temporal-redirect": "/new", "relative-redirects": "true"}), 302, "/new"),
         // Nobody is asked for a password on the way out.
         (json!({"permanent-redirect": "https://new.example/", "whitelist-source-range": "192.0.2.1"}), 301, "https://new.example/"),
         (json!({"permanent-redirect": "https://new.example/", "force-ssl-redirect": "true"}), 301, "https://new.example/"),
@@ -53,8 +56,8 @@ fn a_route_can_lead_elsewhere() {
     let stack = start(json!(list), &origin, json!({}), json!([]));
     for via in EVERY_WAY {
         for (i, (annotations, status, to)) in cases.iter().enumerate() {
-            let answer = stack.ask(via, Ask::new("GET", "/old/a%0Db?q=1").host(&host(i)));
-            let to = to.replace("HOST", &host(i));
+            let answer = stack.ask(via, Ask::new("GET", "/old/a%0Db?q=1").host(&format!("{}:81", host(i))));
+            let to = to.replace("HOST", &host(i)).replace("SCHEME", if via == Via::Http { "http" } else { "https" });
             assert_eq!((answer.status(), answer.header("location")), (*status, Some(to.as_str())), "{via:?} {annotations}");
         }
     }
@@ -67,8 +70,8 @@ fn a_redirect_that_cannot_be_followed_is_not_served_as_something_else() {
     let list = json!([
         ingress("a", "a", "/", json!({"permanent-redirect": "https://new.example/$geoip_city"})),
         ingress("b", "b", "/", json!({"permanent-redirect": "https://$arg_to/"})),
-        // As on ingress-nginx: no URL is no redirect.
-        ingress("c", "c", "/", json!({"permanent-redirect": "/elsewhere"})),
+        // As on ingress-nginx: this is no redirect.
+        ingress("c", "c", "/", json!({"permanent-redirect": "ftp://a/"})),
     ]);
     let stack = start(list, &origin, json!({}), json!([]));
     for via in EVERY_WAY {
@@ -119,6 +122,9 @@ fn the_configmap_sets_the_code_and_forces_https() {
         assert_eq!(stack.ask(Via::Http, Ask::new("GET", "/").host("o")).status(), 200, "its own setting counts");
         assert_eq!(stack.get(Via::Https, "/").status(), 200);
     }
+    let list = json!([ingress("i", "a", "/", json!({"permanent-redirect": "/x"}))]);
+    let stack = start(list, &origin, json!({"relative-redirects": "true"}), json!([]));
+    assert_eq!(stack.get(Via::Http, "/").header("location"), Some("/x"));
 }
 
 #[test]

@@ -97,7 +97,7 @@ Not in this release: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, TLS passthrough, m
 The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enforced:
 
 - `ssl-redirect`, `force-ssl-redirect`, `rewrite-target`, `use-regex`, `app-root`
-- `permanent-redirect`, `temporal-redirect` and their `-code`, `from-to-www-redirect`, `server-alias`
+- `permanent-redirect`, `temporal-redirect` and their `-code`, `relative-redirects`, `from-to-www-redirect`, `server-alias`
 - `proxy-connect-timeout`, `proxy-read-timeout`, `proxy-send-timeout`, `proxy-body-size`, `proxy-buffer-size` (largest upstream response head on port 80, default 4k), `proxy-next-upstream`, `proxy-next-upstream-tries`
 - `auth-type: basic`, `auth-secret`, `auth-secret-type`, `auth-realm`
 - `auth-url`, `auth-method`, `auth-signin`, `auth-signin-redirect-param`, `auth-request-redirect`, `auth-response-headers`, `auth-always-set-cookie`, `enable-global-auth`

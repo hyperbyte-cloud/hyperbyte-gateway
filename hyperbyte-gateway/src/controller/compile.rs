@@ -12,7 +12,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use regex::RegexBuilder;
 
-use super::access::{access_of, client_auth_of, denied_anyway, is_url, with_realm, Access};
+use super::access::{access_of, client_auth_of, denied_anyway, is_url_or_path, with_realm, Access};
 use crate::plan::{
     Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, Elsewhere, HostClientAuth, HostRoute, LbPolicy, Limits,
     NextUpstream, PathKind, PathRule, Plan, Protocol, RealIp, Template,
@@ -197,9 +197,6 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
         }
         if annotation(ing, "nginx.ingress.kubernetes.io/from-to-www-redirect").is_some_and(|v| truthy(&v)) {
             names.www.extend(named());
-        }
-        if let Err(why) = elsewhere_of(ing) {
-            rejected.push(format!("{}: redirect: {why}; answering 503", object_name(&ing.metadata)));
         }
         push_ingress(&mut plan, view, ing, &mut hosts, &mut defaults, &mut host_certs, &mut rejected);
     }
@@ -409,7 +406,14 @@ fn push_ingress(
     };
     let certs = listed_certs(view, &namespace, spec);
 
-    let access = access_of(view, ing, rejected);
+    let mut access = access_of(view, ing, rejected);
+    match elsewhere_of(ing, view.config) {
+        Ok(elsewhere) => access.elsewhere = elsewhere,
+        Err(why) => {
+            rejected.push(format!("{}: redirect: {why}; answering 503", object_name(&ing.metadata)));
+            access.denied = true;
+        }
+    }
     let client_auth = client_auth_of(view, ing, rejected);
     let default_rule = spec.default_backend.as_ref().map(|backend| {
         let id = ensure_backend(plan, view, &namespace, backend, ing);
@@ -463,12 +467,15 @@ fn push_ingress(
 
 /// `temporal-redirect`, else `permanent-redirect`. An error when it cannot be followed: the
 /// client is not to get something else instead.
-fn elsewhere_of(ing: &Ingress) -> Result<Option<Elsewhere>, String> {
+fn elsewhere_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Option<Elsewhere>, String> {
+    let relative = annotation(ing, "nginx.ingress.kubernetes.io/relative-redirects")
+        .or_else(|| config?.data.as_ref()?.get("relative-redirects").cloned())
+        .is_some_and(|v| truthy(&v));
     let read = |to: Option<String>, code: Option<String>, usual: u16| {
-        // As ingress-nginx: what is no URL is no redirect.
-        let to = to.map(|to| to.trim().to_string()).filter(|to| is_url(to))?;
+        // As ingress-nginx: what is neither a URL nor a path is no redirect.
+        let to = to.map(|to| to.trim().to_string()).filter(|to| is_url_or_path(to))?;
         let code = code.and_then(|code| code.trim().parse().ok()).filter(|code| (300..=308).contains(code));
-        Some(Elsewhere::new(code.unwrap_or(usual), &to))
+        Some(Elsewhere::new(code.unwrap_or(usual), &to, relative))
     };
     let temporal = read(
         annotation(ing, "nginx.ingress.kubernetes.io/temporal-redirect"),
@@ -592,8 +599,6 @@ fn finish_rule(
 ) -> PathRule {
     let service = service_name(&backend).to_string();
     let (open, plain) = (access.is_open(path), access.stays_plain(path));
-    let elsewhere = elsewhere_of(ing);
-    let unreadable = elsewhere.is_err();
     let limits = Limits {
         rps: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rps")),
         rpm: above_zero(annotation(ing, "nginx.ingress.kubernetes.io/limit-rpm")),
@@ -635,8 +640,8 @@ fn finish_rule(
         external: access.external.clone().filter(|_| !open),
         satisfy_any: access.satisfy_any,
         open,
-        elsewhere: elsewhere.unwrap_or(None),
-        denied: access.denied || unreadable,
+        elsewhere: access.elsewhere.clone(),
+        denied: access.denied,
         headers: Vec::new(),
         request_headers: crate::plan::HeaderMod::default(),
         redirect: None,

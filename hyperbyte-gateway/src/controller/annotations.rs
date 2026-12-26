@@ -92,10 +92,10 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
             refused_unless(ExternalAuth::new(&ExternalAuthText { url: "http://a", request_redirect: value, ..Default::default() }, false))
         }
         "permanent-redirect" | "temporal-redirect" if !value.is_empty() => {
-            if !super::access::is_url(value) {
-                return ignored(format!("{value:?} is no http:// or https:// address"));
+            if !super::access::is_url_or_path(value) {
+                return ignored(format!("{value:?} is no http:// or https:// address and no path"));
             }
-            Elsewhere::new(302, value).err().map(|why| (Support::Refused, format!("{why}; this Ingress answers 503")))
+            Elsewhere::new(302, value, false).err().map(|why| (Support::Refused, format!("{why}; this Ingress answers 503")))
         }
         "auth-secret-type" if !["", "auth-file", "auth-map"].contains(&value) => {
             Some((Support::Refused, format!("{value:?} is not supported; this Ingress answers 503")))
@@ -232,7 +232,7 @@ mod tests {
             ("custom-http-errors", "404", "ignored"),
             ("a-new-one", "x", "ignored"),
             ("satisfy", "some", "all checks"),
-            ("permanent-redirect", "/x", "no http://"),
+            ("permanent-redirect", "x", "no http://"),
             ("auth-tls-error-page", "/no", "400"),
             ("auth-proxy-set-headers", "a/b", "ignored"),
         ] {
@@ -262,6 +262,7 @@ mod tests {
             ("auth-tls-error-page", "https://a/no"),
             ("satisfy", "any"),
             ("permanent-redirect", "https://a$request_uri"),
+            ("permanent-redirect", "/x"),
             ("server-alias", "b,~^c$"),
             ("proxy-buffers-number", "8"),
             // Off is what it is here.

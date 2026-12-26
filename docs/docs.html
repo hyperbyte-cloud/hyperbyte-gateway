@@ -216,7 +216,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
 
       <section id="annotations">
         <h2>Annotations</h2>
-        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 61 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress, except <a href="#rejected">what is refused</a>.</p>
+        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 62 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress, except <a href="#rejected">what is refused</a>.</p>
         <div class="table-wrap"><table>
           <thead><tr><th>Annotation</th><th>Values and default</th><th>Behaviour</th></tr></thead>
           <tbody>
@@ -225,8 +225,9 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>rewrite-target</code></td><td>Path, may use <code>$1</code>…</td><td>Rewrites the path sent upstream. Paths become regular expressions, as with <code>use-regex</code>, so capture groups work. A URL (<code>https://…</code>) redirects there with 302.</td></tr>
             <tr><td><code>use-regex</code></td><td><code>false</code></td><td>Treats paths as regular expressions, matched from the start of the path and ignoring case. The longest pattern that matches wins. As on ingress-nginx, one Ingress with this or <code>rewrite-target</code> makes every path of the host a pattern, other Ingresses' included.</td></tr>
             <tr><td><code>app-root</code></td><td>Path</td><td>Redirects <code>/</code> to this path (302, absolute URL).</td></tr>
-            <tr><td><code>permanent-redirect</code>, <code>permanent-redirect-code</code></td><td>URL; <code>301</code></td><td>Sends clients there instead of to the backend, without asking for a password first. The URL may use nginx variables and <code>$1</code>…, as in <code>https://new.example$request_uri</code>. Codes 300 to 308.</td></tr>
+            <tr><td><code>permanent-redirect</code>, <code>permanent-redirect-code</code></td><td>URL; <code>301</code></td><td>Sends clients there instead of to the backend, without asking for a password first. A path is one of the same host. The URL may use nginx variables and <code>$1</code>…, as in <code>https://new.example$request_uri</code>. Codes 300 to 308.</td></tr>
             <tr><td><code>temporal-redirect</code>, <code>temporal-redirect-code</code></td><td>URL; <code>302</code></td><td>The same, and comes before <code>permanent-redirect</code>.</td></tr>
+            <tr><td><code>relative-redirects</code></td><td><code>false</code></td><td>When a redirect leads to a path, sends the path alone instead of the whole address.</td></tr>
             <tr><td><code>from-to-www-redirect</code></td><td><code>false</code></td><td>Redirects <code>www.example.com</code> to the Ingress's host <code>example.com</code>, or the other way round. Not if another Ingress has that host. Over HTTPS the certificate has to be valid for both names.</td></tr>
             <tr><td><code>server-alias</code></td><td>Comma-separated names</td><td>Other names for the Ingress's hosts: <code>www.example.com</code>, <code>*.example.com</code> at any depth, or a regular expression such as <code>~^v\d+\.example\.com$</code>. A host that an Ingress has a rule for comes before an alias.</td></tr>
             <tr><td><code>proxy-connect-timeout</code></td><td>Seconds, default <code>60</code></td><td>Upstream connect timeout.</td></tr>
@@ -366,7 +367,7 @@ proxy-real-ip-cidr: "10.0.0.0/8,198.51.100.0/24"   # your proxies, and nobody el
           <thead><tr><th>Key</th><th>Default</th></tr></thead>
           <tbody>
             <tr><td><code>ssl-redirect</code></td><td><code>true</code></td></tr>
-            <tr><td><code>force-ssl-redirect</code></td><td><code>false</code></td></tr>
+            <tr><td><code>force-ssl-redirect</code>, <code>relative-redirects</code></td><td><code>false</code></td></tr>
             <tr><td><code>http-redirect-code</code></td><td><code>308</code>; or <code>301</code>, <code>302</code>, <code>307</code>. For redirects to HTTPS and <code>from-to-www-redirect</code></td></tr>
             <tr><td><code>proxy-connect-timeout</code>, <code>proxy-read-timeout</code>, <code>proxy-send-timeout</code></td><td><code>60</code> seconds</td></tr>
             <tr><td><code>proxy-body-size</code></td><td><code>1m</code></td></tr>

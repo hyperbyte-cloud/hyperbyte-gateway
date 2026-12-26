@@ -176,11 +176,14 @@ fn bare_host(host: &str) -> String {
 pub struct Elsewhere {
     pub status: u16,
     pub to: Template,
+    /// `to` is a path, and clients get the whole address.
+    complete: bool,
 }
 
 impl Elsewhere {
-    /// The error says why `to` is not supported.
-    pub fn new(status: u16, to: &str) -> Result<Self, String> {
+    /// `relative`: a path is passed on as it is (`relative-redirects`). The error says why `to`
+    /// is not supported.
+    pub fn new(status: u16, to: &str, relative: bool) -> Result<Self, String> {
         let rest = to.split_once("://").map_or("", |(_, rest)| rest);
         let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
         if ["$request_uri", "${request_uri}", "$uri", "${uri}"].iter().any(|path| authority.starts_with(path)) {
@@ -192,13 +195,18 @@ impl Elsewhere {
                 return Err("the client would choose the host".into());
             }
         }
-        Ok(Self { status, to: Template::parse(to).map_err(|what| format!("{what} is not supported"))? })
+        let complete = to.starts_with('/') && !relative;
+        Ok(Self { status, to: Template::parse(to).map_err(|what| format!("{what} is not supported"))?, complete })
     }
 
     pub fn location(&self, vars: &RequestVars<'_>) -> String {
         // These are decoded, and could end the header.
         let captures: Vec<String> = vars.captures.iter().map(|capture| encode_uri(capture)).collect();
-        self.to.text(&RequestVars { path: &encode_uri(vars.path), captures: &captures, ..*vars })
+        let to = self.to.text(&RequestVars { path: &encode_uri(vars.path), captures: &captures, ..*vars });
+        if !self.complete {
+            return to;
+        }
+        format!("{}://{}{to}", if vars.secure { "https" } else { "http" }, host_name(vars.host))
     }
 }
 

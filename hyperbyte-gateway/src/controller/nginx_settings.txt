@@ -113,7 +113,7 @@ annotation proxy-ssl-secret missing
 annotation proxy-ssl-server-name missing
 annotation proxy-ssl-verify supported
 annotation proxy-ssl-verify-depth missing
-annotation relative-redirects tuning
+annotation relative-redirects supported
 annotation rewrite-target supported
 annotation satisfy supported
 annotation server-alias supported
@@ -290,7 +290,7 @@ configmap proxy-stream-next-upstream-timeout left-out
 configmap proxy-stream-next-upstream-tries left-out
 configmap proxy-stream-responses left-out
 configmap proxy-stream-timeout left-out
-configmap relative-redirects tuning
+configmap relative-redirects supported
 configmap retry-non-idempotent missing
 configmap reuse-port tuning
 configmap server-name-hash-bucket-size tuning

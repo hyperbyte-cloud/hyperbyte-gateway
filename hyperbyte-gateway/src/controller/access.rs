@@ -11,7 +11,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use k8s_openapi::api::networking::v1::Ingress;
 
 use super::compile::{annotation, net_or_address, object_name, truthy, Indexed};
-use crate::plan::{BasicAuth, Blocked, ClientAuth, ExternalAuth, ExternalAuthText, HostClientAuth, Mode, Pattern};
+use crate::plan::{BasicAuth, Blocked, ClientAuth, Elsewhere, ExternalAuth, ExternalAuthText, HostClientAuth, Mode, Pattern};
 
 /// Resolved once for all paths of an Ingress.
 #[derive(Clone, Default)]
@@ -22,6 +22,8 @@ pub(super) struct Access {
     pub external: Option<Arc<ExternalAuth>>,
     pub satisfy_any: bool,
     pub denied: bool,
+    /// Nobody gets to the backend: they are sent there.
+    pub elsewhere: Option<Elsewhere>,
     /// `no-auth-locations`: paths that start so need no login.
     open: Vec<String>,
     /// `force-ssl-redirect`.
@@ -260,6 +262,10 @@ pub(super) fn client_auth_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut V
 
 pub(super) fn is_url(text: &str) -> bool {
     (text.starts_with("http://") || text.starts_with("https://")) && http::HeaderValue::from_str(text).is_ok()
+}
+
+pub(super) fn is_url_or_path(text: &str) -> bool {
+    is_url(text) || text.starts_with('/') && http::HeaderValue::from_str(text).is_ok()
 }
 
 /// `block-cidrs`, `block-user-agents` and `block-referers`. An entry that cannot be read is
