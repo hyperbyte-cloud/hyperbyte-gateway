@@ -79,7 +79,10 @@ impl Stack {
     pub fn ask(&self, via: Via, request: Ask) -> Answer {
         match via {
             Via::Http => over_http1(connect(self.http), request),
-            Via::Https => over_http1(tls_connect(self.https, "a", b"\x08http/1.1"), request),
+            Via::Https => {
+                let tls = tls_connect_as(self.https, &request.sni, b"\x08http/1.1", request.identity.as_ref());
+                over_http1(tls, request)
+            }
             Via::H2 => over_http2(self.https, request),
         }
     }
@@ -89,6 +92,8 @@ impl Stack {
     }
 }
 
+pub type Identity = (Vec<openssl::x509::X509>, openssl::pkey::PKey<openssl::pkey::Private>);
+
 pub struct Ask {
     method: String,
     path: String,
@@ -96,13 +101,26 @@ pub struct Ask {
     headers: Vec<(String, String)>,
     /// Each piece is sent after its pause.
     body: Vec<(Duration, Vec<u8>)>,
+    /// What the TLS connection is opened for.
+    sni: String,
+    /// The client's certificate, those between it and the CA, and its key.
+    identity: Option<Identity>,
     /// Without it a body goes out in chunks (HTTP/1.1) or undeclared (HTTP/2).
     declare_length: bool,
 }
 
 impl Ask {
     pub fn new(method: &str, path: &str) -> Self {
-        Self { method: method.into(), path: path.into(), host: "a".into(), headers: Vec::new(), body: Vec::new(), declare_length: true }
+        Self {
+            method: method.into(),
+            path: path.into(),
+            host: "a".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            sni: "a".into(),
+            identity: None,
+            declare_length: true,
+        }
     }
     pub fn host(mut self, host: &str) -> Self {
         self.host = host.into();
@@ -117,6 +135,14 @@ impl Ask {
     }
     pub fn then(mut self, pause: Duration, bytes: impl Into<Vec<u8>>) -> Self {
         self.body.push((pause, bytes.into()));
+        self
+    }
+    pub fn sni(mut self, name: &str) -> Self {
+        self.sni = name.into();
+        self
+    }
+    pub fn identity(mut self, identity: Option<Identity>) -> Self {
+        self.identity = identity;
         self
     }
     pub fn undeclared(mut self) -> Self {
@@ -160,11 +186,26 @@ impl Answer {
 
 /// Fails the test when the handshake does.
 pub fn tls_connect(port: u16, name: &str, alpn: &[u8]) -> openssl::ssl::SslStream<TcpStream> {
+    tls_connect_as(port, name, alpn, None)
+}
+
+pub fn tls_connect_as(port: u16, name: &str, alpn: &[u8], identity: Option<&Identity>) -> openssl::ssl::SslStream<TcpStream> {
     use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
     let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    show(&mut connector, identity);
     connector.set_verify(SslVerifyMode::NONE);
     connector.set_alpn_protos(alpn).unwrap();
     connector.build().configure().unwrap().verify_hostname(false).connect(name, connect(port)).unwrap()
+}
+
+fn show(connector: &mut openssl::ssl::SslConnectorBuilder, identity: Option<&Identity>) {
+    if let Some((certs, key)) = identity {
+        connector.set_certificate(&certs[0]).unwrap();
+        connector.set_private_key(key).unwrap();
+        for between in &certs[1..] {
+            connector.add_extra_chain_cert(between.clone()).unwrap();
+        }
+    }
 }
 
 /// Sends the head and body, then reads. A body too large for the sockets on the way is still
@@ -310,8 +351,13 @@ fn over_http2(port: u16, request: Ask) -> Answer {
 
 /// An HTTP/2 connection. Fails the test when the gateway does not agree on HTTP/2.
 pub async fn h2_connect(port: u16, name: &str) -> h2::client::SendRequest<bytes::Bytes> {
+    h2_connect_as(port, name, None).await
+}
+
+pub async fn h2_connect_as(port: u16, name: &str, identity: Option<&Identity>) -> h2::client::SendRequest<bytes::Bytes> {
     use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
     let mut connector = SslConnector::builder(SslMethod::tls_client()).unwrap();
+    show(&mut connector, identity);
     connector.set_verify(SslVerifyMode::NONE);
     connector.set_alpn_protos(b"\x02h2").unwrap();
     let ssl = connector.build().configure().unwrap().verify_hostname(false).into_ssl(name).unwrap();
@@ -325,7 +371,7 @@ pub async fn h2_connect(port: u16, name: &str) -> h2::client::SendRequest<bytes:
 }
 
 async fn http2_exchange(port: u16, request: Ask, answer: &mut Answer) -> Result<(), h2::Error> {
-    let mut client = h2_connect(port, "a").await;
+    let mut client = h2_connect_as(port, &request.sni, request.identity.as_ref()).await;
     let mut head = http::Request::builder().method(&*request.method).uri(format!("https://{}{}", request.host, request.path));
     for (name, value) in &request.headers {
         head = head.header(name, value);

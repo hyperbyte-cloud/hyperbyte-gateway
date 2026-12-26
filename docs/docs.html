@@ -57,7 +57,7 @@
         <p class="toc-group">Ingress</p>
         <a href="#annotations">Annotations</a>
         <a href="#rate-limiting">Rate limiting</a>
-        <a href="#access-control">Allow lists and basic auth</a>
+        <a href="#access-control">Access control</a>
         <a href="#tls">TLS and redirects</a>
         <a href="#traffic">Canary, affinity, balancing</a>
         <a href="#client-address">Client address</a>
@@ -216,7 +216,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
 
       <section id="annotations">
         <h2>Annotations</h2>
-        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 38 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress, except <a href="#rejected">what is refused</a>.</p>
+        <p>All annotations use the prefix <code>nginx.ingress.kubernetes.io/</code>. These 55 are enforced. Anything else is ignored and reported as a Warning Event on the Ingress, except <a href="#rejected">what is refused</a>.</p>
         <div class="table-wrap"><table>
           <thead><tr><th>Annotation</th><th>Values and default</th><th>Behaviour</th></tr></thead>
           <tbody>
@@ -234,9 +234,16 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
             <tr><td><code>proxy-next-upstream-tries</code></td><td>Number</td><td>Most endpoints tried per request.</td></tr>
             <tr><td><code>proxy-ssl-verify</code></td><td><code>off</code></td><td><code>on</code> verifies HTTPS and gRPCS upstream certificates. Unlike ingress-nginx, which verifies only together with <code>proxy-ssl-secret</code>, <code>on</code> always verifies, against public CAs.</td></tr>
             <tr><td><code>backend-protocol</code></td><td><code>HTTP</code>, <code>HTTPS</code>, <code>GRPC</code>, <code>GRPCS</code></td><td>Protocol spoken to the backend.</td></tr>
-            <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret with key <code>auth</code></td><td>Basic authentication. See <a href="#access-control">Allow lists and basic auth</a>.</td></tr>
+            <tr><td><code>auth-type</code>, <code>auth-secret</code></td><td><code>basic</code>; Secret</td><td>Basic authentication. See <a href="#basic-auth">Basic auth</a>.</td></tr>
+            <tr><td><code>auth-secret-type</code></td><td><code>auth-file</code> or <code>auth-map</code></td><td>The Secret has an htpasswd file at the key <code>auth</code>, or one key per user with the hash as its value.</td></tr>
             <tr><td><code>auth-realm</code></td><td>Text, default <code>ingress</code></td><td>The realm shown when the browser asks for a password.</td></tr>
             <tr><td><code>whitelist-source-range</code></td><td>Comma-separated CIDRs or addresses</td><td>Other client addresses get 403. An invalid entry answers 503 to everyone. <code>allowlist-source-range</code> is the same annotation.</td></tr>
+            <tr><td><code>denylist-source-range</code></td><td>Comma-separated CIDRs or addresses</td><td>These client addresses get 403, also when they are on the allow list.</td></tr>
+            <tr><td><code>auth-url</code>, <code>auth-method</code>, <code>auth-response-headers</code>, <code>auth-request-redirect</code>, <code>auth-always-set-cookie</code></td><td>URL of a service; method <code>GET</code></td><td>The service decides who gets in. See <a href="#external-auth">Login service</a>.</td></tr>
+            <tr><td><code>auth-signin</code>, <code>auth-signin-redirect-param</code></td><td>URL; parameter <code>rd</code></td><td>Where to send clients that have to sign in.</td></tr>
+            <tr><td><code>enable-global-auth</code></td><td><code>true</code></td><td><code>false</code> exempts the Ingress from the ConfigMap's <code>global-auth-url</code>.</td></tr>
+            <tr><td><code>satisfy</code></td><td><code>all</code> or <code>any</code></td><td>With <code>any</code>, one of address, password and login service is enough.</td></tr>
+            <tr><td><code>auth-tls-secret</code>, <code>auth-tls-verify-client</code>, <code>auth-tls-verify-depth</code>, <code>auth-tls-match-cn</code>, <code>auth-tls-error-page</code>, <code>auth-tls-pass-certificate-to-upstream</code></td><td>Secret with key <code>ca.crt</code>; <code>on</code>; depth <code>1</code></td><td>Clients show a certificate. See <a href="#client-certificates">Client certificates</a>.</td></tr>
             <tr><td><code>limit-rps</code>, <code>limit-rpm</code></td><td>Number</td><td>Requests per second or minute, per client IP. See <a href="#rate-limiting">Rate limiting</a>.</td></tr>
             <tr><td><code>limit-burst-multiplier</code></td><td>Number, default <code>5</code></td><td>Burst is the rate times this.</td></tr>
             <tr><td><code>limit-connections</code></td><td>Number</td><td>Concurrent requests for the path (across all clients for now).</td></tr>
@@ -250,7 +257,7 @@ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
         </table></div>
         <h3 id="rejected">Refused</h3>
         <p><code>configuration-snippet</code>, <code>server-snippet</code>, <code>auth-snippet</code> and <code>modsecurity-snippet</code> paste raw nginx configuration. An Ingress that uses one is <strong>not served</strong>, and a Warning Event says why, so a security setting can never be dropped silently. The ConfigMap keys <code>http-snippet</code>, <code>server-snippet</code> and <code>location-snippet</code> are refused the same way.</p>
-        <p><code>auth-url</code>, <code>auth-tls-secret</code> and <code>denylist-source-range</code> ask for access control that is not supported yet. Their Ingress answers <strong>503</strong> rather than being left open. <code>auth-tls-secret</code> with <code>auth-tls-verify-client: "off"</code> asks for none and is served.</p>
+        <p>Access control that cannot be enforced shuts everybody out rather than letting everybody in: see <a href="#never-open">Never open by mistake</a>.</p>
       </section>
 
       <section id="rate-limiting">
@@ -281,18 +288,36 @@ spec:
       </section>
 
       <section id="access-control">
-        <h2>Allow lists and basic auth</h2>
-        <h3>Allow list</h3>
+        <h2>Access control</h2>
+        <h3>Allow and deny lists</h3>
         <pre class="code"><button class="copy" type="button">Copy</button><code>nginx.ingress.kubernetes.io/whitelist-source-range: "203.0.113.0/24,198.51.100.7/32"</code></pre>
-        <p>Clients outside the ranges get <code>403</code>. See <a href="#client-address">client address</a> for what that is.</p>
-        <h3>Basic auth</h3>
+        <p>Clients outside the ranges get <code>403</code>, and so do those in <code>denylist-source-range</code>. The ConfigMap keys of the same names apply to Ingresses without their own. See <a href="#client-address">client address</a> for what that is.</p>
+        <p>For everybody and every host there are the ConfigMap keys <code>block-cidrs</code>, <code>block-user-agents</code> and <code>block-referers</code>. The last two take nginx's patterns: <code>~*bot</code> ignores case, <code>~bot</code> does not, and plain text has to be the whole value.</p>
+        <h3 id="basic-auth">Basic auth</h3>
         <pre class="code"><button class="copy" type="button">Copy</button><code>htpasswd -c auth alice
 kubectl create secret generic basic-auth --from-file=auth
 # on the Ingress:
 #   nginx.ingress.kubernetes.io/auth-type: basic
 #   nginx.ingress.kubernetes.io/auth-secret: basic-auth</code></pre>
         <p>Password hashes may be bcrypt (<code>$2y$</code>), Apache MD5 (<code>$apr1$</code>, the <code>htpasswd</code> default) or <code>{SHA}</code>. Wrong or missing credentials get <code>401</code> with the realm <code>auth-realm</code> names, or <code>ingress</code>. As on ingress-nginx, the <code>Authorization</code> header is not passed to the backend.</p>
-        <p>Access control never fails open: if the Secret is missing, <code>auth-type</code> is anything but <code>basic</code>, or an allow list has an invalid entry, the Ingress answers <code>503</code> and the controller logs why.</p>
+        <h3 id="external-auth">Login service</h3>
+        <p>For <a href="https://oauth2-proxy.github.io/oauth2-proxy/">oauth2-proxy</a>, Authelia and the like:</p>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>nginx.ingress.kubernetes.io/auth-url: "https://$host/oauth2/auth"
+nginx.ingress.kubernetes.io/auth-signin: "https://$host/oauth2/start?rd=$escaped_request_uri"
+nginx.ingress.kubernetes.io/auth-response-headers: "X-Auth-Request-User, X-Auth-Request-Email"</code></pre>
+        <p>Each request is first sent to <code>auth-url</code>, without its body. The service answers <code>2xx</code> to let it in, or <code>401</code> or <code>403</code>. A <code>401</code> becomes a redirect to <code>auth-signin</code> if there is one. Any other answer, or none in time, is a <code>500</code> to the client. The service gets the same headers as from ingress-nginx, among them <code>X-Original-URL</code>, <code>X-Original-Method</code> and <code>X-Auth-Request-Redirect</code>.</p>
+        <p>The headers named in <code>auth-response-headers</code> go on to the backend. A client cannot send them itself: what the service left out is removed. The service's cookies reach the client.</p>
+        <p>The ConfigMap key <code>global-auth-url</code> does the same for all Ingresses without <code>auth-url</code>, together with <code>global-auth-method</code>, <code>global-auth-signin</code>, <code>global-auth-signin-redirect-param</code>, <code>global-auth-response-headers</code> and <code>global-auth-request-redirect</code>. Paths that start with an entry of <code>no-auth-locations</code> need neither this nor a password.</p>
+        <p>The service's own address may not come from the client, except as <code>$host</code> or <code>$http_host</code> on an Ingress that names its hosts. Addresses of the gateway's own pod and of cloud metadata services are never asked. Not supported: caching the answers (<code>auth-cache-key</code>), <code>auth-proxy-set-headers</code> and <code>auth-snippet</code>.</p>
+        <h3 id="client-certificates">Client certificates</h3>
+        <pre class="code"><button class="copy" type="button">Copy</button><code>kubectl create secret generic client-ca --from-file=ca.crt
+# on the Ingress:
+#   nginx.ingress.kubernetes.io/auth-tls-secret: default/client-ca</code></pre>
+        <p>This applies to every path of the Ingress's hosts, also those of other Ingresses. Clients without a certificate that one of the CAs signed get <code>400</code>, or are sent to <code>auth-tls-error-page</code>. <code>auth-tls-verify-client</code> may be <code>optional</code> (none will do, a bad one will not), <code>optional_no_ca</code> (the CA may be unknown) or <code>off</code>. <code>auth-tls-match-cn</code> is a regular expression for the subject, as in <code>CN=alice</code>; others get <code>403</code>.</p>
+        <p>The backend is told in <code>ssl-client-verify</code>, <code>ssl-client-subject-dn</code>, <code>ssl-client-issuer-dn</code> and, with <code>auth-tls-pass-certificate-to-upstream</code>, <code>ssl-client-cert</code>. A client's own headers of these names are dropped.</p>
+        <p>A request for one host on a connection that was opened for another gets <code>421</code>, upon which browsers open a new one. Without TLS there is no certificate, so such requests are refused, where ingress-nginx lets them in; only <code>no-auth-locations</code> stay open. Revocation lists (<code>ca.crl</code>) are not supported.</p>
+        <h3 id="never-open">Never open by mistake</h3>
+        <p>If the Secret is missing, <code>auth-type</code> is anything but <code>basic</code>, or a list, URL or variable cannot be read, the Ingress answers <code>503</code>. If the CAs of <code>auth-tls-secret</code> cannot be loaded, its hosts answer <code>403</code>. The controller logs why.</p>
       </section>
 
       <section id="tls">
@@ -301,7 +326,7 @@ kubectl create secret generic basic-auth --from-file=auth
           <li>Certificates come from <code>kubernetes.io/tls</code> Secrets named in the Ingress <code>tls</code> section or on Gateway listeners. They are picked per connection by SNI, including wildcards, and update without a restart, so cert-manager works unchanged.</li>
           <li><code>--default-ssl-certificate=&lt;namespace/name&gt;</code> answers clients that send no SNI or an unknown name. A host not listed under <code>tls.hosts</code> gets any certificate of its Ingress that covers it, such as a wildcard. When several Ingresses share a host, the oldest one with a rule and a certificate for it decides. A certificate listed for a host that only other namespaces have rules for is not used, and the log says so.</li>
           <li>TLS 1.2 and 1.3 are accepted (Mozilla's intermediate profile). ALPN offers HTTP/2 and HTTP/1.1.</li>
-          <li>Hosts with TLS redirect HTTP to HTTPS with <code>308</code> unless <code>ssl-redirect: "false"</code>. A request that arrived over TLS is never redirected.</li>
+          <li>Hosts with TLS redirect HTTP to HTTPS with <code>308</code> unless <code>ssl-redirect: "false"</code>. Paths in the ConfigMap key <code>no-tls-redirect-locations</code> are not redirected, so that certificates can be renewed. A request that arrived over TLS is never redirected.</li>
           <li>Upstream requests carry <code>X-Real-IP</code>, <code>X-Forwarded-For</code>, <code>X-Forwarded-Host</code>, <code>X-Forwarded-Port</code> and <code>X-Forwarded-Proto</code>, and ingress-nginx's <code>X-Scheme</code> and <code>X-Forwarded-Scheme</code>, with the client's address and the scheme and port it connected to. Values the client sends for them are replaced.</li>
           <li>Client headers with underscores or dots in their names are dropped, as nginx does, because many applications read <code>X_Real_IP</code> and <code>X-Real-IP</code> as the same header. The ConfigMap key <code>enable-underscores-in-headers</code> lets them through, except names that read as one of the headers above.</li>
           <li><code>Strict-Transport-Security</code> is off by default, unlike on ingress-nginx, because browsers remember it for a year. Turn it on with the ConfigMap key <code>hsts</code>.</li>
@@ -342,6 +367,10 @@ proxy-real-ip-cidr: "10.0.0.0/8,198.51.100.0/24"   # your proxies, and nobody el
             <tr><td><code>proxy-buffer-size</code></td><td><code>4k</code></td></tr>
             <tr><td><code>enable-underscores-in-headers</code></td><td><code>false</code></td></tr>
             <tr><td><code>whitelist-source-range</code></td><td>none; the allow list of Ingresses without their own</td></tr>
+            <tr><td><code>denylist-source-range</code></td><td>none; likewise</td></tr>
+            <tr><td><code>block-cidrs</code>, <code>block-user-agents</code>, <code>block-referers</code></td><td>none; see <a href="#access-control">access control</a></td></tr>
+            <tr><td><code>global-auth-url</code> and the other <code>global-auth-*</code></td><td>none; see <a href="#external-auth">login service</a></td></tr>
+            <tr><td><code>no-auth-locations</code>, <code>no-tls-redirect-locations</code></td><td><code>/.well-known/acme-challenge</code></td></tr>
             <tr><td><code>use-forwarded-headers</code>, <code>enable-real-ip</code>, <code>use-proxy-protocol</code>, <code>compute-full-forwarded-for</code></td><td><code>false</code>; see <a href="#client-address">client address</a></td></tr>
             <tr><td><code>proxy-real-ip-cidr</code></td><td><code>0.0.0.0/0</code></td></tr>
             <tr><td><code>forwarded-for-header</code></td><td><code>X-Forwarded-For</code></td></tr>
@@ -497,7 +526,6 @@ hyperbyte-gateway audit --ingress-class nginx --format json</code></pre>
           <li>HTTP/2 is served by Pingora and is slower than nginx per CPU; HTTP/1.1 is faster.</li>
           <li><code>limit-connections</code> counts across all clients, not per client IP.</li>
           <li>Services of type <code>ExternalName</code> are looked up in DNS every 30 seconds, not on every request. Loopback and link-local addresses are not used.</li>
-          <li>The ConfigMap keys <code>denylist-source-range</code>, <code>block-cidrs</code>, <code>block-user-agents</code>, <code>block-referers</code> and <code>global-auth-url</code> have no effect; the log says so.</li>
           <li>Waiting for requests in progress at shutdown covers the default engines, not <code>--http-engine=pingora</code> or <code>--https-engine=pingora</code>.</li>
           <li>The access log covers Pingora-served requests only.</li>
           <li>Rate-limit state is per replica.</li>

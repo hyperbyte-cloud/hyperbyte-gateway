@@ -147,7 +147,7 @@ mod tests {
     #[test]
     fn audit_skips_other_classes() {
         let cfg = WatchConfig::default();
-        let url = serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "http://a"});
+        let url = serde_json::json!({"nginx.ingress.kubernetes.io/auth-url": "auth.svc"});
         assert!(reportable(&ingress(Some("traefik"), url.clone()), &cfg).is_empty());
         assert!(reportable(&ingress(None, url.clone()), &cfg).is_empty(), "no class without --watch-ingress-without-class");
         assert_eq!(reportable(&ingress(Some("nginx"), url), &cfg).len(), 1);

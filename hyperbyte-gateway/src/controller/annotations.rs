@@ -11,7 +11,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::api::networking::v1::Ingress;
 use serde::Serialize;
 
-use crate::plan::{HashKey, NextUpstream, Protocol};
+use crate::plan::{ExternalAuth, ExternalAuthText, NextUpstream, Protocol, Template};
 
 pub const PREFIX: &str = "nginx.ingress.kubernetes.io/";
 
@@ -27,7 +27,7 @@ pub enum Support {
     Enforced,
     /// The whole Ingress is not served.
     Rejected,
-    /// Its routes answer 503.
+    /// Its routes answer 503: they should be protected in a way that is not supported.
     Refused,
     Unsupported,
 }
@@ -54,7 +54,6 @@ pub fn classify(key: &str) -> Option<Support> {
         // Nothing here for it to change is as good as done.
         Some("supported" | "tuning") => Support::Enforced,
         Some("rejected") => Support::Rejected,
-        Some("refused") => Support::Refused,
         _ if name == OUR_OWN => Support::Enforced,
         _ => Support::Unsupported,
     })
@@ -85,6 +84,20 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
         "auth-type" if !value.is_empty() && !value.eq_ignore_ascii_case("basic") => {
             Some((Support::Refused, format!("{value:?} is not supported; this Ingress answers 503")))
         }
+        "auth-url" => refused_unless(ExternalAuth::new(&ExternalAuthText { url: value, ..Default::default() }, false)),
+        "auth-signin" => {
+            refused_unless(ExternalAuth::new(&ExternalAuthText { url: "http://a", signin: value, ..Default::default() }, false))
+        }
+        "auth-request-redirect" => {
+            refused_unless(ExternalAuth::new(&ExternalAuthText { url: "http://a", request_redirect: value, ..Default::default() }, false))
+        }
+        "auth-secret-type" if !["", "auth-file", "auth-map"].contains(&value) => {
+            Some((Support::Refused, format!("{value:?} is not supported; this Ingress answers 503")))
+        }
+        "auth-tls-error-page" if !value.is_empty() && !super::access::is_url(value) => {
+            ignored(format!("{value:?} is no http:// or https:// address; clients without a good certificate get 400"))
+        }
+        "satisfy" if !["", "all", "any"].contains(&value) => ignored(format!("{value:?} is not supported; all checks have to pass")),
         "backend-protocol" if Protocol::parse(value).is_none() => {
             ignored(format!("{value:?} is not supported; the backend is sent plain HTTP"))
         }
@@ -98,7 +111,7 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
                 .into(),
         ),
         "affinity" if value != "cookie" => ignored(format!("{value:?} is not supported; clients are not pinned to an endpoint")),
-        "upstream-hash-by" => match HashKey::parse(value) {
+        "upstream-hash-by" => match Template::parse(value) {
             Err(what) if !value.is_empty() => ignored(format!("{what} is not supported; endpoints take turns (round_robin)")),
             _ => None,
         },
@@ -113,6 +126,10 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
     }
 }
 
+fn refused_unless(read: Result<ExternalAuth, String>) -> Option<(Support, String)> {
+    read.err().map(|why| (Support::Refused, format!("{why}; this Ingress answers 503")))
+}
+
 /// The annotations on `ing` that will not behave as on ingress-nginx, sorted by name.
 pub fn audit(ing: &Ingress) -> Vec<Finding> {
     let annotations = ing.metadata.annotations.iter().flatten();
@@ -121,14 +138,11 @@ pub fn audit(ing: &Ingress) -> Vec<Finding> {
         .filter_map(|(key, value)| {
             let name = key.strip_prefix(PREFIX)?;
             let (support, message) = match classify(key)? {
-                Support::Enforced => {
+                Support::Enforced | Support::Refused => {
                     let (support, message) = unsupported_value(name, value)?;
                     (support, format!("{key}: {message}"))
                 }
                 Support::Rejected => (Support::Rejected, format!("{key} pastes raw nginx configuration; this Ingress is not served")),
-                Support::Refused => {
-                    (Support::Refused, format!("{key} is access control that hyperbyte-gateway does not support; this Ingress answers 503"))
-                }
                 Support::Unsupported if is_off(name, value) => return None,
                 Support::Unsupported => (Support::Unsupported, format!("{key} is not supported by hyperbyte-gateway and is ignored")),
             };
@@ -136,9 +150,6 @@ pub fn audit(ing: &Ingress) -> Vec<Finding> {
         })
         .collect()
 }
-
-/// Keys that let someone in, or keep someone out.
-const ACCESS: [&str; 5] = ["block-cidrs", "block-referers", "block-user-agents", "denylist-source-range", "global-auth-url"];
 
 /// The keys of the controller's ConfigMap that will not do what they do on ingress-nginx.
 pub fn audit_configmap(config: &ConfigMap) -> Vec<Finding> {
@@ -148,10 +159,6 @@ pub fn audit_configmap(config: &ConfigMap) -> Vec<Finding> {
             Some("supported" | "tuning") => return None,
             Some("rejected") => format!("{key} pastes raw nginx configuration and has no effect"),
             _ if is_off(key, value) || (key == "use-http2" && value.trim() == "true") => return None,
-            // Say so louder: someone relies on it to decide who gets in.
-            _ if ACCESS.contains(&key.as_str()) => {
-                format!("{key} decides who has access, and is not supported by hyperbyte-gateway: it has NO effect")
-            }
             _ => format!("{key} is not supported by hyperbyte-gateway and is ignored"),
         };
         Some(Finding { annotation: key.clone(), support: Support::Unsupported, message })
@@ -178,7 +185,7 @@ mod tests {
     #[test]
     fn every_setting_of_ingress_nginx_has_a_status() {
         let theirs = named(include_str!("../../tests/data/ingress-nginx-v1.15.1.txt"), &[""]);
-        let ours = named(SETTINGS, &["supported", "rejected", "refused", "missing", "left-out", "tuning"]);
+        let ours = named(SETTINGS, &["supported", "rejected", "missing", "left-out", "tuning"]);
         assert!(theirs.len() > 300, "{}", theirs.len());
         assert_eq!(theirs.difference(&ours).collect::<Vec<_>>(), Vec::<&String>::new(), "without a status");
         assert_eq!(ours.difference(&theirs).collect::<Vec<_>>(), Vec::<&String>::new(), "not in ingress-nginx");
@@ -188,15 +195,14 @@ mod tests {
     fn what_is_said_to_be_supported_is_what_the_compiler_reads() {
         let mut read = keys_in(include_str!("compile.rs"));
         read.extend(keys_in(include_str!("watch.rs")));
-        let mut known: std::collections::BTreeSet<String> = named(SETTINGS, &["supported", "rejected", "refused"])
+        read.extend(keys_in(include_str!("access.rs")));
+        let mut known: std::collections::BTreeSet<String> = named(SETTINGS, &["supported", "rejected"])
             .iter()
             .filter_map(|line| Some(line.strip_prefix("annotation ")?.to_string()))
             .collect();
         known.insert(OUR_OWN.into());
-        // Only whether it is off.
-        known.insert("auth-tls-verify-client".into());
         assert_eq!(read, known);
-        let source = include_str!("compile.rs");
+        let source = [include_str!("compile.rs"), include_str!("access.rs")].concat();
         for line in named(SETTINGS, &["supported"]) {
             if let Some(key) = line.strip_prefix("configmap ") {
                 assert!(source.contains(&format!("\"{key}\"")), "ConfigMap key {key}");
@@ -219,17 +225,33 @@ mod tests {
             ("proxy-next-upstream", "error http_418", "http_418"),
             ("custom-http-errors", "404", "ignored"),
             ("a-new-one", "x", "ignored"),
+            ("satisfy", "some", "all checks"),
+            ("auth-tls-error-page", "/no", "400"),
+            ("auth-proxy-set-headers", "a/b", "ignored"),
         ] {
             let found = findings(name, value);
             assert!(found.len() == 1 && found[0].0 == Support::Unsupported && found[0].1.contains(says), "{name}: {found:?}");
         }
-        assert_eq!(findings("auth-type", "digest")[0].0, Support::Refused);
+        for (name, value, says) in [
+            ("auth-type", "digest", "digest"),
+            ("auth-secret-type", "auth-x", "auth-x"),
+            ("auth-url", "http://$http_x_service/", "$http_x_service"),
+            ("auth-url", "auth.svc", "no http://"),
+            ("auth-signin", "https://a/$geoip_city", "$geoip_city"),
+        ] {
+            let found = findings(name, value);
+            assert!(found.len() == 1 && found[0].0 == Support::Refused && found[0].1.contains(says), "{name}: {found:?}");
+        }
         for (name, value) in [
             ("upstream-hash-by", "$cookie_user-$uri"),
             ("backend-protocol", "grpcs"),
             ("load-balance", "round_robin"),
             ("proxy-next-upstream", "error timeout http_502 non_idempotent"),
             ("auth-type", "basic"),
+            ("auth-url", "https://$host/oauth2/auth"),
+            ("auth-signin", "https://$host/oauth2/start?rd=$escaped_request_uri"),
+            ("auth-tls-error-page", "https://a/no"),
+            ("satisfy", "any"),
             ("proxy-buffers-number", "8"),
             // Off is what it is here.
             ("enable-modsecurity", "false"),
@@ -248,13 +270,12 @@ mod tests {
         .unwrap();
         let found = audit_configmap(&config);
         let names: Vec<&str> = found.iter().map(|f| f.annotation.as_str()).collect();
-        assert_eq!(names, ["global-auth-url", "http-snippet", "ssl-protocols"]);
-        assert!(found[0].message.contains("NO effect"), "{found:?}");
+        assert_eq!(names, ["http-snippet", "ssl-protocols"]);
     }
 
     #[test]
     fn classify_examples() {
-        assert_eq!(classify("nginx.ingress.kubernetes.io/auth-url"), Some(Support::Refused));
+        assert_eq!(classify("nginx.ingress.kubernetes.io/auth-url"), Some(Support::Enforced));
         assert_eq!(classify("nginx.ingress.kubernetes.io/server-snippet"), Some(Support::Rejected));
         assert_eq!(classify("nginx.ingress.kubernetes.io/ssl-redirect"), Some(Support::Enforced));
         assert_eq!(classify("nginx.ingress.kubernetes.io/cors-enable"), Some(Support::Enforced));
@@ -268,7 +289,7 @@ mod tests {
             "metadata": {"name": "a", "namespace": "n", "annotations": {
                 "nginx.ingress.kubernetes.io/ssl-redirect": "true",
                 "nginx.ingress.kubernetes.io/server-snippet": "x",
-                "nginx.ingress.kubernetes.io/auth-url": "http://auth",
+                "nginx.ingress.kubernetes.io/auth-url": "http://$arg_who",
                 "kubernetes.io/ingress.class": "nginx"
             }},
             "spec": {}

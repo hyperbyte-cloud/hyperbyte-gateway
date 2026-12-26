@@ -3,14 +3,17 @@
 // A panic is for bugs, and the compiler can rule most of those out: handle the case instead.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod access;
 pub mod audit;
+mod client_cert;
 pub mod controller;
-mod hash;
 pub mod health;
 pub mod metrics;
+mod names;
 mod origin;
 pub mod plan;
 pub mod runtime;
+mod template;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -34,6 +37,7 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
         gateway: String::new(),
         tls: false,
         multi_label: false,
+        client_auth: None,
         paths: vec![PathRule {
             kind: if path == "/" { PathKind::Prefix("/".into()) } else { PathKind::Prefix(path.to_string()) },
             path_label: path.to_string(),
@@ -53,6 +57,10 @@ pub fn static_plan(host: &str, path: &str, upstreams: Vec<SocketAddr>, https_por
             affinity: None,
             cors: None,
             whitelist: Vec::new(),
+            denylist: Vec::new(),
+            external: None,
+            satisfy_any: false,
+            open: false,
             auth: None,
             denied: false,
             headers: Vec::new(),

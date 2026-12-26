@@ -1,10 +1,10 @@
-//! `upstream-hash-by`: what decides which endpoint a request goes to.
+//! Text with nginx variables: `upstream-hash-by`, `auth-url` and `auth-signin`.
 
 use std::sync::Arc;
 
 /// Text and nginx variables, as in `$request_method-${cookie_user}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HashKey {
+pub struct Template {
     parts: Arc<[Part]>,
 }
 
@@ -22,13 +22,18 @@ enum Part {
     /// `$binary_remote_addr` is the same address in fewer bytes.
     RemoteAddr,
     Scheme,
+    /// The scheme and the host as the client used them, perhaps with a proxy in between.
+    PassScheme,
+    BestHost,
+    /// `$request_uri` as one value of a query.
+    EscapedUri,
     Method,
     Header(String),
     Cookie(String),
 }
 
 /// The request, as both engines can describe it.
-pub struct HashInput<'a> {
+pub struct RequestVars<'a> {
     /// As the client sent it, with its query.
     pub target: &'a str,
     /// Normalized.
@@ -38,11 +43,14 @@ pub struct HashInput<'a> {
     pub host: &'a str,
     pub client: &'a str,
     pub secure: bool,
+    /// What [`crate::plan::Origin`] says, where it matters.
+    pub pass_scheme: &'a str,
+    pub best_host: &'a str,
     pub method: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
 }
 
-impl HashKey {
+impl Template {
     /// The error names the variable that is not known here.
     pub fn parse(expr: &str) -> Result<Self, String> {
         let mut parts = Vec::new();
@@ -68,8 +76,13 @@ impl HashKey {
         Ok(Self { parts: parts.into() })
     }
 
+    /// The same as text.
+    pub fn text(&self, input: &RequestVars<'_>) -> String {
+        String::from_utf8_lossy(&self.material(input)).into_owned()
+    }
+
     /// The bytes to hash. What a request does not have counts as empty, as in nginx.
-    pub fn material(&self, input: &HashInput<'_>) -> Vec<u8> {
+    pub fn material(&self, input: &RequestVars<'_>) -> Vec<u8> {
         let mut out = Vec::new();
         for part in self.parts.iter() {
             match part {
@@ -82,6 +95,9 @@ impl HashKey {
                 Part::HttpHost => out.extend_from_slice(input.host.as_bytes()),
                 Part::RemoteAddr => out.extend_from_slice(input.client.as_bytes()),
                 Part::Scheme => out.extend_from_slice(if input.secure { b"https" } else { b"http" }),
+                Part::PassScheme => out.extend_from_slice(input.pass_scheme.as_bytes()),
+                Part::BestHost => out.extend_from_slice(input.best_host.as_bytes()),
+                Part::EscapedUri => out.extend_from_slice(escape_component(input.target).as_bytes()),
                 Part::Method => out.extend_from_slice(input.method.as_bytes()),
                 Part::Header(name) => {
                     let found = input.headers.iter().find(|(have, _)| {
@@ -111,6 +127,9 @@ impl Part {
             "http_host" => Self::HttpHost,
             "remote_addr" | "binary_remote_addr" => Self::RemoteAddr,
             "scheme" => Self::Scheme,
+            "pass_access_scheme" => Self::PassScheme,
+            "best_http_host" => Self::BestHost,
+            "escaped_request_uri" => Self::EscapedUri,
             "request_method" => Self::Method,
             _ => {
                 named("arg_").map(Self::Arg).or_else(|| named("cookie_").map(Self::Cookie)).or_else(|| named("http_").map(Self::Header))?
@@ -127,6 +146,19 @@ fn find_pair<'a>(list: &'a str, separator: char, name: &str) -> Option<&'a str> 
     })
 }
 
+/// Everything but letters, digits and `-_.~` as `%XX`.
+pub fn escape_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// `host` without its port. An IPv6 address keeps its brackets.
 fn host_name(host: &str) -> &str {
     match host.rfind(':') {
@@ -141,17 +173,19 @@ mod tests {
 
     fn value(expr: &str) -> String {
         let headers = [("X-User", "ann"), ("cookie", "a=1; Session=s=2; b=3"), ("Host", "Shop.Example:8443")];
-        let input = HashInput {
+        let input = RequestVars {
             target: "/a%20b?q=1&User=bob",
             path: "/a b",
             query: "q=1&User=bob",
             host: "Shop.Example:8443",
             client: "10.0.0.1",
             secure: true,
+            pass_scheme: "https",
+            best_host: "shop.example",
             method: "GET",
             headers: &headers,
         };
-        String::from_utf8(HashKey::parse(expr).unwrap().material(&input)).unwrap()
+        String::from_utf8(Template::parse(expr).unwrap().material(&input)).unwrap()
     }
 
     #[test]
@@ -170,6 +204,7 @@ mod tests {
             ("${request_method}_x", "GET_x"),
             (" $remote_addr ", "10.0.0.1"),
             ("fixed", "fixed"),
+            ("$pass_access_scheme://$best_http_host?rd=$escaped_request_uri", "https://shop.example?rd=%2Fa%2520b%3Fq%3D1%26User%3Dbob"),
         ] {
             assert_eq!(value(expr), want, "{expr}");
         }
@@ -180,7 +215,7 @@ mod tests {
         for (expr, names) in
             [("$geoip_city", "$geoip_city"), ("$uri$ssl_client_s_dn", "$ssl_client_s_dn"), ("$", "$"), ("${uri", "${uri"), ("", "nothing")]
         {
-            assert!(HashKey::parse(expr).unwrap_err().contains(names), "{expr}");
+            assert!(Template::parse(expr).unwrap_err().contains(names), "{expr}");
         }
     }
 

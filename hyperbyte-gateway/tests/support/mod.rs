@@ -240,6 +240,12 @@ pub fn plan_for_ingresses(ingresses: serde_json::Value, origin: SocketAddr) -> P
 
 /// The same, with ingress-nginx's global settings.
 pub fn plan_for(ingresses: serde_json::Value, origin: SocketAddr, config: serde_json::Value) -> Plan {
+    plan_with(ingresses, origin, config, serde_json::json!([]))
+}
+
+/// And with Secrets.
+pub fn plan_with(ingresses: serde_json::Value, origin: SocketAddr, config: serde_json::Value, secrets: serde_json::Value) -> Plan {
+    let secrets: Vec<k8s_openapi::api::core::v1::Secret> = serde_json::from_value(secrets).unwrap();
     use hyperbyte_gateway::controller::{compile, ClusterView, WatchConfig};
     let ingresses: Vec<k8s_openapi::api::networking::v1::Ingress> = serde_json::from_value(ingresses).unwrap();
     let service: k8s_openapi::api::core::v1::Service = serde_json::from_value(serde_json::json!({
@@ -260,7 +266,7 @@ pub fn plan_for(ingresses: serde_json::Value, origin: SocketAddr, config: serde_
             ingresses: &ingresses,
             services: &[service],
             slices: &[slice],
-            secrets: &[],
+            secrets: &secrets,
             config: Some(&serde_json::from_value(serde_json::json!({ "data": config })).unwrap()),
             default_secret: None,
             gateway_classes: &[],

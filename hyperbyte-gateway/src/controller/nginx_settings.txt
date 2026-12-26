@@ -1,7 +1,6 @@
 # Every setting of ingress-nginx, by the names in its program, and what this gateway does with it.
 # supported    does what it does there (which values: see annotations.rs)
 # rejected     pastes nginx configuration: an Ingress using it is not served
-# refused      access control that is missing: an Ingress using it answers 503
 # missing      ignored, and said so; it should get support
 # left-out     ignored, and said so; it will not get support
 # tuning       sizes nginx's own machinery; there is nothing here for it to change
@@ -11,31 +10,31 @@ annotation affinity-canary-behavior missing
 annotation affinity-mode missing
 annotation allowlist-source-range supported
 annotation app-root supported
-annotation auth-always-set-cookie missing
+annotation auth-always-set-cookie supported
 annotation auth-cache-duration missing
 annotation auth-cache-key missing
 annotation auth-keepalive tuning
 annotation auth-keepalive-requests tuning
 annotation auth-keepalive-share-vars tuning
 annotation auth-keepalive-timeout tuning
-annotation auth-method missing
+annotation auth-method supported
 annotation auth-proxy-set-headers missing
 annotation auth-realm supported
-annotation auth-request-redirect missing
-annotation auth-response-headers missing
+annotation auth-request-redirect supported
+annotation auth-response-headers supported
 annotation auth-secret supported
-annotation auth-secret-type missing
-annotation auth-signin missing
-annotation auth-signin-redirect-param missing
+annotation auth-secret-type supported
+annotation auth-signin supported
+annotation auth-signin-redirect-param supported
 annotation auth-snippet rejected
-annotation auth-tls-error-page missing
-annotation auth-tls-match-cn missing
-annotation auth-tls-pass-certificate-to-upstream missing
-annotation auth-tls-secret refused
-annotation auth-tls-verify-client missing
-annotation auth-tls-verify-depth missing
+annotation auth-tls-error-page supported
+annotation auth-tls-match-cn supported
+annotation auth-tls-pass-certificate-to-upstream supported
+annotation auth-tls-secret supported
+annotation auth-tls-verify-client supported
+annotation auth-tls-verify-depth supported
 annotation auth-type supported
-annotation auth-url refused
+annotation auth-url supported
 annotation backend-protocol supported
 annotation canary supported
 annotation canary-by-cookie missing
@@ -56,11 +55,11 @@ annotation cors-max-age supported
 annotation custom-headers missing
 annotation custom-http-errors missing
 annotation default-backend missing
-annotation denylist-source-range refused
+annotation denylist-source-range supported
 annotation disable-proxy-intercept-errors missing
 annotation enable-access-log missing
 annotation enable-cors supported
-annotation enable-global-auth missing
+annotation enable-global-auth supported
 annotation enable-modsecurity left-out
 annotation enable-opentelemetry left-out
 annotation enable-owasp-core-rules left-out
@@ -116,7 +115,7 @@ annotation proxy-ssl-verify supported
 annotation proxy-ssl-verify-depth missing
 annotation relative-redirects missing
 annotation rewrite-target supported
-annotation satisfy missing
+annotation satisfy supported
 annotation server-alias missing
 annotation server-snippet rejected
 annotation service-upstream missing
@@ -155,9 +154,9 @@ configmap annotations-risk-level tuning
 configmap bind-address missing
 configmap bind-address-ipv4 missing
 configmap bind-address-ipv6 missing
-configmap block-cidrs missing
-configmap block-referers missing
-configmap block-user-agents missing
+configmap block-cidrs supported
+configmap block-referers supported
+configmap block-user-agents supported
 configmap brotli-level left-out
 configmap brotli-min-length left-out
 configmap brotli-types left-out
@@ -169,7 +168,7 @@ configmap compute-full-forwarded-for supported
 configmap custom-http-errors missing
 configmap debug-connections left-out
 configmap default-type missing
-configmap denylist-source-range missing
+configmap denylist-source-range supported
 configmap disable-access-log missing
 configmap disable-http-access-log missing
 configmap disable-ipv6 missing
@@ -199,13 +198,13 @@ configmap geoip2-autoreload-in-minutes left-out
 configmap global-allowed-response-headers missing
 configmap global-auth-cache-duration missing
 configmap global-auth-cache-key missing
-configmap global-auth-method missing
-configmap global-auth-request-redirect missing
-configmap global-auth-response-headers missing
-configmap global-auth-signin missing
-configmap global-auth-signin-redirect-param missing
+configmap global-auth-method supported
+configmap global-auth-request-redirect supported
+configmap global-auth-response-headers supported
+configmap global-auth-signin supported
+configmap global-auth-signin-redirect-param supported
 configmap global-auth-snippet left-out
-configmap global-auth-url missing
+configmap global-auth-url supported
 configmap grpc-buffer-size-kb tuning
 configmap gzip-disable missing
 configmap gzip-level missing
@@ -246,8 +245,8 @@ configmap max-worker-open-files tuning
 configmap modsecurity-snippet left-out
 configmap nginx-status-ipv4-whitelist left-out
 configmap nginx-status-ipv6-whitelist left-out
-configmap no-auth-locations missing
-configmap no-tls-redirect-locations missing
+configmap no-auth-locations supported
+configmap no-tls-redirect-locations supported
 configmap opentelemetry-config left-out
 configmap opentelemetry-operation-name left-out
 configmap opentelemetry-trust-incoming-span left-out

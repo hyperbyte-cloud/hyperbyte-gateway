@@ -15,7 +15,11 @@ use pingora::Error;
 use pingora::Result;
 
 use crate::metrics::{self, Outcome};
-use crate::plan::{apply_rewrite, https_location, match_on, mono_ms, BasicAuth, InFlight, LimitSlot, Limits, PathRule, Plan, Via};
+use crate::plan::{
+    apply_rewrite, https_location, match_on, mono_ms, weigh, BasicAuth, ClientCert, ExternalAuth, HostClientAuth, InFlight, LimitSlot,
+    Limits, PathRule, Plan, Refusal, RequestVars, Shown, Verdict, Via, CERT_HEADERS,
+};
+use crate::runtime::external_auth::{self, Patience, Said};
 use crate::runtime::log::AccessLog;
 use crate::runtime::upstream::{build_peer, choose_endpoint};
 
@@ -41,6 +45,11 @@ pub struct Ctx {
     host: String,
     /// What the backend is told about how the client came.
     from: Option<crate::plan::Origin>,
+    /// What is known of the client's certificate, on a host that asks for one.
+    cert: Option<Arc<Shown>>,
+    /// What the service at `auth-url` wants the backend and the client to know.
+    auth_headers: Vec<(http::HeaderName, Option<http::HeaderValue>)>,
+    auth_cookies: Vec<http::HeaderValue>,
     /// For a request that brought none.
     request_id: Option<crate::plan::RequestId>,
     path: String,
@@ -78,6 +87,9 @@ impl Ctx {
             remote: String::new(),
             host: String::new(),
             from: None,
+            cert: None,
+            auth_headers: Vec::new(),
+            auth_cookies: Vec::new(),
             request_id: None,
             path: String::new(),
             query: String::new(),
@@ -143,11 +155,11 @@ impl ProxyHttp for IngressProxy {
             let port = session.downstream_session.server_addr().and_then(|addr| Some(addr.as_inet()?.port()));
             port.filter(|port| plan.real_ip.proxy_protocol && *port != 0)
         };
+        // Judged by the engine that has the connection.
+        let handed_cert = if from_handoff && brings.hb { shown_in(&session.req_header().headers) } else { None };
         find_origin(session, ctx, peer, asked_port, &brings);
         if brings.hb {
-            for name in ["x-hb-port", "x-hb-client-addr", "x-hb-forwarded-proto", "x-hb-canary", "x-hb-admitted"] {
-                session.req_header_mut().remove_header(name);
-            }
+            drop_headers(session.req_header_mut(), |name| name.starts_with("x-hb-"));
         }
         if brings.original {
             for name in ["x-original-forwarded-for", "x-original-forwarded-host"] {
@@ -179,6 +191,12 @@ impl ProxyHttp for IngressProxy {
         ctx.read_timeout = plan.read_timeout;
         ctx.send_timeout = plan.send_timeout;
 
+        if !plan.blocked.is_empty() {
+            let headers = &session.req_header().headers;
+            if plan.blocked.stops(client(ctx), |name| headers.get(name)?.to_str().ok()) {
+                return respond(session, 403, "forbidden\n").await.map(|_| true);
+            }
+        }
         let headers: Vec<(&str, &str)> =
             session.req_header().headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
         let gateway = session
@@ -196,6 +214,22 @@ impl ProxyHttp for IngressProxy {
         ctx.captures = found.captures;
         if ctx.backend_id.is_empty() && path_rule(&plan, ctx).and_then(|rule| rule.redirect.as_ref()).is_none() {
             return respond(session, 500, "no backend\n").await.map(|_| true);
+        }
+
+        let client_auth = plan.hosts.get(ctx.host_idx).and_then(|host| host.client_auth.as_ref());
+        if let Some(auth) = client_auth.filter(|_| is_https(session, ctx)) {
+            let judged = if from_handoff {
+                // Without a word on it, the other engine did not know yet that it matters.
+                handed_cert.ok_or(Refusal::Misdirected)
+            } else {
+                let digest = session.digest().and_then(|digest| digest.ssl_digest.as_ref());
+                let conn = digest.and_then(|ssl| ssl.extension.get::<ClientCert>());
+                auth.judge(conn, conn.is_some_and(|conn| plan.find_host(&conn.sni) == Some(ctx.host_idx)))
+            };
+            match judged {
+                Ok(shown) => ctx.cert = Some(shown),
+                Err(refusal) => return refuse_cert(session, ctx, auth, refusal).await.map(|_| true),
+            }
         }
 
         let rule = path_rule(&plan, ctx);
@@ -237,18 +271,22 @@ impl ProxyHttp for IngressProxy {
                 let loc = https_location(&plan, forwarded_host(ctx), &raw_target(session));
                 return redirect(session, ctx, 308, &loc).await.map(|_| true);
             }
+            if let Some(auth) = client_auth.filter(|_| !is_https(session, ctx)) {
+                match auth.judge_cleartext(rule.open) {
+                    Ok(shown) => ctx.cert = Some(shown),
+                    Err(refusal) => return refuse_cert(session, ctx, auth, refusal).await.map(|_| true),
+                }
+            }
             if !admitted {
-                let client = ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-                let Some(slot) = rule.limits.acquire(client) else {
+                let Some(slot) = rule.limits.acquire(client(ctx)) else {
                     return refuse(session, ctx, 429, "too many requests\n").await.map(|_| true);
                 };
                 ctx._limit = Some(slot);
             }
-            if !rule.whitelist.is_empty() {
-                let ok = ctx.remote.parse::<std::net::IpAddr>().ok().is_some_and(|ip| rule.whitelist.iter().any(|net| net.contains(&ip)));
-                if !ok {
-                    return refuse(session, ctx, 403, "forbidden\n").await.map(|_| true);
-                }
+            let address = crate::plan::address(&rule.denylist, &rule.whitelist, client(ctx));
+            // Whoever has a password to give is not turned away for the address alone.
+            if address == Some(false) && (!rule.satisfy_any || (rule.auth.is_none() && rule.external.is_none())) {
+                return refuse(session, ctx, 403, "forbidden\n").await.map(|_| true);
             }
             if let Some(redir) = &rule.redirect {
                 let prefix = match &rule.kind {
@@ -261,25 +299,8 @@ impl ProxyHttp for IngressProxy {
             if too_long(session, ctx) {
                 return refuse(session, ctx, 413, "payload too large\n").await.map(|_| true);
             }
-            if let Some(auth) = &rule.auth {
-                let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
-                let allowed = match auth.check_quick(header) {
-                    Some(allowed) => allowed,
-                    None => match check_slowly(auth, header).await {
-                        Some(allowed) => allowed,
-                        None => return refuse(session, ctx, 503, "service unavailable\n").await.map(|_| true),
-                    },
-                };
-                if !allowed {
-                    let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
-                    add_ours(&mut resp, session, ctx)?;
-                    resp.insert_header("WWW-Authenticate", format!("Basic realm=\"{}\"", auth.realm))?;
-                    const BODY: &[u8] = b"unauthorized\n";
-                    resp.insert_header("content-length", BODY.len())?;
-                    session.write_response_header(Box::new(resp), false).await?;
-                    session.write_response_body(Some(Bytes::from_static(BODY)), true).await?;
-                    return Ok(true);
-                }
+            if !let_in(session, ctx, rule, address).await? {
+                return Ok(true);
             }
             if let Some(canary) = &rule.canary {
                 ctx.use_canary = decided_canary.unwrap_or_else(|| canary_selected(session, canary));
@@ -397,10 +418,20 @@ impl ProxyHttp for IngressProxy {
             header(upstream_request, "TE", "trailers")?;
         }
 
+        if let Some(shown) = &ctx.cert {
+            tell_of_cert(upstream_request, shown)?;
+        }
         if let Some(rule) = path_rule(plan, ctx) {
             // ingress-nginx does not pass basic-auth credentials to the upstream.
             if rule.auth.is_some() {
                 upstream_request.remove_header("authorization");
+            }
+            for (name, value) in &ctx.auth_headers {
+                match value {
+                    Some(value) => upstream_request.insert_header(name.clone(), value.clone())?,
+                    // Only the service may say it.
+                    None => drop(upstream_request.remove_header(name)),
+                }
             }
             for name in &rule.request_headers.remove {
                 upstream_request.remove_header(name.as_str());
@@ -640,6 +671,165 @@ impl IngressProxy {
     }
 }
 
+/// Hold the client against the route's address lists, password and outside service. False when
+/// it has been told that it may not in.
+async fn let_in(session: &mut Session, ctx: &mut Ctx, rule: &PathRule, address: Option<bool>) -> Result<bool> {
+    let settled = rule.satisfy_any && address == Some(true);
+    let mut password = None;
+    if let Some(auth) = rule.auth.as_ref().filter(|_| !settled) {
+        let header = session.req_header().headers.get("authorization").and_then(|v| v.to_str().ok());
+        password = match auth.check_quick(header) {
+            Some(allowed) => Some(allowed),
+            None => match check_slowly(auth, header).await {
+                Some(allowed) => Some(allowed),
+                None => return refuse(session, ctx, 503, "service unavailable\n").await.map(|_| false),
+            },
+        };
+    }
+    let basic = |realm: &str| http::HeaderValue::from_str(&format!("Basic realm=\"{realm}\"")).into_iter().collect::<Vec<_>>();
+    // Not to a client that gave the right one: it would be asked for it again and again.
+    let challenge = rule.auth.as_ref().filter(|_| password == Some(false)).map(|auth| basic(&auth.realm)).unwrap_or_default();
+    match weigh(rule.satisfy_any, address, password, rule.external.is_some()) {
+        Verdict::In => {
+            // The service was not asked, and nobody else may speak for it.
+            ctx.auth_headers = rule.external.iter().flat_map(|e| &e.response_headers).map(|name| (name.clone(), None)).collect();
+            return Ok(true);
+        }
+        Verdict::Forbidden => refuse(session, ctx, 403, "forbidden\n").await?,
+        Verdict::Unauthorized => unauthorized(session, ctx, rule, challenge, Vec::new()).await?,
+        Verdict::Ask => {
+            let Some(external) = &rule.external else {
+                return refuse(session, ctx, 500, "internal server error\n").await.map(|_| false);
+            };
+            match ask_service(session, ctx, external).await {
+                Said::Yes { cookies, headers } => {
+                    (ctx.auth_cookies, ctx.auth_headers) = (cookies, headers);
+                    return Ok(true);
+                }
+                // With `satisfy: any` a password would do as well.
+                Said::Unauthorized { cookies, challenge: theirs } => {
+                    let challenge = if theirs.is_empty() { challenge } else { theirs };
+                    unauthorized(session, ctx, rule, challenge, cookies).await?;
+                }
+                Said::Forbidden { .. } if password == Some(false) => unauthorized(session, ctx, rule, challenge, Vec::new()).await?,
+                Said::Forbidden { cookies } => {
+                    ctx.auth_cookies = cookies;
+                    refuse(session, ctx, 403, "forbidden\n").await?;
+                }
+                Said::Broken(why) => {
+                    log::warn!("auth-url of {}/{}: {why}", rule.namespace, rule.ingress);
+                    refuse(session, ctx, 500, "internal server error\n").await?;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// 401, or the way to the sign-in page.
+async fn unauthorized(
+    session: &mut Session,
+    ctx: &mut Ctx,
+    rule: &PathRule,
+    challenge: Vec<http::HeaderValue>,
+    cookies: Vec<http::HeaderValue>,
+) -> Result<()> {
+    let signin = rule.external.as_ref().and_then(|external| with_vars(session, ctx, |vars| external.signin_location(vars)));
+    ctx.auth_cookies = cookies;
+    if let Some(page) = signin {
+        return redirect(session, ctx, 302, &page).await;
+    }
+    const BODY: &[u8] = b"unauthorized\n";
+    let mut resp = ResponseHeader::build(StatusCode::UNAUTHORIZED, None)?;
+    resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", BODY.len())?;
+    add_ours(&mut resp, session, ctx)?;
+    for value in challenge {
+        resp.append_header("WWW-Authenticate", value)?;
+    }
+    session.write_response_header(Box::new(resp), false).await?;
+    session.write_response_body(Some(Bytes::from_static(BODY)), true).await?;
+    Ok(())
+}
+
+async fn ask_service(session: &Session, ctx: &Ctx, external: &ExternalAuth) -> Said {
+    let Some(from) = &ctx.from else {
+        return Said::Broken("no origin".into());
+    };
+    let req = session.req_header();
+    let (target, scheme) = (raw_target(session), if is_https(session, ctx) { "https" } else { "http" });
+    let (url, redirect) = with_vars(session, ctx, |vars| (external.service_for(vars), external.redirect.as_ref().map(|to| to.text(vars))));
+    let Some(url) = url else {
+        return Said::Broken("the request's Host is no host".into());
+    };
+    let id = ctx.request_id.as_ref().map(|id| id.as_str()).or_else(|| req.headers.get("x-request-id")?.to_str().ok());
+    let original = format!("{scheme}://{}{target}", ctx.host);
+    let mut about = vec![
+        ("X-Request-ID", id.unwrap_or("")),
+        ("X-Original-URL", original.as_str()),
+        ("X-Original-Method", req.method.as_str()),
+        ("X-Sent-From", "nginx-ingress-controller"),
+        ("X-Real-IP", ctx.remote.as_str()),
+        ("X-Forwarded-For", from.forwarded_for.as_deref().unwrap_or(&ctx.remote)),
+        ("X-Auth-Request-Redirect", redirect.as_deref().unwrap_or(&target)),
+    ];
+    if external.method.is_some() {
+        about.extend([("X-Original-URI", target.as_str()), ("X-Scheme", &*from.scheme)]);
+    }
+    if let Some(shown) = &ctx.cert {
+        about.extend(shown.values().map(|(at, value)| (CERT_HEADERS[at], value)));
+    }
+    let patience = Patience { connect: ctx.connect_timeout, read: ctx.read_timeout, send: ctx.send_timeout };
+    external_auth::ask(external, &url, req, &about, patience, ctx.plan.local_services).await
+}
+
+/// `use_them` gets the request as nginx variables.
+fn with_vars<T>(session: &Session, ctx: &Ctx, use_them: impl FnOnce(&RequestVars<'_>) -> T) -> T {
+    let req = session.req_header();
+    let headers: Vec<(&str, &str)> = req.headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
+    use_them(&RequestVars {
+        target: &raw_target(session),
+        path: &ctx.path,
+        query: &ctx.query,
+        host: &ctx.host,
+        client: &ctx.remote,
+        secure: is_https(session, ctx),
+        pass_scheme: ctx.from.as_ref().map_or("http", |from| &*from.scheme),
+        best_host: forwarded_host(ctx),
+        method: req.method.as_str(),
+        headers: &headers,
+    })
+}
+
+/// What the HTTP/1 engine found out about the client's certificate.
+fn shown_in(headers: &http::HeaderMap) -> Option<Arc<Shown>> {
+    let [verify, subject, issuer, pem] =
+        crate::runtime::h1::dispatch::HANDED_OVER.map(|name| Some(headers.get(name)?.to_str().ok()?.to_string()));
+    Some(Arc::new(Shown { verify: verify?, subject: subject.unwrap_or_default(), issuer: issuer.unwrap_or_default(), pem }))
+}
+
+fn tell_of_cert(req: &mut RequestHeader, shown: &Shown) -> Result<()> {
+    for name in CERT_HEADERS {
+        req.remove_header(name);
+    }
+    for (at, value) in shown.values() {
+        header(req, CERT_HEADERS[at], value)?;
+    }
+    Ok(())
+}
+
+async fn refuse_cert(session: &mut Session, ctx: &Ctx, auth: &HostClientAuth, refusal: Refusal) -> Result<()> {
+    if let Some(page) = auth.error_page(refusal) {
+        return redirect(session, ctx, 302, page).await;
+    }
+    let (status, body) = refusal.answer();
+    refuse(session, ctx, status, body).await
+}
+
+fn client(ctx: &Ctx) -> std::net::IpAddr {
+    ctx.remote.parse().unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]))
+}
+
 /// Path and query as the client sent them.
 fn raw_target(session: &Session) -> String {
     session.req_header().uri.path_and_query().map_or("/", |pq| pq.as_str()).to_string()
@@ -700,9 +890,12 @@ fn too_large(req: &RequestHeader) -> Option<(u16, &'static str)> {
 
 /// See [`crate::plan::forwards_header`].
 fn drop_odd_headers(req: &mut RequestHeader, underscores: bool) {
-    let odd: Vec<http::HeaderName> =
-        req.headers.keys().filter(|name| !crate::plan::forwards_header(name.as_str(), underscores)).cloned().collect();
-    for name in odd {
+    drop_headers(req, |name| !crate::plan::forwards_header(name, underscores));
+}
+
+fn drop_headers(req: &mut RequestHeader, which: impl Fn(&str) -> bool) {
+    let names: Vec<http::HeaderName> = req.headers.keys().filter(|name| which(name.as_str())).cloned().collect();
+    for name in names {
         req.remove_header(&name);
     }
 }
@@ -863,13 +1056,24 @@ fn origin(session: &Session) -> Option<String> {
     session.req_header().headers.get("origin").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
-/// The headers every response of the route carries: CORS, and HSTS over HTTPS.
+/// The headers every response of the route carries: CORS, HSTS over HTTPS, and the cookies of
+/// the service at `auth-url`.
 fn add_ours(resp: &mut ResponseHeader, session: &Session, ctx: &Ctx) -> Result<()> {
     if let Some(cors) = path_rule(&ctx.plan, ctx).and_then(|rule| rule.cors.as_ref()) {
         apply_cors(resp, cors, origin(session).as_deref())?;
     }
     if let Some(hsts) = ctx.plan.hsts.as_ref().filter(|_| is_https(session, ctx)) {
         resp.insert_header("strict-transport-security", hsts)?;
+    }
+    if !ctx.auth_cookies.is_empty() {
+        // nginx's `add_header`, with and without `always`.
+        let plain = matches!(resp.status.as_u16(), 200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308);
+        let external = path_rule(&ctx.plan, ctx).and_then(|rule| rule.external.as_ref());
+        if plain || external.is_some_and(|external| external.always_set_cookie) {
+            for cookie in &ctx.auth_cookies {
+                resp.append_header("set-cookie", cookie.clone())?;
+            }
+        }
     }
     Ok(())
 }
@@ -925,18 +1129,7 @@ fn hash_of(set: &crate::plan::BackendSet, session: &Session, ctx: &Ctx) -> Optio
     let crate::plan::LbPolicy::Hash(key) = &set.policy else {
         return None;
     };
-    let req = session.req_header();
-    let headers: Vec<(&str, &str)> = req.headers.iter().filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))).collect();
-    Some(key.material(&crate::plan::HashInput {
-        target: &raw_target(session),
-        path: &ctx.path,
-        query: &ctx.query,
-        host: &ctx.host,
-        client: &ctx.remote,
-        secure: is_https(session, ctx),
-        method: req.method.as_str(),
-        headers: &headers,
-    }))
+    Some(with_vars(session, ctx, |vars| key.material(vars)))
 }
 
 /// Its size on an HTTP/1.1 connection: names, values, `: ` and line ends, and the status line.

@@ -17,7 +17,7 @@ use super::framing::{
 use super::pool::{Peer, Pool};
 use super::ServeOptions;
 use crate::metrics::{self, Outcome, RouteMetrics};
-use crate::plan::{self, InFlight, LimitSlot, NextUpstream, Plan};
+use crate::plan::{self, ClientCert, InFlight, LimitSlot, NextUpstream, Plan};
 
 /// Per-direction buffer high-water mark: above it the producing socket is not read.
 const HIGH_WATER: usize = 64 * 1024;
@@ -282,6 +282,8 @@ pub(super) struct Conn {
     peer: SocketAddr,
     /// The port that a PROXY header says the client connected to.
     asked_port: Option<u16>,
+    /// The client's certificate, once a host asks for one.
+    cert: Option<Box<ClientCert>>,
     /// Nothing has been read yet: with `use-proxy-protocol` a PROXY header comes first.
     untouched: bool,
     local_ip: Option<IpAddr>,
@@ -332,6 +334,7 @@ impl Conn {
             client,
             peer,
             asked_port: None,
+            cert: None,
             untouched: true,
             local_ip,
             c_readable: true,
@@ -475,7 +478,7 @@ impl Conn {
             if self.untouched && !self.read_proxy_header(plan, scratch)? {
                 return Ok(true);
             }
-            if !self.sniff(registry, scratch)? {
+            if !self.sniff(registry, plan, scratch)? {
                 return Ok(true);
             }
             let mut progress = self.read_client(now, scratch)?;
@@ -534,7 +537,7 @@ impl Conn {
     /// TLS port: route on the ClientHello before any byte is consumed. `Ok(true)` when the
     /// connection is ready for TLS reads, `Ok(false)` while waiting for more of the
     /// ClientHello, `Err` when it was handed to the HTTP/2 service or failed.
-    fn sniff(&mut self, registry: &Registry, scratch: &mut [u8]) -> Alive {
+    fn sniff(&mut self, registry: &Registry, plan: &Plan, scratch: &mut [u8]) -> Alive {
         use super::client_hello::{parse, Parse, MAX_HELLO};
         let ClientIo::Sniff(tcp) = &mut self.client else {
             return Ok(true);
@@ -550,13 +553,17 @@ impl Conn {
             }
             Err(_) => return Err(()),
         };
+        let mut sni = None;
         let h2 = match parse(&buf[..n]) {
             // Peeked bytes stay queued, so only new data brings a new readiness event.
             Parse::Incomplete if n < buf.len() => {
                 self.c_readable = false;
                 return Ok(false);
             }
-            Parse::Hello(hello) => hello.offers_h2,
+            Parse::Hello(hello) => {
+                sni = hello.sni;
+                hello.offers_h2
+            }
             // Not TLS, or a ClientHello too large to wait for: the handshake rejects it.
             _ => false,
         };
@@ -568,14 +575,15 @@ impl Conn {
             use std::os::fd::{FromRawFd, IntoRawFd};
             // SAFETY: the descriptor comes from `tcp`, which gives up ownership here.
             let socket = unsafe { std::net::TcpStream::from_raw_fd(tcp.into_raw_fd()) };
-            if !h2.send(socket, self.peer, self.asked_port) {
+            if !h2.send(crate::runtime::h2_handoff::Conn { socket, peer: self.peer, asked_port: self.asked_port, sni }) {
                 log::warn!("HTTP/2 handoff is not running; closing the connection");
             }
             return Err(());
         }
-        let Some(acceptor) = &self.opts.tls else {
+        let Some(acceptors) = &self.opts.tls else {
             return Err(());
         };
+        let acceptor = acceptors.pick(plan, sni.as_deref());
         let mut ssl = openssl::ssl::Ssl::new(acceptor.context()).map_err(|_| ())?;
         ssl.set_accept_state();
         let socket = Quiet { tcp, emptied: false, closed: self.c_closed };
@@ -783,13 +791,18 @@ impl Conn {
         let upgrade = head.upgrade;
         let idempotent = matches!(head.method, "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE");
         let via = plan::Via { peer: self.peer.ip(), tls: self.client.is_tls(), port: self.asked_port };
-        let action = dispatch(plan, &head, via, self.local_ip, self.opts.handoff.is_some());
+        if let (true, None, ClientIo::Tls(tls)) = (plan.asks_for_certificates, &self.cert, &self.client) {
+            self.cert = Some(Box::new(ClientCert::of(tls.ssl())));
+        }
+        let action = dispatch(plan, &head, via, self.cert.as_deref(), self.local_ip, self.opts.handoff.is_some());
         drop(head);
         self.inbuf.drain(..head_len);
         let target = match action {
             Action::Reply { status, body, extra } => {
                 // The body was not read; closing keeps the stream in sync.
-                let close = client_close || has_body;
+                // After a refused certificate too: the client can only send another with a new
+                // connection.
+                let close = client_close || has_body || matches!(status, 400 | 421);
                 if close {
                     self.inbuf.clear();
                 }

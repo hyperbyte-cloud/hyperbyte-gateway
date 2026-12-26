@@ -98,12 +98,14 @@ The class stays `nginx`. These `nginx.ingress.kubernetes.io` annotations are enf
 
 - `ssl-redirect`, `force-ssl-redirect`, `rewrite-target`, `use-regex`, `app-root`
 - `proxy-connect-timeout`, `proxy-read-timeout`, `proxy-send-timeout`, `proxy-body-size`, `proxy-buffer-size` (largest upstream response head on port 80, default 4k), `proxy-next-upstream`, `proxy-next-upstream-tries`
-- `auth-type: basic`, `auth-secret`, `auth-realm`
+- `auth-type: basic`, `auth-secret`, `auth-secret-type`, `auth-realm`
+- `auth-url`, `auth-method`, `auth-signin`, `auth-signin-redirect-param`, `auth-request-redirect`, `auth-response-headers`, `auth-always-set-cookie`, `enable-global-auth`
+- `auth-tls-secret`, `auth-tls-verify-client`, `auth-tls-verify-depth`, `auth-tls-match-cn`, `auth-tls-error-page`, `auth-tls-pass-certificate-to-upstream`
 - `enable-cors` and the `cors-*` annotations
 - `canary`, `canary-by-header`, `canary-by-header-value`, `canary-weight`
 - `affinity`, `session-cookie-name`, `session-cookie-max-age`
 - `limit-rps`, `limit-rpm` (per client IP; burst is the rate times `limit-burst-multiplier`, default 5), `limit-connections` (counted across all clients, not per IP yet)
-- `whitelist-source-range`
+- `whitelist-source-range`, `denylist-source-range`, `satisfy`
 - `load-balance`, `upstream-hash-by`
 - `proxy-ssl-verify` (`on` checks HTTPS/gRPCS upstream certificates; default `off`, as in ingress-nginx)
 - `backend-protocol` (`HTTP`, `HTTPS`, `GRPC`, `GRPCS`). HTTPS and gRPC backends are reached through Pingora over the local socket set by `--handoff-socket` (default `/run/hyperbyte-gateway/h1.sock`). Upstream certificates are not checked, as with nginx; `proxy-ssl-verify: "on"` turns checking on.

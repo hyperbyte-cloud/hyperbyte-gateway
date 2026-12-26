@@ -45,7 +45,7 @@ pub fn build_peer(
 
 /// A stable index for the current thread: upstream connections are pooled per worker
 /// thread, so a reused connection is always registered with this thread's reactor.
-fn worker_index() -> u64 {
+pub(super) fn worker_index() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     thread_local!(static INDEX: u64 = NEXT.fetch_add(1, Ordering::Relaxed));

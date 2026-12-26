@@ -24,7 +24,7 @@ use crate::plan::Plan;
 #[derive(Clone)]
 pub struct ServeOptions {
     /// Serve HTTPS (HTTP/1.1 over TLS) instead of cleartext HTTP/1.
-    pub tls: Option<Arc<openssl::ssl::SslAcceptor>>,
+    pub tls: Option<crate::runtime::Acceptors>,
     /// With `tls`: where connections whose ClientHello offers `h2` are handed over.
     /// Without it they are served HTTP/1.1.
     pub h2: Option<crate::runtime::h2_handoff::H2Sender>,

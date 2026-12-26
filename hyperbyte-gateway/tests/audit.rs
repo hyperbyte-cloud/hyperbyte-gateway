@@ -14,7 +14,7 @@ metadata:
   name: login
   namespace: shop
   annotations:
-    nginx.ingress.kubernetes.io/auth-url: "http://auth/check"
+    nginx.ingress.kubernetes.io/auth-url: "http://$http_x/check"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
 spec:
   ingressClassName: nginx
@@ -84,7 +84,7 @@ fn binary_exit_codes() {
 fn lists_are_looked_into() {
     let item = |kind: &str| {
         format!(
-            "- metadata: {{name: login, namespace: shop, annotations: {{nginx.ingress.kubernetes.io/auth-url: 'https://a'}}}}\n  \
+            "- metadata: {{name: login, namespace: shop, annotations: {{nginx.ingress.kubernetes.io/auth-type: 'digest'}}}}\n  \
              spec: {{ingressClassName: nginx}}\n{kind}"
         )
     };
@@ -101,19 +101,17 @@ fn lists_are_looked_into() {
 #[test]
 fn the_controllers_configmap_is_checked_too() {
     let config = |name: &str| {
-        format!(
-            "kind: ConfigMap\nmetadata: {{name: {name}, namespace: infra}}\ndata: {{proxy-body-size: 8m, global-auth-url: 'http://a'}}\n"
-        )
+        format!("kind: ConfigMap\nmetadata: {{name: {name}, namespace: infra}}\ndata: {{proxy-body-size: 8m, ssl-protocols: 'TLSv1.3'}}\n")
     };
     let found = |yaml: &str, which| audit_documents(yaml, "nginx", false, which).unwrap();
     let usual = found(&config("ingress-nginx-controller"), None);
     assert_eq!(usual.len(), 1);
     assert_eq!(usual[0].0, "ConfigMap infra/ingress-nginx-controller");
-    assert_eq!(usual[0].1.iter().map(|f| f.annotation.as_str()).collect::<Vec<_>>(), ["global-auth-url"]);
+    assert_eq!(usual[0].1.iter().map(|f| f.annotation.as_str()).collect::<Vec<_>>(), ["ssl-protocols"]);
     assert!(found(&config("an-app"), None).is_empty(), "somebody else's");
     assert_eq!(found(&config("mine"), Some("infra/mine")).len(), 1);
     assert!(found(&config("mine"), Some("other/mine")).is_empty());
     let (code, text) = run_audit(&config("ingress-nginx-controller"));
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("NO effect") && text.contains("0 Ingresses checked"), "{text}");
+    assert!(text.contains("is ignored") && text.contains("0 Ingresses checked"), "{text}");
 }
