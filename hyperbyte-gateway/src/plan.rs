@@ -165,6 +165,51 @@ pub fn host_name(host: &str) -> &str {
     }
 }
 
+/// `host` without port and in lower case. `a.example.` names the same host as `a.example`.
+fn bare_host(host: &str) -> String {
+    let name = host_name(host);
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+/// A route that only leads somewhere else.
+#[derive(Debug, Clone)]
+pub struct Elsewhere {
+    pub status: u16,
+    pub to: Template,
+    /// `to` is a path, and clients get the whole address.
+    complete: bool,
+}
+
+impl Elsewhere {
+    /// `relative`: a path is passed on as it is (`relative-redirects`). The error says why `to`
+    /// is not supported.
+    pub fn new(status: u16, to: &str, relative: bool) -> Result<Self, String> {
+        let rest = to.split_once("://").map_or("", |(_, rest)| rest);
+        let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+        if ["$request_uri", "${request_uri}", "$uri", "${uri}"].iter().any(|path| authority.starts_with(path)) {
+            return Err("it names no host".into());
+        }
+        for variable in authority.split('$').skip(1).map(|v| v.trim_start_matches('{')) {
+            // Any page could send its visitors through here to wherever it likes.
+            if !["host", "http_host", "best_http_host", "request_uri", "uri"].iter().any(|known| variable.starts_with(known)) {
+                return Err("the client would choose the host".into());
+            }
+        }
+        let complete = to.starts_with('/') && !relative;
+        Ok(Self { status, to: Template::parse(to).map_err(|what| format!("{what} is not supported"))?, complete })
+    }
+
+    pub fn location(&self, vars: &RequestVars<'_>) -> String {
+        // These are decoded, and could end the header.
+        let captures: Vec<String> = vars.captures.iter().map(|capture| encode_uri(capture)).collect();
+        let to = self.to.text(&RequestVars { path: &encode_uri(vars.path), captures: &captures, ..*vars });
+        if !self.complete {
+            return to;
+        }
+        format!("{}://{}{to}", if vars.secure { "https" } else { "http" }, host_name(vars.host))
+    }
+}
+
 /// Where an HTTP request for `target` (path and query as sent) goes on HTTPS.
 pub fn https_location(plan: &Plan, host: &str, target: &str) -> String {
     let name = host_name(host);
@@ -1114,6 +1159,8 @@ pub struct PathRule {
     pub external: Option<Arc<ExternalAuth>>,
     /// `satisfy: any`: one of address, password and that service is enough.
     pub satisfy_any: bool,
+    /// `permanent-redirect` or `temporal-redirect`.
+    pub elsewhere: Option<Elsewhere>,
     /// Listed in `no-auth-locations`.
     pub open: bool,
     /// The Ingress asks for access control that cannot be enforced (missing auth Secret,
@@ -1195,6 +1242,10 @@ impl HostClientAuth {
 
 pub struct Plan {
     pub ssl_redirect: bool,
+    /// `http-redirect-code`: how clients are sent to HTTPS, or to the host with or without `www.`.
+    pub redirect_code: u16,
+    /// `from-to-www-redirect`: hosts that only lead to another.
+    pub www: HashMap<String, String>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub send_timeout: Duration,
@@ -1222,6 +1273,8 @@ pub struct Plan {
     pub hosts: Vec<HostRoute>,
     /// `(suffix without the star, host index, multi-label)`, longest suffix first.
     pub wildcards: Vec<(String, usize, bool)>,
+    /// Aliases that are patterns, after all wildcards.
+    pub host_patterns: Vec<(regex::Regex, usize)>,
     pub catch_alls: Vec<usize>,
     /// Local address a Gateway answers on. A connection to that address only sees that Gateway.
     pub gateway_ips: HashMap<IpAddr, String>,
@@ -1245,6 +1298,8 @@ impl Plan {
     pub fn empty() -> Self {
         Self {
             ssl_redirect: true,
+            redirect_code: 308,
+            www: HashMap::new(),
             connect_timeout: Duration::from_secs(60),
             read_timeout: Duration::from_secs(60),
             send_timeout: Duration::from_secs(60),
@@ -1262,6 +1317,7 @@ impl Plan {
             exact_hosts: HashMap::new(),
             hosts: Vec::new(),
             wildcards: Vec::new(),
+            host_patterns: Vec::new(),
             catch_alls: Vec::new(),
             gateway_ips: HashMap::new(),
             certs: HashMap::new(),
@@ -1282,7 +1338,23 @@ impl Plan {
                 }
             }
         }
+        if let Some((_, idx)) = self.host_patterns.iter().find(|(pattern, _)| pattern.is_match(&sni)) {
+            if let Some(cert) = self.hosts.get(*idx).and_then(|host| self.certs.get(&host.name)) {
+                return Some(Arc::clone(cert));
+            }
+        }
         self.default_cert.clone()
+    }
+
+    /// Where a host of [`Plan::www`] sends its clients.
+    pub fn other_www(&self, host: &str, from: &Origin, target: &str) -> Option<String> {
+        if self.www.is_empty() {
+            return None;
+        }
+        let to = self.www.get(&bare_host(host))?;
+        let usual = if from.scheme == "https" { "443" } else { "80" };
+        let port = if from.port == usual { String::new() } else { format!(":{}", from.port) };
+        Some(format!("{}://{to}{port}{target}", from.scheme))
     }
 
     pub fn gateway_for(&self, ip: IpAddr) -> Option<&str> {
@@ -1295,9 +1367,7 @@ impl Plan {
 
     /// `gateway` is `namespace/name`. `None` searches every table. An empty owner is Ingress and stays visible.
     pub fn find_host_on(&self, gateway: Option<&str>, host: &str) -> Option<usize> {
-        // `a.example.` names the same host as `a.example`.
-        let name = host_name(host);
-        let host = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let host = bare_host(host);
         if let Some(indexes) = self.exact_hosts.get(&host) {
             if let Some(idx) = self.pick(indexes, gateway) {
                 return Some(idx);
@@ -1307,6 +1377,11 @@ impl Plan {
             if self.gateway_visible(*idx, gateway) && host_matches_wildcard(&host, suffix, *multi_label) {
                 return Some(*idx);
             }
+        }
+        if let Some((_, idx)) =
+            self.host_patterns.iter().find(|(pattern, idx)| self.gateway_visible(*idx, gateway) && pattern.is_match(&host))
+        {
+            return Some(*idx);
         }
         for idx in &self.catch_alls {
             if self.gateway_visible(*idx, gateway) {
@@ -1619,6 +1694,7 @@ mod tests {
             denylist: Vec::new(),
             external: None,
             satisfy_any: false,
+            elsewhere: None,
             open: false,
             auth: None,
             denied: false,

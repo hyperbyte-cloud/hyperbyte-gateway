@@ -11,7 +11,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::api::networking::v1::Ingress;
 use serde::Serialize;
 
-use crate::plan::{ExternalAuth, ExternalAuthText, NextUpstream, Protocol, Template};
+use crate::plan::{Elsewhere, ExternalAuth, ExternalAuthText, NextUpstream, Protocol, Template};
 
 pub const PREFIX: &str = "nginx.ingress.kubernetes.io/";
 
@@ -90,6 +90,12 @@ fn unsupported_value(name: &str, value: &str) -> Option<(Support, String)> {
         }
         "auth-request-redirect" => {
             refused_unless(ExternalAuth::new(&ExternalAuthText { url: "http://a", request_redirect: value, ..Default::default() }, false))
+        }
+        "permanent-redirect" | "temporal-redirect" if !value.is_empty() => {
+            if !super::access::is_url_or_path(value) {
+                return ignored(format!("{value:?} is no http:// or https:// address and no path"));
+            }
+            Elsewhere::new(302, value, false).err().map(|why| (Support::Refused, format!("{why}; this Ingress answers 503")))
         }
         "auth-secret-type" if !["", "auth-file", "auth-map"].contains(&value) => {
             Some((Support::Refused, format!("{value:?} is not supported; this Ingress answers 503")))
@@ -226,6 +232,7 @@ mod tests {
             ("custom-http-errors", "404", "ignored"),
             ("a-new-one", "x", "ignored"),
             ("satisfy", "some", "all checks"),
+            ("permanent-redirect", "x", "no http://"),
             ("auth-tls-error-page", "/no", "400"),
             ("auth-proxy-set-headers", "a/b", "ignored"),
         ] {
@@ -238,6 +245,8 @@ mod tests {
             ("auth-url", "http://$http_x_service/", "$http_x_service"),
             ("auth-url", "auth.svc", "no http://"),
             ("auth-signin", "https://a/$geoip_city", "$geoip_city"),
+            ("permanent-redirect", "https://$arg_to/", "choose the host"),
+            ("temporal-redirect", "https://a/$geoip_city", "$geoip_city"),
         ] {
             let found = findings(name, value);
             assert!(found.len() == 1 && found[0].0 == Support::Refused && found[0].1.contains(says), "{name}: {found:?}");
@@ -252,6 +261,9 @@ mod tests {
             ("auth-signin", "https://$host/oauth2/start?rd=$escaped_request_uri"),
             ("auth-tls-error-page", "https://a/no"),
             ("satisfy", "any"),
+            ("permanent-redirect", "https://a$request_uri"),
+            ("permanent-redirect", "/x"),
+            ("server-alias", "b,~^c$"),
             ("proxy-buffers-number", "8"),
             // Off is what it is here.
             ("enable-modsecurity", "false"),

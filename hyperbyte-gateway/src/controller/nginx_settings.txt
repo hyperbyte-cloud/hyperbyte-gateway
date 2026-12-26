@@ -67,7 +67,7 @@ annotation enable-rewrite-log left-out
 annotation fastcgi-index left-out
 annotation fastcgi-params-configmap left-out
 annotation force-ssl-redirect supported
-annotation from-to-www-redirect missing
+annotation from-to-www-redirect supported
 annotation http2-push-preload left-out
 annotation limit-allowlist missing
 annotation limit-burst-multiplier supported
@@ -85,9 +85,9 @@ annotation modsecurity-snippet rejected
 annotation modsecurity-transaction-id left-out
 annotation opentelemetry-operation-name left-out
 annotation opentelemetry-trust-incoming-span left-out
-annotation permanent-redirect missing
-annotation permanent-redirect-code missing
-annotation preserve-trailing-slash missing
+annotation permanent-redirect supported
+annotation permanent-redirect-code supported
+annotation preserve-trailing-slash tuning
 annotation proxy-body-size supported
 annotation proxy-buffer-size supported
 annotation proxy-buffering missing
@@ -113,10 +113,10 @@ annotation proxy-ssl-secret missing
 annotation proxy-ssl-server-name missing
 annotation proxy-ssl-verify supported
 annotation proxy-ssl-verify-depth missing
-annotation relative-redirects missing
+annotation relative-redirects supported
 annotation rewrite-target supported
 annotation satisfy supported
-annotation server-alias missing
+annotation server-alias supported
 annotation server-snippet rejected
 annotation service-upstream missing
 annotation session-cookie-change-on-failure missing
@@ -133,13 +133,13 @@ annotation ssl-passthrough left-out
 annotation ssl-prefer-server-ciphers missing
 annotation ssl-redirect supported
 annotation stream-snippet left-out
-annotation temporal-redirect missing
-annotation temporal-redirect-code missing
+annotation temporal-redirect supported
+annotation temporal-redirect-code supported
 annotation upstream-hash-by supported
 annotation upstream-hash-by-subset missing
 annotation upstream-hash-by-subset-size missing
 annotation upstream-vhost missing
-annotation use-port-in-redirects missing
+annotation use-port-in-redirects tuning
 annotation use-regex supported
 annotation whitelist-source-range supported
 annotation x-forwarded-prefix missing
@@ -189,7 +189,7 @@ configmap enable-syslog left-out
 configmap enable-underscores-in-headers supported
 configmap error-log-level missing
 configmap error-log-path left-out
-configmap force-ssl-redirect missing
+configmap force-ssl-redirect supported
 configmap forwarded-for-header supported
 configmap forwarded-for-proxy-protocol-header tuning
 configmap forwarded-host-header missing
@@ -216,7 +216,7 @@ configmap hsts-include-subdomains supported
 configmap hsts-max-age supported
 configmap hsts-preload supported
 configmap http-access-log-path left-out
-configmap http-redirect-code missing
+configmap http-redirect-code supported
 configmap http-snippet rejected
 configmap http2-max-concurrent-streams missing
 configmap http2-max-field-size tuning
@@ -259,7 +259,7 @@ configmap otel-schedule-delay-millis left-out
 configmap otel-service-name left-out
 configmap otlp-collector-host left-out
 configmap otlp-collector-port left-out
-configmap preserve-trailing-slash missing
+configmap preserve-trailing-slash tuning
 configmap proxy-add-original-uri-header missing
 configmap proxy-body-size supported
 configmap proxy-buffer-size supported
@@ -290,7 +290,7 @@ configmap proxy-stream-next-upstream-timeout left-out
 configmap proxy-stream-next-upstream-tries left-out
 configmap proxy-stream-responses left-out
 configmap proxy-stream-timeout left-out
-configmap relative-redirects missing
+configmap relative-redirects supported
 configmap retry-non-idempotent missing
 configmap reuse-port tuning
 configmap server-name-hash-bucket-size tuning
@@ -325,7 +325,7 @@ configmap use-forwarded-headers supported
 configmap use-geoip2 left-out
 configmap use-gzip missing
 configmap use-http2 missing
-configmap use-port-in-redirects missing
+configmap use-port-in-redirects tuning
 configmap use-proxy-protocol supported
 configmap variables-hash-bucket-size tuning
 configmap variables-hash-max-size tuning

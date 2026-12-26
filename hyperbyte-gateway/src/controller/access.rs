@@ -11,7 +11,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use k8s_openapi::api::networking::v1::Ingress;
 
 use super::compile::{annotation, net_or_address, object_name, truthy, Indexed};
-use crate::plan::{BasicAuth, Blocked, ClientAuth, ExternalAuth, ExternalAuthText, HostClientAuth, Mode, Pattern};
+use crate::plan::{BasicAuth, Blocked, ClientAuth, Elsewhere, ExternalAuth, ExternalAuthText, HostClientAuth, Mode, Pattern};
 
 /// Resolved once for all paths of an Ingress.
 #[derive(Clone, Default)]
@@ -22,8 +22,12 @@ pub(super) struct Access {
     pub external: Option<Arc<ExternalAuth>>,
     pub satisfy_any: bool,
     pub denied: bool,
+    /// Nobody gets to the backend: they are sent there.
+    pub elsewhere: Option<Elsewhere>,
     /// `no-auth-locations`: paths that start so need no login.
     open: Vec<String>,
+    /// `force-ssl-redirect`.
+    pub force_https: bool,
     /// `no-tls-redirect-locations`.
     plain: Vec<String>,
 }
@@ -46,6 +50,10 @@ pub(super) fn access_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut Vec<St
     let paths = |key| entries(setting(view.config, key).unwrap_or(CHALLENGES)).map(str::to_string).collect();
     let mut out = Access {
         satisfy_any: annotation(ing, "nginx.ingress.kubernetes.io/satisfy").is_some_and(|v| v.trim() == "any"),
+        force_https: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect")
+            .as_deref()
+            .or_else(|| setting(view.config, "force-ssl-redirect"))
+            .is_some_and(truthy),
         open: paths("no-auth-locations"),
         plain: paths("no-tls-redirect-locations"),
         ..Access::default()
@@ -175,7 +183,10 @@ fn users_in_map(secret: &Secret) -> Option<BasicAuth> {
 /// The Ingress's own service, else the ConfigMap's for all.
 fn external_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Option<ExternalAuth>, String> {
     let rules = ing.spec.as_ref().and_then(|spec| spec.rules.as_deref()).unwrap_or(&[]);
-    let any_host = rules.is_empty() || rules.iter().any(|rule| rule.host.as_deref().unwrap_or("").is_empty());
+    let aliases = annotation(ing, "nginx.ingress.kubernetes.io/server-alias").unwrap_or_default();
+    let any_host = rules.is_empty()
+        || rules.iter().any(|rule| rule.host.as_deref().unwrap_or("").is_empty())
+        || entries(&aliases).any(|alias| alias.starts_with('~') || alias.ends_with(".*"));
     let own = |key: &str| annotation(ing, key).unwrap_or_default();
     let url = own("nginx.ingress.kubernetes.io/auth-url");
     if !url.trim().is_empty() {
@@ -251,6 +262,10 @@ pub(super) fn client_auth_of(view: &Indexed<'_>, ing: &Ingress, rejected: &mut V
 
 pub(super) fn is_url(text: &str) -> bool {
     (text.starts_with("http://") || text.starts_with("https://")) && http::HeaderValue::from_str(text).is_ok()
+}
+
+pub(super) fn is_url_or_path(text: &str) -> bool {
+    is_url(text) || text.starts_with('/') && http::HeaderValue::from_str(text).is_ok()
 }
 
 /// `block-cidrs`, `block-user-agents` and `block-referers`. An entry that cannot be read is

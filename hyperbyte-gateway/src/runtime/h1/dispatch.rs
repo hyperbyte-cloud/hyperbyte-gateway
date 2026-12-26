@@ -129,6 +129,9 @@ fn decide<'a>(
         return reply(403, "forbidden\n");
     }
     let gateway = local_ip.and_then(|ip| plan.gateway_for(ip));
+    if let Some(location) = plan.other_www(req.host, &from, req.target) {
+        return Action::Reply { status: plan.redirect_code, body: "", extra: vec![("location", location)] };
+    }
     let Some(mut found) = match_on(plan, gateway, req.host, path, &header_refs) else {
         return reply(404, "not found\n");
     };
@@ -137,6 +140,19 @@ fn decide<'a>(
     if let Some(rule) = rule {
         *route = &rule.metrics;
     }
+    let vars = |client| RequestVars {
+        target: req.target,
+        path,
+        query: req.query,
+        host: req.host,
+        client,
+        secure,
+        pass_scheme: &from.scheme,
+        best_host: from.host.as_deref().unwrap_or(req.host),
+        method: req.method,
+        headers: &header_refs,
+        captures: &found.captures,
+    };
     let body_limit = rule.and_then(|r| r.body_limit).unwrap_or(plan.body_limit) as u64;
     let timeouts = Timeouts {
         connect: rule.and_then(|r| r.connect_timeout).unwrap_or(plan.connect_timeout),
@@ -175,6 +191,10 @@ fn decide<'a>(
         if allowed && req.method.eq_ignore_ascii_case("OPTIONS") {
             return reply(204, "");
         }
+        if let Some(elsewhere) = &rule.elsewhere {
+            let location = elsewhere.location(&vars(&client_ip.to_string()));
+            return Action::Reply { status: elsewhere.status, body: "", extra: vec![("location", location)] };
+        }
     }
     // A client that already came over HTTPS, here or to a proxy, is never redirected to it.
     let redirect = from.scheme == "http"
@@ -184,7 +204,7 @@ fn decide<'a>(
             .unwrap_or(plan.ssl_redirect && host_tls);
     if redirect {
         let loc = plan::https_location(plan, from.host.as_deref().unwrap_or(req.host), req.target);
-        return Action::Reply { status: 308, body: "", extra: vec![("location", loc)] };
+        return Action::Reply { status: plan.redirect_code, body: "", extra: vec![("location", loc)] };
     }
     if let Some(auth) = client_auth.filter(|_| !secure) {
         shown = match auth.judge_cleartext(rule.is_some_and(|rule| rule.open)) {
@@ -288,18 +308,7 @@ fn decide<'a>(
     let client = client_ip.to_string();
     let sticky = rule.and_then(|r| r.affinity.as_ref()).and_then(|affinity| cookie_addr(&header_refs, &affinity.cookie));
     let hash = match &set.policy {
-        LbPolicy::Hash(key) => Some(key.material(&RequestVars {
-            target: req.target,
-            path,
-            query: req.query,
-            host: req.host,
-            client: &client,
-            secure,
-            pass_scheme: &from.scheme,
-            best_host: from.host.as_deref().unwrap_or(req.host),
-            method: req.method,
-            headers: &header_refs,
-        })),
+        LbPolicy::Hash(key) => Some(key.material(&vars(&client))),
         _ => None,
     };
     let Some(index) = set.select(hash.as_deref(), &[], sticky) else {

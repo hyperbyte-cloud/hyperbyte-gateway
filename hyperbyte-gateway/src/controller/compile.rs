@@ -12,10 +12,10 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use regex::RegexBuilder;
 
-use super::access::{access_of, client_auth_of, denied_anyway, with_realm, Access};
+use super::access::{access_of, client_auth_of, denied_anyway, is_url_or_path, with_realm, Access};
 use crate::plan::{
-    Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, HostClientAuth, HostRoute, LbPolicy, Limits, NextUpstream,
-    PathKind, PathRule, Plan, Protocol, RealIp, Template,
+    Affinity, BackendHandle, BackendSet, BasicAuth, Canary, CertifiedKey, Cors, Elsewhere, HostClientAuth, HostRoute, LbPolicy, Limits,
+    NextUpstream, PathKind, PathRule, Plan, Protocol, RealIp, Template,
 };
 
 const SNIPPET_ANNOTATIONS: &[&str] = &[
@@ -188,7 +188,16 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
     let mut defaults = Vec::new();
     let mut host_certs = HostCerts::default();
     let mut hosts = HashMap::new();
+    let mut names = OtherNames::default();
     for ing in primaries {
+        let rules = ing.spec.as_ref().and_then(|spec| spec.rules.as_deref()).unwrap_or(&[]);
+        let named = || rules.iter().map(|rule| rule.host.as_deref().unwrap_or("").to_ascii_lowercase());
+        if let Some(aliases) = annotation(ing, "nginx.ingress.kubernetes.io/server-alias").filter(|v| !v.trim().is_empty()) {
+            names.aliases.extend(named().map(|host| (host, aliases.clone())));
+        }
+        if annotation(ing, "nginx.ingress.kubernetes.io/from-to-www-redirect").is_some_and(|v| truthy(&v)) {
+            names.www.extend(named());
+        }
         push_ingress(&mut plan, view, ing, &mut hosts, &mut defaults, &mut host_certs, &mut rejected);
     }
     host_certs.install(&mut plan, &mut rejected);
@@ -219,6 +228,7 @@ pub fn compile(cfg: &WatchConfig, view: &ClusterView<'_>) -> CompileOutput {
         crate::controller::gateway::merge(&mut Plan::empty(), cfg, &gw_view)
     };
     index_hosts(&mut plan);
+    names.install(&mut plan, &mut rejected);
     plan.asks_for_certificates = plan.hosts.iter().any(|host| matches!(host.client_auth, Some(HostClientAuth::Asked(_))));
 
     if let Some(secret) = view.default_secret {
@@ -273,6 +283,10 @@ fn apply_configmap(plan: &mut Plan, config: Option<&ConfigMap>, rejected: &mut V
     }
     if let Some(v) = data.get("ssl-redirect") {
         plan.ssl_redirect = truthy(v);
+    }
+    if let Some(code) = data.get("http-redirect-code").and_then(|v| v.trim().parse().ok()) {
+        // Others mean the default, as on ingress-nginx.
+        plan.redirect_code = if [301, 302, 307, 308].contains(&code) { code } else { 308 };
     }
     if let Some(v) = data.get("proxy-connect-timeout") {
         if let Some(d) = parse_seconds(v) {
@@ -392,7 +406,14 @@ fn push_ingress(
     };
     let certs = listed_certs(view, &namespace, spec);
 
-    let access = access_of(view, ing, rejected);
+    let mut access = access_of(view, ing, rejected);
+    match elsewhere_of(ing, view.config) {
+        Ok(elsewhere) => access.elsewhere = elsewhere,
+        Err(why) => {
+            rejected.push(format!("{}: redirect: {why}; answering 503", object_name(&ing.metadata)));
+            access.denied = true;
+        }
+    }
     let client_auth = client_auth_of(view, ing, rejected);
     let default_rule = spec.default_backend.as_ref().map(|backend| {
         let id = ensure_backend(plan, view, &namespace, backend, ing);
@@ -442,6 +463,96 @@ fn push_ingress(
             defaults.push((host, rule.clone()));
         }
     }
+}
+
+/// `temporal-redirect`, else `permanent-redirect`. An error when it cannot be followed: the
+/// client is not to get something else instead.
+fn elsewhere_of(ing: &Ingress, config: Option<&ConfigMap>) -> Result<Option<Elsewhere>, String> {
+    let relative = annotation(ing, "nginx.ingress.kubernetes.io/relative-redirects")
+        .or_else(|| config?.data.as_ref()?.get("relative-redirects").cloned())
+        .is_some_and(|v| truthy(&v));
+    let read = |to: Option<String>, code: Option<String>, usual: u16| {
+        // As ingress-nginx: what is neither a URL nor a path is no redirect.
+        let to = to.map(|to| to.trim().to_string()).filter(|to| is_url_or_path(to))?;
+        let code = code.and_then(|code| code.trim().parse().ok()).filter(|code| (300..=308).contains(code));
+        Some(Elsewhere::new(code.unwrap_or(usual), &to, relative))
+    };
+    let temporal = read(
+        annotation(ing, "nginx.ingress.kubernetes.io/temporal-redirect"),
+        annotation(ing, "nginx.ingress.kubernetes.io/temporal-redirect-code"),
+        302,
+    );
+    let permanent = || {
+        read(
+            annotation(ing, "nginx.ingress.kubernetes.io/permanent-redirect"),
+            annotation(ing, "nginx.ingress.kubernetes.io/permanent-redirect-code"),
+            301,
+        )
+    };
+    temporal.or_else(permanent).transpose()
+}
+
+/// Other names for hosts: `server-alias`, and with or without `www.`.
+#[derive(Default)]
+struct OtherNames {
+    /// The host, and the aliases as they are written. Oldest Ingress first.
+    aliases: Vec<(String, String)>,
+    www: Vec<String>,
+}
+
+impl OtherNames {
+    /// After [`index_hosts`]: a host of an Ingress always comes before an alias.
+    fn install(self, plan: &mut Plan, rejected: &mut Vec<String>) {
+        let mut done = HashSet::new();
+        for (host, aliases) in self.aliases {
+            // As on ingress-nginx, the first Ingress with aliases has the say for its host.
+            let Some(idx) = plan.exact_hosts.get(&host).and_then(|at| at.first().copied()).filter(|_| done.insert(host.clone())) else {
+                continue;
+            };
+            let cert = plan.certs.get(&host).cloned();
+            for alias in aliases.split(',').map(|alias| alias.trim().to_ascii_lowercase()).filter(|alias| !alias.is_empty()) {
+                if let Some(pattern) = alias_pattern(&alias) {
+                    match pattern {
+                        Ok(pattern) => plan.host_patterns.push((pattern, idx)),
+                        Err(err) => rejected.push(format!("server-alias {alias} of host {host}: {err}")),
+                    }
+                    continue;
+                }
+                if let Some(suffix) = alias.strip_prefix("*.") {
+                    if !plan.wildcards.iter().any(|(known, ..)| known == suffix) {
+                        plan.wildcards.push((suffix.to_string(), idx, true));
+                    }
+                } else if !plan.exact_hosts.contains_key(&alias) {
+                    plan.exact_hosts.insert(alias.clone(), vec![idx]);
+                } else {
+                    continue;
+                }
+                if let Some(cert) = &cert {
+                    plan.certs.entry(alias).or_insert_with(|| Arc::clone(cert));
+                }
+            }
+        }
+        plan.wildcards.sort_by_key(|w| std::cmp::Reverse(w.0.len()));
+        for to in self.www.into_iter().filter(|host| !host.is_empty() && !host.starts_with('*')) {
+            let from = to.strip_prefix("www.").map_or_else(|| format!("www.{to}"), str::to_string);
+            if plan.exact_hosts.contains_key(&from) {
+                continue;
+            }
+            if let Some(cert) = plan.certs.get(&to).filter(|cert| cert.covers(&from)).cloned() {
+                plan.certs.entry(from.clone()).or_insert(cert);
+            }
+            plan.www.insert(from, to);
+        }
+    }
+}
+
+/// `~^v\d+\.example$`, or nginx's `shop.*`; `None` for a name and for `*.example`.
+fn alias_pattern(alias: &str) -> Option<Result<regex::Regex, regex::Error>> {
+    if let Some(pattern) = alias.strip_prefix('~') {
+        return Some(regex::Regex::new(pattern));
+    }
+    let start = alias.strip_suffix(".*")?;
+    Some(regex::Regex::new(&format!("^{}\\..+$", regex::escape(start))))
 }
 
 fn build_path_rule(
@@ -501,7 +612,7 @@ fn finish_rule(
         // A target equal to the path changes nothing, not even what follows the path.
         rewrite: annotation(ing, "nginx.ingress.kubernetes.io/rewrite-target").filter(|target| target != path),
         app_root: annotation(ing, "nginx.ingress.kubernetes.io/app-root"),
-        force_ssl_redirect: annotation(ing, "nginx.ingress.kubernetes.io/force-ssl-redirect").is_some_and(|v| truthy(&v)) && !plain,
+        force_ssl_redirect: access.force_https && !plain,
         ssl_redirect: if plain { Some(false) } else { annotation(ing, "nginx.ingress.kubernetes.io/ssl-redirect").map(|v| truthy(&v)) },
         connect_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-connect-timeout").and_then(|v| parse_seconds(&v)),
         read_timeout: annotation(ing, "nginx.ingress.kubernetes.io/proxy-read-timeout").and_then(|v| parse_seconds(&v)),
@@ -529,6 +640,7 @@ fn finish_rule(
         external: access.external.clone().filter(|_| !open),
         satisfy_any: access.satisfy_any,
         open,
+        elsewhere: access.elsewhere.clone(),
         denied: access.denied,
         headers: Vec::new(),
         request_headers: crate::plan::HeaderMod::default(),
@@ -844,6 +956,7 @@ fn index_hosts(plan: &mut Plan) {
     plan.exact_hosts.clear();
     plan.wildcards.clear();
     plan.catch_alls.clear();
+    plan.host_patterns.clear();
     for (idx, host) in plan.hosts.iter().enumerate() {
         if host.name.is_empty() {
             plan.catch_alls.push(idx);

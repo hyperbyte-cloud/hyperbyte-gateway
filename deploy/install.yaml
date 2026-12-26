@@ -18,12 +18,11 @@ metadata:
   name: hyperbyte-gateway
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
-
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -31,10 +30,10 @@ kind: ClusterRole
 metadata:
   name: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 rules:
   - apiGroups: ["networking.k8s.io"]
@@ -76,7 +75,6 @@ rules:
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
     verbs: ["create"]
-
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -84,10 +82,10 @@ kind: ClusterRoleBinding
 metadata:
   name: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -97,7 +95,6 @@ subjects:
   - kind: ServiceAccount
     name: hyperbyte-gateway
     namespace: hyperbyte-gateway
-
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 # The config channel's CA lives in this namespace only.
@@ -107,16 +104,15 @@ metadata:
   name: hyperbyte-gateway
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
-
 ---
 # Source: hyperbyte-gateway/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -125,10 +121,10 @@ metadata:
   name: hyperbyte-gateway
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -138,7 +134,6 @@ subjects:
   - kind: ServiceAccount
     name: hyperbyte-gateway
     namespace: hyperbyte-gateway
-
 ---
 # Source: hyperbyte-gateway/templates/service.yaml
 apiVersion: v1
@@ -147,10 +142,10 @@ metadata:
   name: hyperbyte-gateway
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: LoadBalancer
@@ -164,7 +159,6 @@ spec:
     - name: https
       port: 443
       targetPort: https
-
 ---
 # Source: hyperbyte-gateway/templates/service.yaml
 # Data planes dial the controller here for their config (TLS, token-authenticated).
@@ -174,10 +168,10 @@ metadata:
   name: hyperbyte-gateway-config
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -188,7 +182,6 @@ spec:
     - name: config
       port: 18000
       targetPort: config
-
 ---
 # Source: hyperbyte-gateway/templates/deployment.yaml
 apiVersion: apps/v1
@@ -197,10 +190,10 @@ metadata:
   name: hyperbyte-gateway
   namespace: hyperbyte-gateway
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -224,7 +217,7 @@ spec:
           emptyDir: {}
       containers:
         - name: controller
-          image: ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6
+          image: ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.7
           imagePullPolicy: IfNotPresent
           resources:
             requests:
@@ -239,7 +232,7 @@ spec:
             - --healthz-port=10254
             - --http-port=80
             - --https-port=443
-            - --dataplane-image=ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.6
+            - --dataplane-image=ghcr.io/hyperbyte-cloud/hyperbyte-gateway:0.1.7
             - --config-port=18000
             - --config-service=hyperbyte-gateway/hyperbyte-gateway-config
           ports:
@@ -278,7 +271,6 @@ spec:
               drop:
               - ALL
             readOnlyRootFilesystem: true
-
 ---
 # Source: hyperbyte-gateway/templates/classes.yaml
 apiVersion: networking.k8s.io/v1
@@ -286,14 +278,13 @@ kind: IngressClass
 metadata:
   name: nginx
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 spec:
   controller: hyperbyte.cloud/ingress
-
 ---
 # Source: hyperbyte-gateway/templates/classes.yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -301,10 +292,10 @@ kind: GatewayClass
 metadata:
   name: hyperbyte
   labels:
-    helm.sh/chart: hyperbyte-gateway-0.1.6
+    helm.sh/chart: hyperbyte-gateway-0.1.7
     app.kubernetes.io/name: hyperbyte-gateway
     app.kubernetes.io/instance: hyperbyte-gateway
-    app.kubernetes.io/version: "0.1.6"
+    app.kubernetes.io/version: "0.1.7"
     app.kubernetes.io/managed-by: Helm
 spec:
   controllerName: hyperbyte.cloud/ingress
