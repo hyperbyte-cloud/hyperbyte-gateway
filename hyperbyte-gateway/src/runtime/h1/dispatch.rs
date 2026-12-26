@@ -93,7 +93,6 @@ pub(crate) fn dispatch(
     action
 }
 
-#[inline(always)]
 fn decide<'a>(
     plan: &'a Plan,
     req: &RequestHead<'_>,
