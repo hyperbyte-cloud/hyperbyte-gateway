@@ -400,6 +400,9 @@ impl Controller {
                     log::warn!("ConfigMap: {}", finding.message);
                 }
             }
+            if latest != config && believes_everyone(latest.as_ref()) {
+                log::warn!("ConfigMap: use-forwarded-headers without proxy-real-ip-cidr believes what any client says about its address");
+            }
             config = latest;
             let result = match cluster.refresh(&client, &changes).await {
                 Err(err) if !cluster.complete() => Err(err),
@@ -900,6 +903,12 @@ where
             usize::from(!matches!(&err, kube::Error::Api(status) if status.code == 404 || status.code == 403))
         }
     }
+}
+
+/// ingress-nginx's default, and only safe where nobody but the proxies can connect.
+fn believes_everyone(config: Option<&ConfigMap>) -> bool {
+    let set = |key: &str| config.and_then(|c| c.data.as_ref()?.get(key)).map(|v| v.trim()).filter(|v| !v.is_empty());
+    set("use-forwarded-headers").is_some_and(|v| v.eq_ignore_ascii_case("true")) && set("proxy-real-ip-cidr").is_none()
 }
 
 async fn load_configmap(client: &Client, spec: Option<&str>) -> Result<Option<ConfigMap>, anyhow::Error> {

@@ -137,7 +137,8 @@ fn client_forwarded_for_is_replaced_by_both_engines() {
         exchange(port, &get("/", "X-Forwarded-For: 6.6.6.6\r\n"), WAIT);
         let seen = origin.received_text().to_lowercase();
         assert!(seen.contains("x-forwarded-for: 127.0.0.1\r\n"), "{seen}");
-        assert!(!seen.contains("6.6.6.6"), "{seen}");
+        assert_eq!(seen.matches("6.6.6.6").count(), 1, "{seen}");
+        assert!(seen.contains("\r\nx-original-forwarded-for: 6.6.6.6\r\n"), "{seen}");
     }
 }
 

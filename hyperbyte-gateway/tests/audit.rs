@@ -102,14 +102,14 @@ fn lists_are_looked_into() {
 fn the_controllers_configmap_is_checked_too() {
     let config = |name: &str| {
         format!(
-            "kind: ConfigMap\nmetadata: {{name: {name}, namespace: infra}}\ndata: {{proxy-body-size: 8m, use-forwarded-headers: 'true'}}\n"
+            "kind: ConfigMap\nmetadata: {{name: {name}, namespace: infra}}\ndata: {{proxy-body-size: 8m, global-auth-url: 'http://a'}}\n"
         )
     };
     let found = |yaml: &str, which| audit_documents(yaml, "nginx", false, which).unwrap();
     let usual = found(&config("ingress-nginx-controller"), None);
     assert_eq!(usual.len(), 1);
     assert_eq!(usual[0].0, "ConfigMap infra/ingress-nginx-controller");
-    assert_eq!(usual[0].1.iter().map(|f| f.annotation.as_str()).collect::<Vec<_>>(), ["use-forwarded-headers"]);
+    assert_eq!(usual[0].1.iter().map(|f| f.annotation.as_str()).collect::<Vec<_>>(), ["global-auth-url"]);
     assert!(found(&config("an-app"), None).is_empty(), "somebody else's");
     assert_eq!(found(&config("mine"), Some("infra/mine")).len(), 1);
     assert!(found(&config("mine"), Some("other/mine")).is_empty());

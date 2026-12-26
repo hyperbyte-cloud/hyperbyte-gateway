@@ -15,7 +15,7 @@ use pingora::Error;
 use pingora::Result;
 
 use crate::metrics::{self, Outcome};
-use crate::plan::{apply_rewrite, https_location, match_on, mono_ms, BasicAuth, InFlight, LimitSlot, Limits, PathRule, Plan};
+use crate::plan::{apply_rewrite, https_location, match_on, mono_ms, BasicAuth, InFlight, LimitSlot, Limits, PathRule, Plan, Via};
 use crate::runtime::log::AccessLog;
 use crate::runtime::upstream::{build_peer, choose_endpoint};
 
@@ -39,6 +39,10 @@ pub struct Ctx {
     captures: Vec<String>,
     remote: String,
     host: String,
+    /// What the backend is told about how the client came.
+    from: Option<crate::plan::Origin>,
+    /// For a request that brought none.
+    request_id: Option<crate::plan::RequestId>,
     path: String,
     query: String,
     use_canary: bool,
@@ -73,6 +77,8 @@ impl Ctx {
             captures: Vec::new(),
             remote: String::new(),
             host: String::new(),
+            from: None,
+            request_id: None,
             path: String::new(),
             query: String::new(),
             use_canary: false,
@@ -109,6 +115,8 @@ impl ProxyHttp for IngressProxy {
         join_cookies(session.req_header_mut());
         let target_ok = settle_target(session.req_header_mut())?;
         fill_request(session, ctx);
+        let brings = Brings::among(&session.req_header().headers);
+        let mut peer = client_ip(session);
         // The port-80 engine hands requests over a local Unix socket and names the client
         // in X-Hb-Client-Addr. Only that socket is trusted; everyone else's copy is dropped.
         let from_handoff = session.downstream_session.server_addr().is_some_and(|addr| addr.as_unix().is_some());
@@ -124,15 +132,28 @@ impl ProxyHttp for IngressProxy {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
             {
-                ctx.remote = ip.to_string();
+                peer = Some(ip);
             }
             ctx.handoff_https =
                 session.req_header().headers.get("x-hb-forwarded-proto").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
         }
-        session.req_header_mut().remove_header("x-hb-client-addr");
-        session.req_header_mut().remove_header("x-hb-forwarded-proto");
-        session.req_header_mut().remove_header("x-hb-canary");
-        session.req_header_mut().remove_header("x-hb-admitted");
+        let asked_port = if from_handoff {
+            session.req_header().headers.get("x-hb-port").and_then(|v| v.to_str().ok()?.parse().ok())
+        } else {
+            let port = session.downstream_session.server_addr().and_then(|addr| Some(addr.as_inet()?.port()));
+            port.filter(|port| plan.real_ip.proxy_protocol && *port != 0)
+        };
+        find_origin(session, ctx, peer, asked_port, &brings);
+        if brings.hb {
+            for name in ["x-hb-port", "x-hb-client-addr", "x-hb-forwarded-proto", "x-hb-canary", "x-hb-admitted"] {
+                session.req_header_mut().remove_header(name);
+            }
+        }
+        if brings.original {
+            for name in ["x-original-forwarded-for", "x-original-forwarded-host"] {
+                session.req_header_mut().remove_header(name);
+            }
+        }
         if session.req_header().method == http::Method::TRACE {
             return respond(session, 405, "method not allowed\n").await.map(|_| true);
         }
@@ -143,7 +164,9 @@ impl ProxyHttp for IngressProxy {
             return respond(session, status, body).await.map(|_| true);
         }
         // Many programs take `Proxy` for the HTTP_PROXY variable (httpoxy).
-        session.req_header_mut().remove_header("proxy");
+        if brings.proxy {
+            session.req_header_mut().remove_header("proxy");
+        }
         drop_odd_headers(session.req_header_mut(), plan.underscores_in_headers);
         // nginx matches locations on the normalized path and forwards the original URI.
         match crate::runtime::h1::framing::normalize_path(&ctx.path) {
@@ -210,8 +233,8 @@ impl ProxyHttp for IngressProxy {
                     return Ok(true);
                 }
             }
-            if wants_redirect(&plan, session, ctx) {
-                let loc = https_location(&plan, &ctx.host, &raw_target(session));
+            if wants_redirect(&plan, ctx) {
+                let loc = https_location(&plan, forwarded_host(ctx), &raw_target(session));
                 return redirect(session, ctx, 308, &loc).await.map(|_| true);
             }
             if !admitted {
@@ -329,25 +352,46 @@ impl ProxyHttp for IngressProxy {
 
     async fn upstream_request_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         let plan = &ctx.plan;
-        let scheme = if is_https(session, ctx) { "https" } else { "http" };
-        let port = if is_https(session, ctx) { plan.https_port.to_string() } else { "80".into() };
-        header(upstream_request, "Host", &ctx.host)?;
-        header(upstream_request, "X-Real-IP", &ctx.remote)?;
-        // The client's own value is replaced, not extended: backends would trust it.
-        header(upstream_request, "X-Forwarded-For", &ctx.remote)?;
-        header(upstream_request, "X-Forwarded-Host", &ctx.host)?;
-        header(upstream_request, "X-Forwarded-Port", &port)?;
-        header(upstream_request, "X-Forwarded-Proto", scheme)?;
-        // ingress-nginx's own names for it, which applications behind it trust.
-        header(upstream_request, "X-Forwarded-Scheme", scheme)?;
-        header(upstream_request, "X-Scheme", scheme)?;
-        upstream_request.remove_header("x-original-forwarded-for");
-        upstream_request.remove_header("x-original-forwarded-host");
+        let Some(from) = &ctx.from else {
+            return Err(Error::explain(pingora::ErrorType::InternalError, "no origin"));
+        };
+        // Each value is made once, however many headers it goes into.
+        let (host, ip) = (header_value("Host", forwarded_host(ctx))?, header_value("X-Real-IP", &ctx.remote)?);
+        let scheme = match &from.scheme {
+            std::borrow::Cow::Borrowed(scheme) => http::HeaderValue::from_static(scheme),
+            std::borrow::Cow::Owned(scheme) => header_value("X-Forwarded-Proto", scheme)?,
+        };
+        let port = match &from.port {
+            std::borrow::Cow::Borrowed(port) => http::HeaderValue::from_static(port),
+            std::borrow::Cow::Owned(port) => header_value("X-Forwarded-Port", port)?,
+        };
+        if let Some(id) = &ctx.request_id {
+            header(upstream_request, "X-Request-ID", id.as_str())?;
+        }
+        match &from.forwarded_for {
+            Some(list) => header(upstream_request, "X-Forwarded-For", list)?,
+            // The client's own value is replaced, not extended: backends would trust it.
+            None => upstream_request.insert_header("X-Forwarded-For", ip.clone())?,
+        }
+        upstream_request.insert_header("X-Real-IP", ip)?;
+        upstream_request.insert_header("Host", host.clone())?;
+        upstream_request.insert_header("X-Forwarded-Host", host)?;
+        upstream_request.insert_header("X-Forwarded-Port", port)?;
+        // X-Scheme and X-Forwarded-Scheme are ingress-nginx's own names for it, which
+        // applications behind it trust.
+        upstream_request.insert_header("X-Forwarded-Proto", scheme.clone())?;
+        upstream_request.insert_header("X-Forwarded-Scheme", scheme.clone())?;
+        upstream_request.insert_header("X-Scheme", scheme)?;
+        for (name, value) in [("X-Original-Forwarded-For", &from.original_for), ("X-Original-Forwarded-Host", &from.original_host)] {
+            if let Some(value) = value {
+                header(upstream_request, name, value)?;
+            }
+        }
         if plan.backends.get(&ctx.backend_id).is_some_and(|handle| handle.set.load().protocol.h2()) {
             // gRPC asks for it, and it is lost on the way from an HTTP/1.1 client.
             header(upstream_request, "TE", "trailers")?;
@@ -690,11 +734,67 @@ fn fill_request(session: &Session, ctx: &mut Ctx) {
         .unwrap_or_default();
     ctx.path = req.uri.path().to_string();
     ctx.query = req.uri.query().unwrap_or("").to_string();
-    ctx.remote = client_ip(session).map(|ip| ip.to_string()).unwrap_or_else(|| "0.0.0.0".into());
+}
+
+/// What a request has among its headers, from one look at all of them.
+#[derive(Default)]
+struct Brings {
+    /// Names that only the handoff socket may use.
+    hb: bool,
+    forwarded: bool,
+    /// `X-Original-Forwarded-*`, which are for the gateway to say.
+    original: bool,
+    id: bool,
+    proxy: bool,
+}
+
+impl Brings {
+    fn among(headers: &http::HeaderMap) -> Self {
+        let mut out = Self::default();
+        for name in headers.keys().map(|name| name.as_str()) {
+            match name.as_bytes() {
+                [b'x', b'-', b'h', b'b', b'-', ..] => out.hb = true,
+                [b'x', b'-', b'f', ..] => out.forwarded = true,
+                [b'x', b'-', b'o', ..] => out.original = true,
+                b"x-request-id" => out.id = true,
+                b"proxy" => out.proxy = true,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Decide whom the request is from, as the HTTP/1 engine does.
+fn find_origin(session: &Session, ctx: &mut Ctx, peer: Option<std::net::IpAddr>, asked_port: Option<u16>, brings: &Brings) {
+    let plan = Arc::clone(&ctx.plan);
+    let headers = &session.req_header().headers;
+    let via = Via { peer: peer.unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])), tls: is_https(session, ctx), port: asked_port };
+    let from = plan.real_ip.origin(via, plan.https_port, |name| {
+        if !brings.forwarded && crate::runtime::h1::framing::is_forwarded(name) {
+            return None;
+        }
+        let mut values = headers.get_all(name).iter().map(|value| String::from_utf8_lossy(value.as_bytes()));
+        let one = values.next()?.into_owned();
+        Some(values.fold(one, |all, more| format!("{all}, {more}")))
+    });
+    ctx.remote = from.ip.to_string();
+    ctx.from = Some(from);
+    let has_id = brings.id && headers.get("x-request-id").is_some_and(|id| !id.is_empty());
+    ctx.request_id = (plan.real_ip.request_ids && !has_id).then(crate::plan::request_id);
+}
+
+/// The host the client asked for, perhaps of a proxy.
+fn forwarded_host(ctx: &Ctx) -> &str {
+    ctx.from.as_ref().and_then(|from| from.host.as_deref()).unwrap_or(&ctx.host)
 }
 
 fn client_ip(session: &Session) -> Option<std::net::IpAddr> {
     session.client_addr().and_then(|addr| addr.as_inet().map(|sock| sock.ip().to_canonical()))
+}
+
+fn header_value(name: &'static str, value: &str) -> Result<http::HeaderValue> {
+    value.try_into().map_err(|e| Error::explain(pingora::ErrorType::InvalidHTTPHeader, format!("{name}: {e}")))
 }
 
 fn header(req: &mut RequestHeader, name: &'static str, value: &str) -> Result<()> {
@@ -711,8 +811,8 @@ fn is_https(session: &Session, ctx: &Ctx) -> bool {
     ctx.handoff_https || connection_is_tls(session)
 }
 
-fn wants_redirect(plan: &Plan, session: &Session, ctx: &Ctx) -> bool {
-    if is_https(session, ctx) {
+fn wants_redirect(plan: &Plan, ctx: &Ctx) -> bool {
+    if ctx.from.as_ref().is_some_and(|from| from.scheme != "http") {
         return false;
     }
     let host_tls = plan.hosts.get(ctx.host_idx).is_some_and(|h| h.tls);

@@ -235,6 +235,11 @@ pub fn start_pingora(plan: Plan) -> u16 {
 /// Compile Ingress objects whose backends are Service `web` (port 80) in namespace `shop`,
 /// pointed at `origin`.
 pub fn plan_for_ingresses(ingresses: serde_json::Value, origin: SocketAddr) -> Plan {
+    plan_for(ingresses, origin, serde_json::json!({}))
+}
+
+/// The same, with ingress-nginx's global settings.
+pub fn plan_for(ingresses: serde_json::Value, origin: SocketAddr, config: serde_json::Value) -> Plan {
     use hyperbyte_gateway::controller::{compile, ClusterView, WatchConfig};
     let ingresses: Vec<k8s_openapi::api::networking::v1::Ingress> = serde_json::from_value(ingresses).unwrap();
     let service: k8s_openapi::api::core::v1::Service = serde_json::from_value(serde_json::json!({
@@ -256,7 +261,7 @@ pub fn plan_for_ingresses(ingresses: serde_json::Value, origin: SocketAddr) -> P
             services: &[service],
             slices: &[slice],
             secrets: &[],
-            config: None,
+            config: Some(&serde_json::from_value(serde_json::json!({ "data": config })).unwrap()),
             default_secret: None,
             gateway_classes: &[],
             gateways: &[],
